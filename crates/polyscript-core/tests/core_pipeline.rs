@@ -1,124 +1,34 @@
 //! Unit & pipeline tests for `polyscript-core` (Ticket 07).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use polyscript_core::{
     CompileOptions, compile, intent_fidelity, resolve_region, resolve_regions_for_cloud,
     validate_bundle_against_schemas,
 };
 use polyscript_ir::{
-    AwsBundle, AwsPolicyDoc, AwsPolicyType, AwsQuotas, AwsRcpServiceSchema, AwsSchemaCatalog,
-    AwsServiceSchema, AwsTarget, AwsTargetKind, AzureAssignment, AzureBuiltinPolicy, AzureBundle,
-    AzureCustomDefinition, AzureEnforcementMode, AzurePolicyRef, AzureSchemaCatalog, AzureTarget,
-    AzureTargetKind, BreakGlassConfig, BundleSchemaLock, COVERAGE_REPORT_VERSION, Cloud,
-    CloudTargets, CompileOutput, ControlIntent, CoverageReport, CoverageStatus, DiagnosticCode,
-    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, GcpActionType, GcpBundle, GcpConstraintKind,
-    GcpCustomConstraint, GcpCustomResourceSchema, GcpManagedConstraintSchema, GcpOrgPolicy,
-    GcpOrgPolicyRule, GcpSchemaCatalog, GcpTarget, GcpTargetKind, Lockfile, OrgGraph,
-    POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyBundle,
+    AwsBundle, AwsPolicyDoc, AwsPolicyType, AwsTarget, AwsTargetKind, AzureAssignment, AzureBundle,
+    AzureCustomDefinition, AzureEnforcementMode, AzurePolicyRef, AzureTarget, AzureTargetKind,
+    BreakGlassConfig, BundleSchemaLock, COVERAGE_REPORT_VERSION, Cloud, CloudTargets,
+    CompileOutput, ConformanceSuite, ControlIntent, CoverageReport, CoverageStatus, DiagnosticCode,
+    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, GcpActionType, GcpBundle,
+    GcpCustomConstraint, GcpOrgPolicy, GcpOrgPolicyRule, GcpTarget, GcpTargetKind, Lockfile,
+    OrgGraph, POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyBundle,
     PolicyDefinition, PolicyMetadata, PolicySpec, SCHEMA_PACK_VERSION, SchemaPack, ScopeNode,
     StorageType, TagConstraint, UnsupportedPolicyBehavior, Waiver,
 };
 use serde_json::json;
 
 fn fixture_schema_pack() -> SchemaPack {
-    let mut aws_services = BTreeMap::new();
-    aws_services.insert(
-        "s3".to_owned(),
-        AwsServiceSchema {
-            prefix: "s3".to_owned(),
-            actions: ["s3:PutBucketPublicAccessBlock", "s3:PutBucketAcl"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            condition_keys: ["s3:x-amz-acl", "s3:TlsVersion"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        },
-    );
-    let mut rcp_services = BTreeMap::new();
-    rcp_services.insert(
-        "s3".to_owned(),
-        AwsRcpServiceSchema {
-            actions: ["s3:PutBucketAcl"].into_iter().map(str::to_owned).collect(),
-            condition_keys: ["aws:PrincipalOrgID", "aws:SecureTransport"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        },
-    );
-
-    let mut azure_builtins = BTreeMap::new();
-    azure_builtins.insert(
-        "allowed_locations".to_owned(),
-        AzureBuiltinPolicy {
-            guid: "e56962a6-4747-49cd-b67b-bf8b01975c4c".to_owned(),
-            definition_id: "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c".to_owned(),
-            display_name: "Allowed locations".to_owned(),
-            mode: "Indexed".to_owned(),
-            parameters: ["listOfAllowedLocations", "effect"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        },
-    );
-
-    let mut gcp_managed = BTreeMap::new();
-    gcp_managed.insert(
-        "constraints/storage.publicAccessPrevention".to_owned(),
-        GcpManagedConstraintSchema {
-            name: "constraints/storage.publicAccessPrevention".to_owned(),
-            kind: GcpConstraintKind::Boolean,
-        },
-    );
-    let mut gcp_custom = BTreeMap::new();
-    gcp_custom.insert(
-        "storage.googleapis.com/Bucket".to_owned(),
-        GcpCustomResourceSchema {
-            resource_type: "storage.googleapis.com/Bucket".to_owned(),
-            supported_methods: ["CREATE", "UPDATE"].into_iter().map(str::to_owned).collect(),
-            fields: ["resource.encryption.defaultKmsKeyName", "resource.location"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        },
-    );
-
-    SchemaPack {
-        schema_version: SCHEMA_PACK_VERSION.to_owned(),
-        fetched_at_utc: "2026-12-02T00:00:00Z".to_owned(),
-        digest_sha256: "test-digest".to_owned(),
-        sources: BTreeMap::new(),
-        aws: AwsSchemaCatalog {
-            global_condition_keys: [
-                "aws:RequestedRegion",
-                "aws:RequestTag/${TagKey}",
-                "aws:PrincipalArn",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-            services: aws_services,
-            rcp_supported_services: rcp_services,
-            global_service_prefixes: BTreeSet::from(["iam".to_owned()]),
-            quotas: AwsQuotas::default(),
-        },
-        azure: AzureSchemaCatalog {
-            builtins: azure_builtins,
-            aliases: [
-                "location",
-                "tags['*']",
-                "Microsoft.Storage/storageAccounts/allowBlobPublicAccess",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        },
-        gcp: GcpSchemaCatalog {
-            managed_constraints: gcp_managed,
-            custom_resources: gcp_custom,
-        },
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../schemas/snapshots/schema-pack.v1.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => panic!("failed to read {}: {e}", path.display()),
+    };
+    match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(e) => panic!("failed to parse {}: {e}", path.display()),
     }
 }
 
@@ -823,4 +733,68 @@ fn golden_specs_pass_structural_validation() {
         }
     }
     assert!(checked >= 5, "expected >= 5 golden specs, found {checked}");
+}
+
+#[test]
+fn compiled_golden_5_bundles_pass_all_62_multi_cloud_conformance_vectors() {
+    let pack = fixture_schema_pack();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pairs = [
+        ("restrict_regions", "tests/golden/01-restrict-regions/spec.json"),
+        ("block_public_storage", "tests/golden/02-block-public-storage/spec.json"),
+        ("require_tags_on_create", "tests/golden/03-require-tags-on-create/spec.json"),
+        ("require_cmk_encryption", "tests/golden/04-require-cmk-encryption/spec.json"),
+        (
+            "protect_audit_logging",
+            "tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json",
+        ),
+    ];
+
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    for (control, spec_rel) in pairs {
+        let spec_raw = match std::fs::read_to_string(root.join(spec_rel)) {
+            Ok(s) => s,
+            Err(e) => panic!("failed reading {spec_rel}: {e}"),
+        };
+        let spec: PolicySpec = match serde_json::from_str(&spec_raw) {
+            Ok(s) => s,
+            Err(e) => panic!("failed parsing {spec_rel}: {e}"),
+        };
+        let out = compile(
+            &spec,
+            &pack,
+            &Lockfile::default(),
+            "2026-12-02T00:00:00Z",
+            &CompileOptions::default(),
+        );
+        let Some(bundle) = out.bundle else {
+            panic!("failed to compile {spec_rel}: {:#?}", out.diagnostics);
+        };
+
+        let suite_rel = format!("conformance/{control}.json");
+        let suite_raw = match std::fs::read_to_string(root.join(&suite_rel)) {
+            Ok(s) => s,
+            Err(e) => panic!("failed reading {suite_rel}: {e}"),
+        };
+        let suite: ConformanceSuite = match serde_json::from_str(&suite_raw) {
+            Ok(s) => s,
+            Err(e) => panic!("failed parsing {suite_rel}: {e}"),
+        };
+        let report = polyscript_sim::evaluate_suite(&bundle, &suite);
+        assert!(report.errors.is_empty(), "{control}: {:?}", report.errors);
+        let mut failure_msgs = String::new();
+        for f in report.failures() {
+            failure_msgs.push_str(&f.failure_report());
+        }
+        assert!(
+            failure_msgs.is_empty(),
+            "compiled bundle for {control} failed behavioral vectors:\n{failure_msgs}"
+        );
+        total += report.total;
+        passed += report.passed;
+    }
+
+    assert_eq!(total, 62);
+    assert_eq!(passed, 62);
 }

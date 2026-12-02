@@ -1,14 +1,984 @@
-//! GCP Managed Org Policy & Custom CEL lowering backend (implemented in ticket `10-gcp-lowering-and-cel`).
+//! GCP Managed Org Policy & Custom CEL lowering backend (ticket `10-gcp-lowering-and-cel`).
+//!
+//! Every approved `(policy, scope)` item lowers to zero or more **bindings**
+//! `(parent_target, constraint_name, rule)` plus org-level `GcpCustomConstraint`s. Bindings that
+//! land on the same `(parent_target, constraint_name)` are merged deterministically by the
+//! **Managed Constraint Conflict Merger**:
+//!
+//! - list allowlists intersect (deny lists union); an empty intersection is
+//!   `E_GCP_CONSTRAINT_CONFLICT`;
+//! - boolean / custom constraints merge when their `enforce` values agree; `true` vs `false` is
+//!   `E_GCP_CONSTRAINT_CONFLICT`. A time-bound waiver survives the merge only when every
+//!   contributing binding is waived (earliest expiry wins), so an unwaived policy is never relaxed.
+//!
+//! Active scope waivers on boolean / custom constraints emit a conditional override on the waived
+//! child target: `enforce: false` while `request.time < timestamp(expiresAt)`, then `enforce: true`.
+//! GCP list constraints cannot express a time-bound exemption, so list waivers stay fail-closed
+//! (the parent allowlist keeps applying).
+//!
+//! Emitted names are verified later by the Pass 6 live-schema gate (`E_SCHEMA_DRIFT`).
 
-use polyscript_ir::GcpBundle;
+use std::collections::{BTreeMap, BTreeSet};
+
+use polyscript_ir::{
+    AuditTarget, Cloud, ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity,
+    EncryptionScope, EscapeHatch, GcpActionType, GcpBundle, GcpCustomConstraint, GcpOrgPolicy,
+    GcpOrgPolicyRule, GcpTargetKind, PolicyDefinition, StorageType, Waiver,
+};
 
 use crate::capability::LoweringItem;
-use crate::lowering::{CloudLoweringResult, LoweringContext};
+use crate::lowering::{ArtifactAttribution, CloudLoweringResult, LoweringContext};
+use crate::regions::resolve_regions_for_cloud;
+use crate::time::UtcTimestamp;
+
+const RESOURCE_LOCATIONS: &str = "constraints/gcp.resourceLocations";
+const PUBLIC_ACCESS_PREVENTION: &str = "constraints/storage.publicAccessPrevention";
+const METHODS_CREATE_UPDATE: &[&str] = &["CREATE", "UPDATE"];
+const METHODS_UPDATE_DELETE: &[&str] = &["UPDATE", "DELETE"];
+/// GCP limits custom constraint IDs (`custom.<id>`) to 70 characters in total.
+const CUSTOM_CONSTRAINT_NAME_MAX: usize = 70;
+
+/// Fixed Custom Org Policy template for a portable intent.
+#[derive(Debug)]
+struct CustomTemplate {
+    short_name: &'static str,
+    display_name: &'static str,
+    description: &'static str,
+    resource_type: &'static str,
+    method_types: &'static [&'static str],
+    condition_cel: &'static str,
+}
+
+const CMK_STORAGE_BUCKET: CustomTemplate = CustomTemplate {
+    short_name: "custom.requireCmkStorageBucket",
+    display_name: "Require CMEK on Cloud Storage Buckets",
+    description: "Deny creating or updating Cloud Storage buckets without a default Cloud KMS key.",
+    resource_type: "storage.googleapis.com/Bucket",
+    method_types: METHODS_CREATE_UPDATE,
+    condition_cel: "!has(resource.encryption.defaultKmsKeyName) || resource.encryption.defaultKmsKeyName == ''",
+};
+
+const CMK_SQL_INSTANCE: CustomTemplate = CustomTemplate {
+    short_name: "custom.requireCmkSqlInstance",
+    display_name: "Require CMEK on Cloud SQL Instances",
+    description: "Deny creating or updating Cloud SQL instances without a disk encryption Cloud KMS key.",
+    resource_type: "sqladmin.googleapis.com/Instance",
+    method_types: METHODS_CREATE_UPDATE,
+    condition_cel: "!has(resource.diskEncryptionConfiguration.kmsKeyName) || resource.diskEncryptionConfiguration.kmsKeyName == ''",
+};
+
+const PROTECT_AUDIT_LOG_SINK: CustomTemplate = CustomTemplate {
+    short_name: "custom.protectAuditLogSink",
+    display_name: "Protect Organization Audit Log Sinks",
+    description: "Deny disabling Cloud Logging sinks or deleting/mutating org-audit-* log sinks.",
+    resource_type: "logging.googleapis.com/LogSink",
+    method_types: METHODS_UPDATE_DELETE,
+    condition_cel: "resource.disabled == true || resource.name.startsWith('org-audit-')",
+};
+
+/// Semantic rule contributed by one policy to one `(target, constraint)` binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RuleSpec {
+    List {
+        allowed: BTreeSet<String>,
+        denied: BTreeSet<String>,
+    },
+    Boolean {
+        enforce: bool,
+        /// RFC 3339 expiry of an active waiver relaxing this binding (only when `enforce`).
+        waiver_expires_at: Option<String>,
+    },
+}
+
+/// One policy's contribution to a `(target, constraint)` binding.
+#[derive(Clone, Debug)]
+struct Contribution {
+    policy_id: String,
+    scope: String,
+    rule: RuleSpec,
+}
+
+/// A custom constraint plus the binding that enforces it, before target resolution.
+#[derive(Debug, Default)]
+struct PolicyLowering {
+    custom_constraints: Vec<GcpCustomConstraint>,
+    bindings: Vec<(String, RuleSpec)>,
+}
+
+type BindingKey = (String, String);
+
+/// Mutable accumulator shared across all items.
+#[derive(Debug, Default)]
+struct Accumulator {
+    custom_by_name: BTreeMap<String, GcpCustomConstraint>,
+    contributions: BTreeMap<BindingKey, Vec<Contribution>>,
+    attribution: ArtifactAttribution,
+    diagnostics: Vec<Diagnostic>,
+}
 
 /// Lower approved GCP items into merged Org Policies and validated Custom Org Policy CEL constraints.
 pub fn lower_gcp(
-    _ctx: &LoweringContext<'_>,
-    _items: &[&LoweringItem],
+    ctx: &LoweringContext<'_>,
+    items: &[&LoweringItem],
 ) -> CloudLoweringResult<GcpBundle> {
-    CloudLoweringResult::default()
+    let mut acc = Accumulator::default();
+
+    for item in items {
+        assert!(
+            item.cloud == Cloud::Gcp,
+            "GCP backend only receives GCP lowering items"
+        );
+        let Some(pol) = ctx.spec.policies.iter().find(|p| p.id == item.policy_id) else {
+            acc.diagnostics.push(invalid_spec(
+                &item.policy_id,
+                Some(&item.scope),
+                format!(
+                    "lowering item references unknown policy `{}`",
+                    item.policy_id
+                ),
+            ));
+            continue;
+        };
+        lower_item(ctx, pol, item, &mut acc);
+    }
+
+    let org_policies = merge_contributions(&acc.contributions, &mut acc.diagnostics);
+    let custom_constraints = sorted_custom_constraints(acc.custom_by_name);
+
+    let bundle = GcpBundle {
+        custom_constraints,
+        org_policies,
+    };
+    assert_bundle_invariants(&bundle);
+
+    CloudLoweringResult {
+        bundle,
+        attribution: acc.attribution,
+        diagnostics: acc.diagnostics,
+    }
+}
+
+fn lower_item(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    item: &LoweringItem,
+    acc: &mut Accumulator,
+) {
+    let targets = gcp_targets(ctx, &item.scope);
+    if targets.is_empty() {
+        acc.diagnostics.push(invalid_spec(
+            &pol.id,
+            Some(&item.scope),
+            format!(
+                "policy `{}` targets GCP on scope `{}`, which binds no GCP targets",
+                pol.id, item.scope
+            ),
+        ));
+        return;
+    }
+    let lowering = match lower_policy(ctx, pol, &item.scope) {
+        Ok(lowering) => lowering,
+        Err(diag) => {
+            acc.diagnostics.push(*diag);
+            return;
+        }
+    };
+
+    let attr_key = (pol.id.clone(), item.scope.clone());
+    let mut attributed: Vec<String> = Vec::new();
+
+    for cc in lowering.custom_constraints {
+        let logical_id = acc
+            .custom_by_name
+            .entry(cc.name.clone())
+            .or_insert(cc)
+            .logical_id
+            .clone();
+        push_unique(&mut attributed, logical_id);
+    }
+
+    let waivers = ctx
+        .active_waivers
+        .get(&pol.id)
+        .map_or(&[][..], Vec::as_slice);
+    for (constraint, rule) in &lowering.bindings {
+        let own_rule = apply_waiver(rule, waiver_expiry_for_scope(waivers, &item.scope));
+        for target in &targets {
+            add_contribution(
+                acc,
+                target,
+                constraint,
+                &pol.id,
+                &item.scope,
+                own_rule.clone(),
+            );
+            push_unique(&mut attributed, org_policy_logical_id(target, constraint));
+        }
+        lower_child_waivers(
+            ctx,
+            pol,
+            item,
+            constraint,
+            rule,
+            waivers,
+            acc,
+            &mut attributed,
+        );
+    }
+
+    assert!(
+        !attributed.is_empty(),
+        "every lowered GCP (policy, scope) is attributed at least one artifact"
+    );
+    acc.attribution
+        .entry(attr_key)
+        .or_default()
+        .extend(attributed);
+}
+
+/// Emit conditional overrides on GCP targets of waived descendant scopes.
+#[allow(clippy::too_many_arguments)]
+fn lower_child_waivers(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    item: &LoweringItem,
+    constraint: &str,
+    rule: &RuleSpec,
+    waivers: &[Waiver],
+    acc: &mut Accumulator,
+    attributed: &mut Vec<String>,
+) {
+    let waived_scopes: BTreeSet<&str> = waivers
+        .iter()
+        .filter_map(|w| w.scope.as_deref())
+        .filter(|s| *s != item.scope && is_descendant_of(ctx, s, &item.scope))
+        .collect();
+    for waived_scope in waived_scopes {
+        let expiry = waiver_expiry_for_scope(waivers, waived_scope);
+        let override_rule = apply_waiver(rule, expiry);
+        if override_rule == *rule {
+            // List constraints cannot express a time-bound exemption: stay fail-closed.
+            continue;
+        }
+        for target in gcp_targets(ctx, waived_scope) {
+            add_contribution(
+                acc,
+                &target,
+                constraint,
+                &pol.id,
+                &item.scope,
+                override_rule.clone(),
+            );
+            push_unique(attributed, org_policy_logical_id(&target, constraint));
+        }
+    }
+}
+
+fn add_contribution(
+    acc: &mut Accumulator,
+    target: &str,
+    constraint: &str,
+    policy_id: &str,
+    scope: &str,
+    rule: RuleSpec,
+) {
+    acc.contributions
+        .entry((target.to_owned(), constraint.to_owned()))
+        .or_default()
+        .push(Contribution {
+            policy_id: policy_id.to_owned(),
+            scope: scope.to_owned(),
+            rule,
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Policy semantics -> custom constraints + constraint bindings
+// ---------------------------------------------------------------------------
+
+fn lower_policy(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    scope: &str,
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    if let Some(hatch) = pol.escape_hatches.get(&Cloud::Gcp) {
+        return lower_escape_hatch(ctx, pol, scope, hatch);
+    }
+    let Some(intent) = &pol.intent else {
+        return Err(unsupported(
+            &pol.id,
+            "policy defines neither a portable intent nor a GCP escape hatch",
+        ));
+    };
+    match intent {
+        ControlIntent::RestrictRegions { regions, .. } => {
+            let allowed = resolve_regions_for_cloud(regions, Cloud::Gcp)
+                .map_err(|msg| invalid_spec_err(&pol.id, Some(scope), msg))?;
+            Ok(binding_only(
+                RESOURCE_LOCATIONS,
+                RuleSpec::List {
+                    allowed: allowed.into_iter().collect(),
+                    denied: BTreeSet::new(),
+                },
+            ))
+        }
+        ControlIntent::BlockPublicStorage { storage_types, .. } => {
+            if !storage_types.contains(&StorageType::Object) {
+                return Err(unsupported(
+                    &pol.id,
+                    "GCP public-access prevention covers object storage only; no requested storage type is enforceable",
+                ));
+            }
+            Ok(binding_only(PUBLIC_ACCESS_PREVENTION, enforced()))
+        }
+        ControlIntent::RequireTagsOnCreate { .. } => Err(unsupported(
+            &pol.id,
+            "GCP Organization Policy has no preventive mandatory-label constraint; use a `gcp_cel` escape hatch",
+        )),
+        ControlIntent::RequireCmkEncryption { scopes, .. } => {
+            let templates: Vec<&CustomTemplate> = cmk_templates(scopes);
+            if templates.is_empty() {
+                return Err(unsupported(
+                    &pol.id,
+                    "no requested encryption scope has a GCP Custom Org Policy CMEK template (supported: object_storage, database)",
+                ));
+            }
+            lower_templates(ctx, pol, scope, &templates)
+        }
+        ControlIntent::ProtectAuditLogging { targets } => {
+            if !targets.contains(&AuditTarget::AuditLogSink) {
+                return Err(unsupported(
+                    &pol.id,
+                    "GCP enforcement of `protect_audit_logging` requires the `audit_log_sink` target",
+                ));
+            }
+            lower_templates(ctx, pol, scope, &[&PROTECT_AUDIT_LOG_SINK])
+        }
+    }
+}
+
+fn cmk_templates(scopes: &[EncryptionScope]) -> Vec<&'static CustomTemplate> {
+    let mut out = Vec::new();
+    if scopes.contains(&EncryptionScope::ObjectStorage) {
+        out.push(&CMK_STORAGE_BUCKET);
+    }
+    if scopes.contains(&EncryptionScope::Database) {
+        out.push(&CMK_SQL_INSTANCE);
+    }
+    out
+}
+
+fn lower_templates(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    scope: &str,
+    templates: &[&CustomTemplate],
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    let parent_org = resolve_parent_org(ctx, &pol.id, scope)?;
+    let base_id = format!("gcp_cc_{}", snake_case(&pol.id));
+    let mut out = PolicyLowering::default();
+    for template in templates {
+        let logical_id = if templates.len() == 1 {
+            base_id.clone()
+        } else {
+            let suffix = template.short_name.trim_start_matches("custom.");
+            format!("{base_id}_{}", snake_case(suffix))
+        };
+        out.custom_constraints.push(GcpCustomConstraint {
+            logical_id,
+            name: format!("{parent_org}/customConstraints/{}", template.short_name),
+            parent_org: parent_org.clone(),
+            display_name: template.display_name.to_owned(),
+            description: template.description.to_owned(),
+            resource_types: vec![template.resource_type.to_owned()],
+            method_types: template
+                .method_types
+                .iter()
+                .map(|m| (*m).to_owned())
+                .collect(),
+            condition_cel: template.condition_cel.to_owned(),
+            action_type: GcpActionType::Deny,
+            source_policy_id: pol.id.clone(),
+        });
+        out.bindings
+            .push((template.short_name.to_owned(), enforced()));
+    }
+    Ok(out)
+}
+
+fn lower_escape_hatch(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    scope: &str,
+    hatch: &EscapeHatch,
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    match hatch {
+        EscapeHatch::GcpOrgPolicy {
+            constraint,
+            enforce,
+            allowed_values,
+            denied_values,
+        } => {
+            if constraint.trim().is_empty() {
+                return Err(invalid_spec_err(
+                    &pol.id,
+                    Some(scope),
+                    "GCP org policy escape hatch has an empty `constraint`".to_owned(),
+                ));
+            }
+            let rule = if allowed_values.is_empty() && denied_values.is_empty() {
+                RuleSpec::Boolean {
+                    enforce: enforce.unwrap_or(true),
+                    waiver_expires_at: None,
+                }
+            } else {
+                RuleSpec::List {
+                    allowed: allowed_values.iter().cloned().collect(),
+                    denied: denied_values.iter().cloned().collect(),
+                }
+            };
+            Ok(binding_only(constraint, rule))
+        }
+        EscapeHatch::GcpCel {
+            resource_types,
+            method_types,
+            condition_cel,
+            action_type,
+        } => lower_cel_hatch(
+            ctx,
+            pol,
+            scope,
+            resource_types,
+            method_types,
+            condition_cel,
+            *action_type,
+        ),
+        EscapeHatch::AwsScp { .. }
+        | EscapeHatch::AwsRcp { .. }
+        | EscapeHatch::AzurePolicy { .. } => Err(invalid_spec_err(
+            &pol.id,
+            Some(scope),
+            "GCP escape hatch must be `gcp_org_policy` or `gcp_cel`".to_owned(),
+        )),
+    }
+}
+
+fn lower_cel_hatch(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    scope: &str,
+    resource_types: &[String],
+    method_types: &[String],
+    condition_cel: &str,
+    action_type: GcpActionType,
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    if resource_types.is_empty() || method_types.is_empty() {
+        return Err(invalid_spec_err(
+            &pol.id,
+            Some(scope),
+            "`gcp_cel` escape hatch requires at least one resource type and one method type"
+                .to_owned(),
+        ));
+    }
+    let short_name = format!("custom.{}", lower_camel_case(&pol.id));
+    if short_name.len() > CUSTOM_CONSTRAINT_NAME_MAX {
+        return Err(invalid_spec_err(
+            &pol.id,
+            Some(scope),
+            format!(
+                "derived GCP custom constraint name `{short_name}` exceeds {CUSTOM_CONSTRAINT_NAME_MAX} characters; shorten the policy id"
+            ),
+        ));
+    }
+    let parent_org = resolve_parent_org(ctx, &pol.id, scope)?;
+    let description = if pol.description.is_empty() {
+        format!("Polyscript custom constraint for policy `{}`.", pol.id)
+    } else {
+        pol.description.clone()
+    };
+    let cc = GcpCustomConstraint {
+        logical_id: format!("gcp_cc_{}", snake_case(&pol.id)),
+        name: format!("{parent_org}/customConstraints/{short_name}"),
+        parent_org,
+        display_name: format!("Polyscript {}", pol.id),
+        description,
+        resource_types: resource_types.to_vec(),
+        method_types: method_types.to_vec(),
+        condition_cel: condition_cel.to_owned(),
+        action_type,
+        source_policy_id: pol.id.clone(),
+    };
+    Ok(PolicyLowering {
+        custom_constraints: vec![cc],
+        bindings: vec![(short_name, enforced())],
+    })
+}
+
+fn binding_only(constraint: &str, rule: RuleSpec) -> PolicyLowering {
+    PolicyLowering {
+        custom_constraints: Vec::new(),
+        bindings: vec![(constraint.to_owned(), rule)],
+    }
+}
+
+const fn enforced() -> RuleSpec {
+    RuleSpec::Boolean {
+        enforce: true,
+        waiver_expires_at: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OrgGraph helpers
+// ---------------------------------------------------------------------------
+
+fn gcp_targets(ctx: &LoweringContext<'_>, scope: &str) -> Vec<String> {
+    ctx.spec
+        .org
+        .scopes
+        .get(scope)
+        .map(|node| node.targets.gcp.iter().map(|t| t.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Walk `scope` and its ancestors for the GCP organization owning Custom Org Policy constraints.
+fn resolve_parent_org(
+    ctx: &LoweringContext<'_>,
+    policy_id: &str,
+    scope: &str,
+) -> Result<String, Box<Diagnostic>> {
+    let scopes = &ctx.spec.org.scopes;
+    let mut current = Some(scope);
+    for _ in 0..=scopes.len() {
+        let Some(name) = current else { break };
+        let Some(node) = scopes.get(name) else { break };
+        if let Some(org) = node
+            .targets
+            .gcp
+            .iter()
+            .find(|t| t.kind == GcpTargetKind::Organization)
+        {
+            assert!(
+                !org.id.is_empty(),
+                "resolved GCP organization id is non-empty"
+            );
+            return Ok(org.id.clone());
+        }
+        current = node.parent.as_deref();
+    }
+    // Fall back to the unique organization declared anywhere in the OrgGraph.
+    let orgs: BTreeSet<&str> = scopes
+        .values()
+        .flat_map(|n| n.targets.gcp.iter())
+        .filter(|t| t.kind == GcpTargetKind::Organization)
+        .map(|t| t.id.as_str())
+        .collect();
+    match orgs.into_iter().collect::<Vec<_>>().as_slice() {
+        [only] => Ok((*only).to_owned()),
+        _ => Err(invalid_spec_err(
+            policy_id,
+            Some(scope),
+            format!(
+                "cannot resolve a unique GCP organization (`organizations/<id>`) for Custom Org Policy constraints on scope `{scope}`"
+            ),
+        )),
+    }
+}
+
+/// True when `candidate` is a strict or non-strict descendant of `ancestor` in the OrgGraph.
+fn is_descendant_of(ctx: &LoweringContext<'_>, candidate: &str, ancestor: &str) -> bool {
+    let scopes = &ctx.spec.org.scopes;
+    let mut current = Some(candidate);
+    for _ in 0..=scopes.len() {
+        let Some(name) = current else { return false };
+        if name == ancestor {
+            return true;
+        }
+        current = scopes.get(name).and_then(|n| n.parent.as_deref());
+    }
+    false
+}
+
+/// Latest expiry among active waivers naming `scope` (any active waiver relaxes the scope).
+fn waiver_expiry_for_scope(waivers: &[Waiver], scope: &str) -> Option<String> {
+    waivers
+        .iter()
+        .filter(|w| w.scope.as_deref() == Some(scope))
+        .max_by_key(|w| expiry_key(&w.expires_at))
+        .map(|w| w.expires_at.clone())
+}
+
+/// Order key for RFC 3339 expiries (Pass 2 only activates waivers with parseable timestamps).
+fn expiry_key(expires_at: &str) -> Option<UtcTimestamp> {
+    UtcTimestamp::parse_rfc3339_utc(expires_at).ok()
+}
+
+fn apply_waiver(rule: &RuleSpec, expiry: Option<String>) -> RuleSpec {
+    match (rule, expiry) {
+        (RuleSpec::Boolean { enforce: true, .. }, Some(expires_at)) => RuleSpec::Boolean {
+            enforce: true,
+            waiver_expires_at: Some(expires_at),
+        },
+        _ => rule.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Managed Constraint Conflict Merger
+// ---------------------------------------------------------------------------
+
+fn merge_contributions(
+    contributions: &BTreeMap<BindingKey, Vec<Contribution>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<GcpOrgPolicy> {
+    let mut out = Vec::new();
+    for ((target, constraint), contribs) in contributions {
+        assert!(
+            !contribs.is_empty(),
+            "every GCP binding has at least one contribution"
+        );
+        let mut sorted = contribs.clone();
+        sorted.sort_by(|a, b| a.policy_id.cmp(&b.policy_id).then(a.scope.cmp(&b.scope)));
+        match merge_rules(&sorted) {
+            Ok(rule) => {
+                let source_policy_ids: Vec<String> = sorted
+                    .iter()
+                    .map(|c| c.policy_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                out.push(GcpOrgPolicy {
+                    logical_id: org_policy_logical_id(target, constraint),
+                    parent_target: target.clone(),
+                    constraint_name: constraint.clone(),
+                    inherit_from_parent: false,
+                    reset: false,
+                    rules: render_rules(&rule),
+                    source_policy_ids,
+                });
+            }
+            Err(detail) => diagnostics.push(conflict(target, constraint, &sorted, &detail)),
+        }
+    }
+    out.sort_by(|a, b| a.logical_id.cmp(&b.logical_id));
+    out
+}
+
+fn merge_rules(contribs: &[Contribution]) -> Result<RuleSpec, String> {
+    let mut merged = contribs[0].rule.clone();
+    for next in &contribs[1..] {
+        merged = merge_pair(merged, &next.rule)?;
+    }
+    if let RuleSpec::List { allowed, .. } = &merged {
+        let any_allowlist = contribs
+            .iter()
+            .any(|c| matches!(&c.rule, RuleSpec::List { allowed, .. } if !allowed.is_empty()));
+        if any_allowlist && allowed.is_empty() {
+            return Err("allowedValues intersection is empty".to_owned());
+        }
+    }
+    Ok(merged)
+}
+
+fn merge_pair(left: RuleSpec, right: &RuleSpec) -> Result<RuleSpec, String> {
+    match (left, right) {
+        (
+            RuleSpec::List {
+                allowed: la,
+                denied: ld,
+            },
+            RuleSpec::List {
+                allowed: ra,
+                denied: rd,
+            },
+        ) => {
+            let allowed = match (la.is_empty(), ra.is_empty()) {
+                (true, _) => ra.clone(),
+                (_, true) => la,
+                (false, false) => la.intersection(ra).cloned().collect(),
+            };
+            let denied = ld.union(rd).cloned().collect();
+            Ok(RuleSpec::List { allowed, denied })
+        }
+        (
+            RuleSpec::Boolean {
+                enforce: le,
+                waiver_expires_at: lw,
+            },
+            RuleSpec::Boolean {
+                enforce: re,
+                waiver_expires_at: rw,
+            },
+        ) => {
+            if le != *re {
+                return Err(format!(
+                    "contradictory boolean enforcement (`enforce: {le}` vs `enforce: {re}`)"
+                ));
+            }
+            // A waiver survives only if every contribution is waived; the earliest expiry wins.
+            let waiver_expires_at = match (lw, rw) {
+                (Some(l), Some(r)) => Some(if expiry_key(&l) <= expiry_key(r) {
+                    l
+                } else {
+                    r.clone()
+                }),
+                _ => None,
+            };
+            Ok(RuleSpec::Boolean {
+                enforce: le,
+                waiver_expires_at,
+            })
+        }
+        _ => Err("list and boolean rules target the same constraint".to_owned()),
+    }
+}
+
+fn render_rules(rule: &RuleSpec) -> Vec<GcpOrgPolicyRule> {
+    let base = GcpOrgPolicyRule {
+        enforce: None,
+        allow_all: None,
+        deny_all: None,
+        allowed_values: Vec::new(),
+        denied_values: Vec::new(),
+        condition_cel: None,
+    };
+    match rule {
+        RuleSpec::List { allowed, denied } => vec![GcpOrgPolicyRule {
+            allowed_values: allowed.iter().cloned().collect(),
+            denied_values: denied.iter().cloned().collect(),
+            ..base
+        }],
+        RuleSpec::Boolean {
+            enforce,
+            waiver_expires_at: None,
+        } => vec![GcpOrgPolicyRule {
+            enforce: Some(*enforce),
+            ..base
+        }],
+        RuleSpec::Boolean {
+            enforce,
+            waiver_expires_at: Some(expires_at),
+        } => {
+            assert!(
+                *enforce,
+                "only enforced GCP bindings carry a waiver override"
+            );
+            vec![
+                GcpOrgPolicyRule {
+                    enforce: Some(false),
+                    condition_cel: Some(format!("request.time < timestamp('{expires_at}')")),
+                    ..base.clone()
+                },
+                GcpOrgPolicyRule {
+                    enforce: Some(true),
+                    ..base
+                },
+            ]
+        }
+    }
+}
+
+fn sorted_custom_constraints(
+    by_name: BTreeMap<String, GcpCustomConstraint>,
+) -> Vec<GcpCustomConstraint> {
+    let mut out: Vec<GcpCustomConstraint> = by_name.into_values().collect();
+    out.sort_by(|a, b| a.logical_id.cmp(&b.logical_id).then(a.name.cmp(&b.name)));
+    out
+}
+
+fn assert_bundle_invariants(bundle: &GcpBundle) {
+    for op in &bundle.org_policies {
+        assert!(
+            !op.rules.is_empty(),
+            "every GCP org policy has at least one rule"
+        );
+        assert!(
+            !op.source_policy_ids.is_empty()
+                && op.source_policy_ids.windows(2).all(|w| w[0] < w[1]),
+            "GCP org policy source ids are non-empty, sorted, and unique"
+        );
+        assert!(
+            op.rules
+                .iter()
+                .filter(|r| r.condition_cel.is_none())
+                .count()
+                == 1,
+            "every GCP org policy has exactly one unconditional (default) rule"
+        );
+    }
+    for cc in &bundle.custom_constraints {
+        assert!(
+            cc.name
+                .starts_with(&format!("{}/customConstraints/custom.", cc.parent_org)),
+            "every GCP custom constraint is named under its parent organization"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Naming & diagnostics
+// ---------------------------------------------------------------------------
+
+/// `gcp_orgpol_<target>_<constraint>`, e.g. `gcp_orgpol_folders_987654321_gcp_resource_locations`.
+fn org_policy_logical_id(target: &str, constraint: &str) -> String {
+    let short = constraint
+        .strip_prefix("constraints/")
+        .unwrap_or(constraint);
+    format!("gcp_orgpol_{}_{}", snake_case(target), snake_case(short))
+}
+
+/// Lower snake_case with camelCase boundaries split and non-alphanumerics collapsed to `_`.
+fn snake_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut prev_lower_or_digit = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower_or_digit && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            prev_lower_or_digit = false;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// `deny-external-ip` -> `denyExternalIp` (alphanumeric only, leading letter guaranteed).
+fn lower_camel_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut upper_next = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if out.is_empty() {
+                if !ch.is_ascii_alphabetic() {
+                    out.push('p');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else if upper_next {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(ch);
+            }
+            upper_next = false;
+        } else {
+            upper_next = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("polyscriptPolicy");
+    }
+    out
+}
+
+fn push_unique(list: &mut Vec<String>, id: String) {
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
+fn conflict(target: &str, constraint: &str, contribs: &[Contribution], detail: &str) -> Diagnostic {
+    let parts: Vec<String> = contribs
+        .iter()
+        .map(|c| {
+            format!(
+                "policy `{}` (scope `{}`) {}",
+                c.policy_id,
+                c.scope,
+                describe_rule(&c.rule)
+            )
+        })
+        .collect();
+    let policy_ids: BTreeSet<&str> = contribs.iter().map(|c| c.policy_id.as_str()).collect();
+    let scopes: BTreeSet<&str> = contribs.iter().map(|c| c.scope.as_str()).collect();
+    Diagnostic {
+        code: DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT,
+        severity: DiagnosticSeverity::Error,
+        policy_id: policy_ids.first().map(|s| (*s).to_owned()),
+        cloud: Some(Cloud::Gcp),
+        scope: Some(scopes.into_iter().collect::<Vec<_>>().join(",")),
+        source_span: None,
+        message: format!(
+            "conflicting GCP Org Policies for `{constraint}` on `{target}` ({detail}): {}; conflicting policies: [{}]",
+            parts.join("; "),
+            policy_ids.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+        remediation: Some(
+            "Align the conflicting policies so their allowed values overlap (or their `enforce` values agree), or scope them to different targets.".to_owned(),
+        ),
+    }
+}
+
+fn describe_rule(rule: &RuleSpec) -> String {
+    match rule {
+        RuleSpec::List { allowed, denied } => format!(
+            "allows [{}] denies [{}]",
+            allowed.iter().cloned().collect::<Vec<_>>().join(", "),
+            denied.iter().cloned().collect::<Vec<_>>().join(", ")
+        ),
+        RuleSpec::Boolean { enforce, .. } => format!("sets enforce={enforce}"),
+    }
+}
+
+fn invalid_spec(policy_id: &str, scope: Option<&str>, message: String) -> Diagnostic {
+    Diagnostic {
+        code: DiagnosticCode::E_INVALID_SPEC,
+        severity: DiagnosticSeverity::Error,
+        policy_id: Some(policy_id.to_owned()),
+        cloud: Some(Cloud::Gcp),
+        scope: scope.map(str::to_owned),
+        source_span: None,
+        message,
+        remediation: None,
+    }
+}
+
+fn invalid_spec_err(policy_id: &str, scope: Option<&str>, message: String) -> Box<Diagnostic> {
+    Box::new(invalid_spec(policy_id, scope, message))
+}
+
+fn unsupported(policy_id: &str, reason: &str) -> Box<Diagnostic> {
+    Box::new(Diagnostic {
+        code: DiagnosticCode::E_UNSUPPORTED_CONTROL,
+        severity: DiagnosticSeverity::Error,
+        policy_id: Some(policy_id.to_owned()),
+        cloud: Some(Cloud::Gcp),
+        scope: None,
+        source_span: None,
+        message: format!("policy `{policy_id}` cannot be enforced preventively on `gcp`: {reason}"),
+        remediation: Some(
+            "Provide a `gcp_org_policy` / `gcp_cel` escape hatch, remove `gcp` from `.clouds(...)`, or adjust the intent.".to_owned(),
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn naming_helpers() {
+        assert_eq!(snake_case("folders/987654321"), "folders_987654321");
+        assert_eq!(
+            snake_case("gcp.resourceLocations"),
+            "gcp_resource_locations"
+        );
+        assert_eq!(
+            snake_case("custom.requireCmkStorageBucket"),
+            "custom_require_cmk_storage_bucket"
+        );
+        assert_eq!(
+            snake_case("require-cmk-encryption"),
+            "require_cmk_encryption"
+        );
+        assert_eq!(lower_camel_case("deny-external-ip"), "denyExternalIp");
+        assert_eq!(lower_camel_case("9lives"), "p9lives");
+    }
 }
