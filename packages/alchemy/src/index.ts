@@ -3,3 +3,5 @@
  * Owned by ticket `13-alchemy-adapter`.
  */
 export const POLICY_BUNDLE_VERSION = "policy-bundle.v1" as const;
+
+export type * from "./generated/policy-bundle.ts";

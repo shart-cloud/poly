@@ -1,0 +1,756 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PolicyBundle",
+  "description": "Versioned, deterministic, IaC-agnostic compiled policy bundle.",
+  "type": "object",
+  "required": [
+    "aws",
+    "azure",
+    "coverage",
+    "gcp",
+    "schemaLock",
+    "schemaVersion"
+  ],
+  "properties": {
+    "aws": {
+      "$ref": "#/definitions/AwsBundle"
+    },
+    "azure": {
+      "$ref": "#/definitions/AzureBundle"
+    },
+    "coverage": {
+      "$ref": "#/definitions/CoverageReport"
+    },
+    "gcp": {
+      "$ref": "#/definitions/GcpBundle"
+    },
+    "schemaLock": {
+      "$ref": "#/definitions/BundleSchemaLock"
+    },
+    "schemaVersion": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AwsBundle": {
+      "description": "Finalized AWS Organizations policies (already minified & packed) and attachment edges.",
+      "type": "object",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AwsPolicyAttachment"
+          }
+        },
+        "rcps": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AwsPolicyDoc"
+          }
+        },
+        "scps": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AwsPolicyDoc"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsPolicyAttachment": {
+      "description": "Attachment edge binding one AWS SCP/RCP to a Root, OU, or Account target ID.",
+      "type": "object",
+      "required": [
+        "logicalId",
+        "policyLogicalId",
+        "policyType",
+        "targetId"
+      ],
+      "properties": {
+        "logicalId": {
+          "type": "string"
+        },
+        "policyLogicalId": {
+          "type": "string"
+        },
+        "policyType": {
+          "$ref": "#/definitions/AwsPolicyType"
+        },
+        "targetId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsPolicyDoc": {
+      "description": "One packed AWS SCP or RCP ready to be provisioned by any IaC adapter.",
+      "type": "object",
+      "required": [
+        "byteLen",
+        "description",
+        "documentJson",
+        "logicalId",
+        "name",
+        "policyType",
+        "sourcePolicyIds",
+        "statementIds"
+      ],
+      "properties": {
+        "byteLen": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "description": {
+          "type": "string"
+        },
+        "documentJson": {
+          "description": "Canonically minified IAM policy JSON string (`byte_len <= 5120`).",
+          "type": "string"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "policyType": {
+          "$ref": "#/definitions/AwsPolicyType"
+        },
+        "sourcePolicyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "statementIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsPolicyType": {
+      "description": "AWS Organizations policy type.",
+      "type": "string",
+      "enum": [
+        "SERVICE_CONTROL_POLICY",
+        "RESOURCE_CONTROL_POLICY"
+      ]
+    },
+    "AzureAssignment": {
+      "description": "Assignment binding a built-in definition, custom definition, or Initiative to an Azure scope.",
+      "type": "object",
+      "required": [
+        "displayName",
+        "enforcementMode",
+        "logicalId",
+        "name",
+        "policyRef",
+        "scopeId",
+        "sourcePolicyIds"
+      ],
+      "properties": {
+        "displayName": {
+          "type": "string"
+        },
+        "enforcementMode": {
+          "$ref": "#/definitions/AzureEnforcementMode"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parameterValues": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": true
+        },
+        "policyRef": {
+          "$ref": "#/definitions/AzurePolicyRef"
+        },
+        "scopeId": {
+          "type": "string"
+        },
+        "sourcePolicyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureBundle": {
+      "description": "Finalized Azure Policy definitions, Initiatives, assignments, and time-bound exemptions.",
+      "type": "object",
+      "properties": {
+        "assignments": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureAssignment"
+          }
+        },
+        "customDefinitions": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureCustomDefinition"
+          }
+        },
+        "exemptions": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureExemption"
+          }
+        },
+        "initiatives": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureInitiative"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureCustomDefinition": {
+      "description": "Custom Azure Policy Definition (only emitted when no verified built-in covers the control).",
+      "type": "object",
+      "required": [
+        "description",
+        "displayName",
+        "logicalId",
+        "managementGroupId",
+        "mode",
+        "name",
+        "policyRule",
+        "sourcePolicyId"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "managementGroupId": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parameters": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": true
+        },
+        "policyRule": true,
+        "sourcePolicyId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureEnforcementMode": {
+      "description": "Azure Policy enforcement mode on an assignment.",
+      "type": "string",
+      "enum": [
+        "Default",
+        "DoNotEnforce"
+      ]
+    },
+    "AzureExemption": {
+      "description": "Time-bound Azure Policy Exemption generated from an active `Waiver`.",
+      "type": "object",
+      "required": [
+        "assignmentLogicalId",
+        "category",
+        "description",
+        "expiresOn",
+        "logicalId",
+        "name",
+        "scopeId",
+        "waiverId"
+      ],
+      "properties": {
+        "assignmentLogicalId": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "expiresOn": {
+          "type": "string"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scopeId": {
+          "type": "string"
+        },
+        "waiverId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureInitiative": {
+      "description": "Azure Policy Set Definition (Initiative) grouping multiple preventive policies on a scope.",
+      "type": "object",
+      "required": [
+        "description",
+        "displayName",
+        "logicalId",
+        "managementGroupId",
+        "members",
+        "name",
+        "sourcePolicyIds"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "managementGroupId": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureInitiativeMember"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "sourcePolicyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureInitiativeMember": {
+      "description": "One member policy inside an Azure Policy Initiative (`PolicySetDefinition`).",
+      "type": "object",
+      "required": [
+        "policyRef",
+        "referenceId"
+      ],
+      "properties": {
+        "parameterValues": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": true
+        },
+        "policyRef": {
+          "$ref": "#/definitions/AzurePolicyRef"
+        },
+        "referenceId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzurePolicyRef": {
+      "description": "Reference to either a verified Azure built-in Policy ID or a custom definition in this bundle.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "definitionId",
+            "guid",
+            "kind"
+          ],
+          "properties": {
+            "definitionId": {
+              "type": "string"
+            },
+            "guid": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "builtin"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "logicalId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "custom"
+              ]
+            },
+            "logicalId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "logicalId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "initiative"
+              ]
+            },
+            "logicalId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "BundleSchemaLock": {
+      "description": "Exact `SchemaPack` provenance pinned into a compiled `PolicyBundle`.",
+      "type": "object",
+      "required": [
+        "digestSha256",
+        "fetchedAtUtc",
+        "schemaPackVersion"
+      ],
+      "properties": {
+        "digestSha256": {
+          "type": "string"
+        },
+        "fetchedAtUtc": {
+          "type": "string"
+        },
+        "schemaPackVersion": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cloud": {
+      "description": "Supported cloud providers for v0.1 preventive guardrails.",
+      "type": "string",
+      "enum": [
+        "aws",
+        "azure",
+        "gcp"
+      ]
+    },
+    "CoverageEntry": {
+      "description": "Coverage accounting record for one `(policy_id, cloud, scope)` tuple.",
+      "type": "object",
+      "required": [
+        "artifactLogicalIds",
+        "cloud",
+        "fidelity",
+        "policyId",
+        "scope",
+        "status"
+      ],
+      "properties": {
+        "artifactLogicalIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cloud": {
+          "$ref": "#/definitions/Cloud"
+        },
+        "fidelity": {
+          "$ref": "#/definitions/Fidelity"
+        },
+        "policyId": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/CoverageStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CoverageReport": {
+      "description": "Complete coverage matrix emitted on every compile so nothing is silently dropped.",
+      "type": "object",
+      "required": [
+        "entries",
+        "generatedAtUtc",
+        "schemaVersion"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CoverageEntry"
+          }
+        },
+        "generatedAtUtc": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CoverageStatus": {
+      "description": "Outcome for a single `(policy_id, cloud, scope)` tuple during compilation.",
+      "type": "string",
+      "enum": [
+        "enforced",
+        "skipped",
+        "failed"
+      ]
+    },
+    "Fidelity": {
+      "description": "Honest classification of how faithfully a target cloud enforces a control preventively.",
+      "oneOf": [
+        {
+          "description": "Fully enforced preventively at control-plane admission/API time.",
+          "type": "string",
+          "enum": [
+            "preventive_full"
+          ]
+        },
+        {
+          "description": "Enforced preventively with known semantic gaps (must carry a rationale).",
+          "type": "string",
+          "enum": [
+            "preventive_partial"
+          ]
+        },
+        {
+          "description": "Cannot be enforced preventively on this cloud engine.",
+          "type": "string",
+          "enum": [
+            "unsupported"
+          ]
+        }
+      ]
+    },
+    "GcpActionType": {
+      "description": "GCP Custom Org Policy enforcement action.",
+      "type": "string",
+      "enum": [
+        "ALLOW",
+        "DENY"
+      ]
+    },
+    "GcpBundle": {
+      "description": "Finalized GCP Organization Policies and Custom Org Policy CEL constraints.",
+      "type": "object",
+      "properties": {
+        "customConstraints": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GcpCustomConstraint"
+          }
+        },
+        "orgPolicies": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GcpOrgPolicy"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpCustomConstraint": {
+      "description": "GCP Custom Organization Policy constraint backed by a validated CEL expression.",
+      "type": "object",
+      "required": [
+        "actionType",
+        "conditionCel",
+        "description",
+        "displayName",
+        "logicalId",
+        "methodTypes",
+        "name",
+        "parentOrg",
+        "resourceTypes",
+        "sourcePolicyId"
+      ],
+      "properties": {
+        "actionType": {
+          "$ref": "#/definitions/GcpActionType"
+        },
+        "conditionCel": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "methodTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "description": "Full resource name (e.g., `\"organizations/123456789/customConstraints/custom.requireCmk\"`).",
+          "type": "string"
+        },
+        "parentOrg": {
+          "type": "string"
+        },
+        "resourceTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sourcePolicyId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpOrgPolicy": {
+      "description": "GCP Organization Policy binding a managed or custom constraint to an org/folder/project.",
+      "type": "object",
+      "required": [
+        "constraintName",
+        "logicalId",
+        "parentTarget",
+        "rules",
+        "sourcePolicyIds"
+      ],
+      "properties": {
+        "constraintName": {
+          "type": "string"
+        },
+        "inheritFromParent": {
+          "default": false,
+          "type": "boolean"
+        },
+        "logicalId": {
+          "type": "string"
+        },
+        "parentTarget": {
+          "type": "string"
+        },
+        "reset": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GcpOrgPolicyRule"
+          }
+        },
+        "sourcePolicyIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpOrgPolicyRule": {
+      "description": "One rule inside a GCP Org Policy spec.",
+      "type": "object",
+      "properties": {
+        "allowAll": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allowedValues": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conditionCel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deniedValues": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "denyAll": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enforce": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

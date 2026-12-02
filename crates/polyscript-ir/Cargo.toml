@@ -4,5 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+
+[[bin]]
+name = "polyscript-ir-gen"
+path = "src/bin/export_schemas.rs"
+
 [lints]
 workspace = true

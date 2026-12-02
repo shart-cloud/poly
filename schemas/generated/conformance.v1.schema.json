@@ -1,0 +1,191 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ConformanceSuite",
+  "description": "Collection of behavioral test vectors for one `ControlIntent`.",
+  "type": "object",
+  "required": [
+    "control",
+    "schemaVersion",
+    "vectors"
+  ],
+  "properties": {
+    "control": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "string"
+    },
+    "vectors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ConformanceVector"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Cloud": {
+      "description": "Supported cloud providers for v0.1 preventive guardrails.",
+      "type": "string",
+      "enum": [
+        "aws",
+        "azure",
+        "gcp"
+      ]
+    },
+    "ConformanceVector": {
+      "description": "One positive or negative behavioral simulation test case.",
+      "type": "object",
+      "required": [
+        "cloud",
+        "description",
+        "expected",
+        "id",
+        "input",
+        "nowUtc",
+        "targetPath"
+      ],
+      "properties": {
+        "cloud": {
+          "$ref": "#/definitions/Cloud"
+        },
+        "description": {
+          "type": "string"
+        },
+        "expected": {
+          "$ref": "#/definitions/ExpectedDecision"
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/SimInput"
+        },
+        "nowUtc": {
+          "description": "Injected RFC 3339 UTC timestamp for deterministic waiver-expiry testing.",
+          "type": "string"
+        },
+        "targetPath": {
+          "description": "Ordered hierarchy path from org root down to the evaluated target ID.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ExpectedDecision": {
+      "description": "Expected evaluation outcome for a behavioral test vector.",
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny"
+      ]
+    },
+    "SimInput": {
+      "description": "Cloud-specific simulated request or resource payload evaluated by `polyscript-sim`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "action",
+            "kind",
+            "principalArn",
+            "resource"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "context": {
+              "default": {},
+              "type": "object",
+              "additionalProperties": true
+            },
+            "isRcpCheck": {
+              "default": false,
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "aws_api_call"
+              ]
+            },
+            "principalArn": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "location",
+            "properties",
+            "resourceType"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "azure_arm_resource"
+              ]
+            },
+            "location": {
+              "type": "string"
+            },
+            "properties": true,
+            "resourceType": {
+              "type": "string"
+            },
+            "tags": {
+              "default": {},
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "method",
+            "resource",
+            "resourceType"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "gcp_resource_op"
+              ]
+            },
+            "location": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string"
+            },
+            "resource": true,
+            "resourceType": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

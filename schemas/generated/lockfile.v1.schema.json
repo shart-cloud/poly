@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Lockfile",
+  "description": "State-stability lockfile preventing unnecessary SCP/RCP slot churn across compiles.",
+  "type": "object",
+  "required": [
+    "schemaVersion"
+  ],
+  "properties": {
+    "awsRcpSlots": {
+      "description": "Map from AWS target ID to its locked RCP slots.",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/AwsScpSlotLock"
+        }
+      }
+    },
+    "awsScpSlots": {
+      "description": "Map from AWS target ID (root/OU/account) to its locked SCP slots.",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/AwsScpSlotLock"
+        }
+      }
+    },
+    "schemaVersion": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AwsScpSlotLock": {
+      "description": "Locked statement placement inside one AWS SCP/RCP slot for a given target ID.",
+      "type": "object",
+      "required": [
+        "slotId",
+        "statementIds"
+      ],
+      "properties": {
+        "slotId": {
+          "description": "Stable slot logical ID (e.g., `aws_scp_ou_ab12_prod0001_slot_0`).",
+          "type": "string"
+        },
+        "statementIds": {
+          "description": "Ordered statement IDs pinned to this slot.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

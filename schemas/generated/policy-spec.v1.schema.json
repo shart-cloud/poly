@@ -1,0 +1,769 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PolicySpec",
+  "description": "Top-level input specification accepted by `polyscript-core::compile`.",
+  "type": "object",
+  "required": [
+    "org",
+    "policies",
+    "schemaVersion"
+  ],
+  "properties": {
+    "org": {
+      "$ref": "#/definitions/OrgGraph"
+    },
+    "policies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PolicyDefinition"
+      }
+    },
+    "schemaVersion": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AuditTarget": {
+      "description": "Audit/governance planes targeted by `protect_audit_logging`.",
+      "type": "string",
+      "enum": [
+        "cloud_trail",
+        "activity_log",
+        "audit_log_sink",
+        "org_membership"
+      ]
+    },
+    "AwsTarget": {
+      "description": "Concrete AWS target binding.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/AwsTargetKind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsTargetKind": {
+      "description": "AWS Organizations target level.",
+      "type": "string",
+      "enum": [
+        "root",
+        "ou",
+        "account"
+      ]
+    },
+    "AzureTarget": {
+      "description": "Concrete Azure target binding.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureTargetKind": {
+      "description": "Azure Resource Manager scope level.",
+      "type": "string",
+      "enum": [
+        "management_group",
+        "subscription"
+      ]
+    },
+    "BreakGlassConfig": {
+      "description": "Emergency / IaC deployer principals excluded from preventive deny statements.",
+      "type": "object",
+      "properties": {
+        "awsPrincipalArns": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "azurePrincipalIds": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gcpPrincipals": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cloud": {
+      "description": "Supported cloud providers for v0.1 preventive guardrails.",
+      "type": "string",
+      "enum": [
+        "aws",
+        "azure",
+        "gcp"
+      ]
+    },
+    "CloudTargets": {
+      "description": "Concrete cloud targets bound to a logical scope.",
+      "type": "object",
+      "properties": {
+        "aws": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AwsTarget"
+          }
+        },
+        "azure": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AzureTarget"
+          }
+        },
+        "gcp": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GcpTarget"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ControlIntent": {
+      "description": "Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1).",
+      "oneOf": [
+        {
+          "description": "Restrict cloud resource creation/API calls to approved regions/locations.",
+          "type": "object",
+          "required": [
+            "kind",
+            "regions"
+          ],
+          "properties": {
+            "exemptGlobalServices": {
+              "default": true,
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "restrict_regions"
+              ]
+            },
+            "regions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Prevent public access to storage services (and optionally enforce org perimeter RCP on AWS).",
+          "type": "object",
+          "required": [
+            "kind",
+            "storageTypes"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "block_public_storage"
+              ]
+            },
+            "requireOrgPerimeterRcp": {
+              "default": false,
+              "type": "boolean"
+            },
+            "storageTypes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/StorageType"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Require mandatory tags/labels at resource creation time.",
+          "type": "object",
+          "required": [
+            "kind",
+            "requiredTags",
+            "resourceTypes"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "require_tags_on_create"
+              ]
+            },
+            "requiredTags": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/definitions/TagConstraint"
+              }
+            },
+            "resourceTypes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Require customer-managed encryption keys (CMK/KMS) for targeted scopes.",
+          "type": "object",
+          "required": [
+            "kind",
+            "scopes"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "require_cmk_encryption"
+              ]
+            },
+            "kmsKeyPattern": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/EncryptionScope"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Prevent disabling or tampering with org audit logging and governance trails.",
+          "type": "object",
+          "required": [
+            "kind",
+            "targets"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "protect_audit_logging"
+              ]
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/AuditTarget"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EncryptionScope": {
+      "description": "Encryption scopes targeted by `require_cmk_encryption`.",
+      "type": "string",
+      "enum": [
+        "object_storage",
+        "block_storage",
+        "database",
+        "secrets"
+      ]
+    },
+    "EnforcementMode": {
+      "description": "Requested enforcement mode on a policy.\n\nNote: v0.1 is preventive-only (ADR 0004). `Audit` is accepted in `PolicySpec` so the compiler can emit a structured `E_PREVENTIVE_ONLY` diagnostic rather than a raw JSON parse failure.",
+      "type": "string",
+      "enum": [
+        "enforce",
+        "audit"
+      ]
+    },
+    "EscapeHatch": {
+      "description": "Provider-native escape hatch participating in scoping, waivers, packing, and schema gating.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "statements"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "aws_scp"
+              ]
+            },
+            "statements": {
+              "type": "array",
+              "items": true
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "statements"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "aws_rcp"
+              ]
+            },
+            "statements": {
+              "type": "array",
+              "items": true
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "mode",
+            "policyRule"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "azure_policy"
+              ]
+            },
+            "mode": {
+              "type": "string"
+            },
+            "parameters": {
+              "default": {},
+              "type": "object",
+              "additionalProperties": true
+            },
+            "policyRule": true
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "constraint",
+            "kind"
+          ],
+          "properties": {
+            "allowedValues": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "constraint": {
+              "type": "string"
+            },
+            "deniedValues": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enforce": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "gcp_org_policy"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "actionType",
+            "conditionCel",
+            "kind",
+            "methodTypes",
+            "resourceTypes"
+          ],
+          "properties": {
+            "actionType": {
+              "$ref": "#/definitions/GcpActionType"
+            },
+            "conditionCel": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "gcp_cel"
+              ]
+            },
+            "methodTypes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "resourceTypes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GcpActionType": {
+      "description": "GCP Custom Org Policy enforcement action.",
+      "type": "string",
+      "enum": [
+        "ALLOW",
+        "DENY"
+      ]
+    },
+    "GcpTarget": {
+      "description": "Concrete GCP target binding.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/GcpTargetKind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpTargetKind": {
+      "description": "GCP Resource Manager hierarchy level.",
+      "type": "string",
+      "enum": [
+        "organization",
+        "folder",
+        "project"
+      ]
+    },
+    "OrgGraph": {
+      "description": "Cloud-agnostic organizational hierarchy and emergency break-glass exclusions.",
+      "type": "object",
+      "required": [
+        "breakGlass",
+        "scopes"
+      ],
+      "properties": {
+        "breakGlass": {
+          "$ref": "#/definitions/BreakGlassConfig"
+        },
+        "scopes": {
+          "description": "Logical scope name (e.g., `\"root\"`, `\"prod\"`, `\"sandbox\"`) -> scope node.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ScopeNode"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PartialPolicyBehavior": {
+      "description": "How the compiler responds when a cloud supports a control only partially (`preventive_partial`).",
+      "type": "string",
+      "enum": [
+        "allow_with_warning",
+        "error"
+      ]
+    },
+    "PolicyDefinition": {
+      "description": "A single preventive governance policy declaration.",
+      "type": "object",
+      "required": [
+        "clouds",
+        "id",
+        "scopes"
+      ],
+      "properties": {
+        "clouds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Cloud"
+          }
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "escapeHatches": {
+          "description": "Optional per-cloud provider-native escape hatches overriding or supplementing `intent`.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/EscapeHatch"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "intent": {
+          "description": "Portable cloud-agnostic control intent (optional if `escapeHatches` covers all clouds).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ControlIntent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metadata": {
+          "default": {
+            "frameworks": [],
+            "tags": {}
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PolicyMetadata"
+            }
+          ]
+        },
+        "mode": {
+          "default": "enforce",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EnforcementMode"
+            }
+          ]
+        },
+        "onPartial": {
+          "default": "allow_with_warning",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PartialPolicyBehavior"
+            }
+          ]
+        },
+        "onUnsupported": {
+          "default": "error",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnsupportedPolicyBehavior"
+            }
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sourceSpan": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waivers": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Waiver"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PolicyMetadata": {
+      "description": "Compliance and ownership metadata attached to a policy.",
+      "type": "object",
+      "properties": {
+        "frameworks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ScopeNode": {
+      "description": "One node in the logical `OrgGraph` mapped onto concrete cloud targets.",
+      "type": "object",
+      "required": [
+        "targets"
+      ],
+      "properties": {
+        "parent": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "$ref": "#/definitions/CloudTargets"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceSpan": {
+      "description": "Source location captured from the TypeScript fluent DSL for compiler diagnostics.",
+      "type": "object",
+      "required": [
+        "col",
+        "file",
+        "line"
+      ],
+      "properties": {
+        "col": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "StorageType": {
+      "description": "Storage classes targeted by `block_public_storage`.",
+      "type": "string",
+      "enum": [
+        "object",
+        "block",
+        "file"
+      ]
+    },
+    "TagConstraint": {
+      "description": "Constraint on a single mandatory tag key for `require_tags_on_create`.",
+      "type": "object",
+      "properties": {
+        "allowedValues": {
+          "description": "If present, the tag value must be one of these allowed values; otherwise any non-empty value is accepted.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "UnsupportedPolicyBehavior": {
+      "description": "How the compiler responds when a cloud cannot enforce a control preventively (`unsupported`).",
+      "type": "string",
+      "enum": [
+        "error",
+        "skip"
+      ]
+    },
+    "Waiver": {
+      "description": "Time-bound exemption evaluated deterministically against the injected compiler clock.",
+      "type": "object",
+      "required": [
+        "expiresAt",
+        "id",
+        "owner",
+        "reason"
+      ],
+      "properties": {
+        "expiresAt": {
+          "description": "RFC 3339 UTC timestamp (e.g., `\"2026-09-01T00:00:00Z\"`).",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "principal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

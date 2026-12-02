@@ -22,9 +22,11 @@ test-ts:
 fmt:
 	cargo fmt --all
 
-# Implemented in ticket 02-ir-contracts-and-ts-codegen
 codegen:
-	@echo "codegen hook ready (wired in ticket 02-ir-contracts-and-ts-codegen)"
+	@./scripts/codegen.sh
+
+codegen-check:
+	@POLYSCRIPT_CODEGEN_CHECK=1 ./scripts/codegen.sh
 
 # Implemented in ticket 03-live-schema-fetcher
 schemas-live:

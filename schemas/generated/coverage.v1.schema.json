@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CoverageReport",
+  "description": "Complete coverage matrix emitted on every compile so nothing is silently dropped.",
+  "type": "object",
+  "required": [
+    "entries",
+    "generatedAtUtc",
+    "schemaVersion"
+  ],
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CoverageEntry"
+      }
+    },
+    "generatedAtUtc": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Cloud": {
+      "description": "Supported cloud providers for v0.1 preventive guardrails.",
+      "type": "string",
+      "enum": [
+        "aws",
+        "azure",
+        "gcp"
+      ]
+    },
+    "CoverageEntry": {
+      "description": "Coverage accounting record for one `(policy_id, cloud, scope)` tuple.",
+      "type": "object",
+      "required": [
+        "artifactLogicalIds",
+        "cloud",
+        "fidelity",
+        "policyId",
+        "scope",
+        "status"
+      ],
+      "properties": {
+        "artifactLogicalIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cloud": {
+          "$ref": "#/definitions/Cloud"
+        },
+        "fidelity": {
+          "$ref": "#/definitions/Fidelity"
+        },
+        "policyId": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/CoverageStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CoverageStatus": {
+      "description": "Outcome for a single `(policy_id, cloud, scope)` tuple during compilation.",
+      "type": "string",
+      "enum": [
+        "enforced",
+        "skipped",
+        "failed"
+      ]
+    },
+    "Fidelity": {
+      "description": "Honest classification of how faithfully a target cloud enforces a control preventively.",
+      "oneOf": [
+        {
+          "description": "Fully enforced preventively at control-plane admission/API time.",
+          "type": "string",
+          "enum": [
+            "preventive_full"
+          ]
+        },
+        {
+          "description": "Enforced preventively with known semantic gaps (must carry a rationale).",
+          "type": "string",
+          "enum": [
+            "preventive_partial"
+          ]
+        },
+        {
+          "description": "Cannot be enforced preventively on this cloud engine.",
+          "type": "string",
+          "enum": [
+            "unsupported"
+          ]
+        }
+      ]
+    }
+  }
+}

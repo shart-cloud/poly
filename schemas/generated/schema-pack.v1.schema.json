@@ -1,0 +1,338 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SchemaPack",
+  "description": "Normalized, content-addressed upstream cloud schema truth document.",
+  "type": "object",
+  "required": [
+    "aws",
+    "azure",
+    "digestSha256",
+    "fetchedAtUtc",
+    "gcp",
+    "schemaVersion"
+  ],
+  "properties": {
+    "aws": {
+      "$ref": "#/definitions/AwsSchemaCatalog"
+    },
+    "azure": {
+      "$ref": "#/definitions/AzureSchemaCatalog"
+    },
+    "digestSha256": {
+      "type": "string"
+    },
+    "fetchedAtUtc": {
+      "type": "string"
+    },
+    "gcp": {
+      "$ref": "#/definitions/GcpSchemaCatalog"
+    },
+    "schemaVersion": {
+      "type": "string"
+    },
+    "sources": {
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/SchemaSourceMeta"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AwsQuotas": {
+      "description": "AWS Organizations policy size and attachment quotas.",
+      "type": "object",
+      "required": [
+        "defaultReservedScps",
+        "maxScpsPerTarget",
+        "rcpMaxBytes",
+        "scpMaxBytes"
+      ],
+      "properties": {
+        "defaultReservedScps": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "maxScpsPerTarget": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "rcpMaxBytes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "scpMaxBytes": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsRcpServiceSchema": {
+      "description": "Valid actions and condition keys for an AWS RCP-supported service.",
+      "type": "object",
+      "properties": {
+        "actions": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "conditionKeys": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsSchemaCatalog": {
+      "description": "AWS Service Authorization Reference (SAR), RCP support, and Organizations quotas.",
+      "type": "object",
+      "required": [
+        "quotas"
+      ],
+      "properties": {
+        "globalConditionKeys": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "globalServicePrefixes": {
+          "description": "Global service prefixes exempt from `aws:RequestedRegion` restrictions.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "quotas": {
+          "$ref": "#/definitions/AwsQuotas"
+        },
+        "rcpSupportedServices": {
+          "description": "Services supported by AWS Resource Control Policies (RCPs).",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AwsRcpServiceSchema"
+          }
+        },
+        "services": {
+          "description": "Service prefix (e.g., `\"s3\"`, `\"ec2\"`) -> actions & condition keys.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AwsServiceSchema"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AwsServiceSchema": {
+      "description": "Valid IAM actions and condition keys for a single AWS service prefix.",
+      "type": "object",
+      "required": [
+        "prefix"
+      ],
+      "properties": {
+        "actions": {
+          "description": "Full lowercase/canonical action names (e.g., `\"s3:PutBucketPublicAccessBlock\"`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "conditionKeys": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "prefix": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureBuiltinPolicy": {
+      "description": "Verified Azure built-in Policy Definition metadata from `Azure/azure-policy`.",
+      "type": "object",
+      "required": [
+        "definitionId",
+        "displayName",
+        "guid",
+        "mode"
+      ],
+      "properties": {
+        "definitionId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "guid": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "parameters": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "AzureSchemaCatalog": {
+      "description": "Azure built-in Policy Definitions and ARM property aliases.",
+      "type": "object",
+      "properties": {
+        "aliases": {
+          "description": "Verified ARM policy field aliases (e.g., `\"Microsoft.Storage/storageAccounts/allowBlobPublicAccess\"`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "builtins": {
+          "description": "Logical key (e.g., `\"allowed_locations\"`) -> verified built-in policy metadata.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/AzureBuiltinPolicy"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpConstraintKind": {
+      "description": "GCP managed constraint evaluation type.",
+      "type": "string",
+      "enum": [
+        "boolean",
+        "list"
+      ]
+    },
+    "GcpCustomResourceSchema": {
+      "description": "Schema for a GCP Custom Org Policy supported resource type.",
+      "type": "object",
+      "required": [
+        "resourceType"
+      ],
+      "properties": {
+        "fields": {
+          "description": "Valid top-level/dotted CEL field paths on `resource` (e.g., `\"resource.encryption.defaultKmsKeyName\"`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "resourceType": {
+          "type": "string"
+        },
+        "supportedMethods": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpManagedConstraintSchema": {
+      "description": "Metadata for one GCP managed Org Policy constraint.",
+      "type": "object",
+      "required": [
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/GcpConstraintKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpSchemaCatalog": {
+      "description": "GCP Org Policy managed constraints and Custom Org Policy supported resource schemas.",
+      "type": "object",
+      "properties": {
+        "customResources": {
+          "description": "Custom Org Policy resource type (e.g., `\"storage.googleapis.com/Bucket\"`) -> schema.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/GcpCustomResourceSchema"
+          }
+        },
+        "managedConstraints": {
+          "description": "Constraint name (e.g., `\"constraints/gcp.resourceLocations\"`) -> metadata.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/GcpManagedConstraintSchema"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SchemaSourceMeta": {
+      "description": "Provenance metadata for one fetched upstream source.",
+      "type": "object",
+      "required": [
+        "fetchedAtUtc",
+        "sha256",
+        "url"
+      ],
+      "properties": {
+        "etag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fetchedAtUtc": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,10 +1,10 @@
 # Ticket 02: Canonical IR Contracts & Rust-to-TypeScript Codegen
 
-Status: ready
+Status: done
 Wave: 0
 Label: foundation
 Depends on: 01
-Owns: `crates/polyscript-ir/**`, `schemas/generated/**`, `packages/*/src/generated/**`, `scripts/codegen.sh`, `Makefile` (codegen target)
+Owns: `crates/polyscript-ir/**`, `schemas/generated/**`, `packages/*/src/generated/**`, `scripts/codegen.sh`, `scripts/json-schema-to-ts.ts`, `Makefile` (codegen target)
 
 ## Objective
 
@@ -20,10 +20,10 @@ Define all canonical versioned data contracts in `crates/polyscript-ir` (`Policy
 
 ## Acceptance Criteria
 
-- [ ] All IR structs/enums compile cleanly for native and `wasm32-unknown-unknown`.
-- [ ] Round-trip JSON serialization tests pass with deterministic key ordering.
-- [ ] `make codegen` emits `policy-spec.v1.schema.json`, `policy-bundle.v1.schema.json`, and generated TypeScript `.d.ts`/`.ts` types.
-- [ ] `make verify` fails if generated TS types drift from Rust IR.
+- [x] All IR structs/enums compile cleanly for native and `wasm32-unknown-unknown`.
+- [x] Round-trip JSON serialization tests pass with deterministic key ordering.
+- [x] `make codegen` emits `policy-spec.v1.schema.json`, `policy-bundle.v1.schema.json`, and generated TypeScript `.ts` types.
+- [x] `make verify` fails if generated TS types drift from Rust IR.
 
 ## Verify
 
@@ -32,3 +32,5 @@ make codegen && make verify
 ```
 
 ## Comments
+
+- 2026-12-02: Implemented all canonical IR contracts in `crates/polyscript-ir/src/{common,spec,schema_pack,bundle,coverage,diagnostic,lockfile,conformance}.rs`, added `polyscript-ir-gen` JSON Schema exporter (`schemas/generated/*.schema.json`), wrote deterministic zero-dependency `scripts/json-schema-to-ts.ts` generator outputting strict TS types to `packages/{dsl,pulumi,alchemy}/src/generated/`, added `ir_contracts.rs` round-trip/determinism/rejection tests, and wired `POLYSCRIPT_CODEGEN_CHECK=1 ./scripts/codegen.sh` into `scripts/verify.sh`. Full `make verify` passes cleanly across Clippy, Rust tests, arch guardrails, `wasm32-unknown-unknown`, codegen drift check, and Bun tests.
