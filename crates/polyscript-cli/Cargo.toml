@@ -1,0 +1,15 @@
+[package]
+name = "polyscript-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polyscript-ir = { path = "../polyscript-ir" }
+polyscript-schemas = { path = "../polyscript-schemas" }
+polyscript-core = { path = "../polyscript-core" }
+polyscript-sim = { path = "../polyscript-sim" }
+polyscript-emit-tf = { path = "../polyscript-emit-tf" }
+
+[lints]
+workspace = true

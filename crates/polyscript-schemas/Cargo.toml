@@ -1,0 +1,11 @@
+[package]
+name = "polyscript-schemas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polyscript-ir = { path = "../polyscript-ir" }
+
+[lints]
+workspace = true

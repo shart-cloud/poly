@@ -1,0 +1,11 @@
+{
+  "name": "polyscript",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test packages"
+  }
+}

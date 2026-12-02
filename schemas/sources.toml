@@ -1,0 +1,58 @@
+# Canonical live upstream schema sources for `polyscript-schemas` (ADR 0003).
+# `make schemas-live` fetches these upstream truth documents, normalizes them into
+# `schemas/snapshots/schema-pack.v1.json`, and hard-fails compilation on any drift.
+
+schema_version = "schema-sources.v1"
+
+[aws.sar]
+description = "AWS Service Authorization Reference (official IAM actions, resource types, and condition keys)"
+index_url = "https://servicereference.us-east-1.amazonaws.com/"
+# Services required for v0.1 Golden 5 preventive controls:
+services = [
+  "s3",
+  "ec2",
+  "rds",
+  "kms",
+  "iam",
+  "sts",
+  "organizations",
+  "cloudtrail",
+  "logs",
+]
+
+[aws.quotas]
+scp_max_bytes = 5120
+rcp_max_bytes = 5120
+max_scps_per_target = 5
+default_reserved_scps = 1 # Reserve 1 slot for FullAWSAccess
+
+[azure.builtins]
+description = "Official Microsoft Azure/azure-policy built-in policy definitions catalog"
+repo = "Azure/azure-policy"
+branch = "master"
+# Built-in policy paths pinned for Golden 5 verification:
+paths = [
+  "built-in-policies/policyDefinitions/General/AllowedLocations_ResourceGroup.json",
+  "built-in-policies/policyDefinitions/General/AllowedLocations.json",
+  "built-in-policies/policyDefinitions/Storage/StorageAccount_DisablePublicAccess_Deny.json",
+  "built-in-policies/policyDefinitions/Storage/StorageAccount_CMK_Deny.json",
+  "built-in-policies/policyDefinitions/Tags/RequireTag_ResourceGroup.json",
+]
+
+[azure.aliases]
+description = "Azure Resource Manager policy aliases snapshot (refreshed via az provider show or pinned ARM metadata)"
+refresh_cmd = "az provider show --namespace Microsoft.Storage --expand resourceTypes/aliases"
+
+[gcp.org_policy]
+description = "GCP Organization Policy managed constraints and Custom Org Policy supported resource schemas"
+managed_constraints_doc = "https://cloud.google.com/resource-manager/docs/organization-policy/org-policy-constraints"
+custom_constraints_doc = "https://cloud.google.com/resource-manager/docs/organization-policy/custom-constraint-supported-services"
+refresh_cmd = "gcloud org-policies list-constraints --organization=$GCP_ORG_ID --format=json"
+
+[iac.terraform]
+description = "Terraform/OpenTofu provider schemas for offline validation"
+providers = [
+  { name = "hashicorp/aws", constraint = "~> 5.0" },
+  { name = "hashicorp/azurerm", constraint = "~> 4.0" },
+  { name = "hashicorp/google", constraint = "~> 6.0" },
+]

@@ -1,0 +1,23 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Bun / Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+.bun/
+
+# Generated / local verification artifacts
+/out/
+/.cache/
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# Editor / OS
+.DS_Store
+*.swp
+.vscode/
+.idea/
