@@ -6,7 +6,11 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "bun test",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "alchemy": "2.0.0-beta.87",
+    "effect": "^4.2.0"
   }
 }

@@ -1,6 +1,6 @@
 # Ticket 13: Alchemy.run Effect Adapter (`@polyscript/alchemy`)
 
-Status: ready
+Status: done
 Wave: 3
 Label: adapter
 Depends on: 02, 04
@@ -30,3 +30,11 @@ bun test packages/alchemy && make verify
 ```
 
 ## Comments
+
+- 2026-12-02 (impl agent): Implemented `@polyscript/alchemy` against installed `alchemy@2.0.0-beta.87` + `effect@4.2.0`.
+  - `src/providers.ts`: `AwsGovernanceDriver` / `AzureGovernanceDriver` / `GcpGovernanceDriver` (`Context.Service`), typed `createOrUpdate*` + `delete`, `GovernanceDriverError` (`Data.TaggedError`), `PolyscriptGovernanceLayer`, and `makeRecordingGovernanceLayer()`. The recording mock captures operation order, `StableLogicalId`s, dependency edges, and exact payloads. It also rejects any child whose parent physical ID is not live.
+  - `src/guardrails.ts`: `PolyscriptGuardrails` / `AwsGuardrails` / `AzureGuardrails` / `GcpGuardrails`, plus `planPolyscriptGuardrails`. The whole bundle is integrity-checked first: dangling or duplicate IDs, wrong `schemaVersion`, and a `custom.*` GCP constraint missing from the bundle each fail closed with `PolicyBundleIntegrityError` before any driver call. Resources are then provisioned in topological order. Error channel = `GovernanceDriverError | PolicyBundleIntegrityError`.
+  - `src/capabilities.ts`: `ALCHEMY_CAPABILITY_TABLE`. All 9 kinds are `custom-effect-resource`, because the installed alchemy has no AWS Organizations, Azure Policy, or GCP Org Policy resources.
+  - `src/alchemy.ts`: 9 custom resources made with `Resource<...>("Polyscript.*")`, `PolyscriptGuardrailProviders()` (`Provider.effect` → drivers), and `AlchemyPolyscriptGuardrails(bundle)`, which declares the bundle inside a Stack and wires each parent's `physicalId` Output into its children.
+  - Tests: 38 pass, about 0.6s offline. They cover Golden 5 parity through the direct mock Layer and through Alchemy's real `Plan.make` + `apply` with `inMemoryState`, including destroy ordering with children deleted first, plus typed-error and integrity cases. `tsc --noEmit` is clean.
+  - `scripts/verify.sh` already runs `bun test packages`, which picks up this suite. `verify.sh` was not edited.
