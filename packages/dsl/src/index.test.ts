@@ -1,27 +1,762 @@
 import { describe, expect, it } from "bun:test";
-import { POLICY_SPEC_VERSION, type PolicySpec } from "./index.ts";
+import fs from "node:fs";
+import path from "node:path";
+
+import {
+  POLICY_SPEC_VERSION,
+  PolicyBuilder,
+  canonicalizeJson,
+  controls,
+  defineOrg,
+  definePolicySet,
+  escapeHatch,
+  isScopeHandle,
+  parseStackLine,
+  policy,
+  serializePolicySet,
+  waiver,
+  type PolicySpec,
+} from "./index.ts";
+
+// ---------------------------------------------------------------------------
+// Minimal Draft-07 JSON Schema validator to validate emitted PolicySpec JSON
+// directly against `schemas/generated/policy-spec.v1.schema.json`.
+// ---------------------------------------------------------------------------
+
+interface JsonSchema {
+  $ref?: string;
+  type?: string | string[];
+  enum?: unknown[];
+  required?: string[];
+  properties?: Record<string, JsonSchema>;
+  additionalProperties?: boolean | JsonSchema;
+  items?: boolean | JsonSchema;
+  oneOf?: JsonSchema[];
+  anyOf?: JsonSchema[];
+  allOf?: JsonSchema[];
+  minimum?: number;
+  definitions?: Record<string, JsonSchema>;
+}
+
+function resolveRef(root: JsonSchema, ref: string): JsonSchema {
+  if (!ref.startsWith("#/definitions/")) {
+    throw new Error(`Unsupported $ref: ${ref}`);
+  }
+  const name = ref.slice("#/definitions/".length);
+  const def = root.definitions?.[name];
+  if (!def) {
+    throw new Error(`Missing schema definition: ${name}`);
+  }
+  return def;
+}
+
+function matchesType(value: unknown, expected: string): boolean {
+  switch (expected) {
+    case "null":
+      return value === null;
+    case "boolean":
+      return typeof value === "boolean";
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    default:
+      return false;
+  }
+}
+
+function validateAgainstSchema(
+  root: JsonSchema,
+  schema: JsonSchema,
+  value: unknown,
+  pointer = "$",
+): string[] {
+  const errors: string[] = [];
+
+  if (schema.$ref) {
+    return validateAgainstSchema(root, resolveRef(root, schema.$ref), value, pointer);
+  }
+
+  if (schema.allOf) {
+    for (const sub of schema.allOf) {
+      errors.push(...validateAgainstSchema(root, sub, value, pointer));
+    }
+  }
+
+  if (schema.anyOf) {
+    const anyPassed = schema.anyOf.some(
+      (sub) => validateAgainstSchema(root, sub, value, pointer).length === 0,
+    );
+    if (!anyPassed) {
+      errors.push(`${pointer}: value did not match anyOf branches`);
+    }
+  }
+
+  if (schema.oneOf) {
+    const passCount = schema.oneOf.filter(
+      (sub) => validateAgainstSchema(root, sub, value, pointer).length === 0,
+    ).length;
+    if (passCount !== 1) {
+      errors.push(`${pointer}: expected exactly 1 oneOf branch to match, got ${passCount}`);
+    }
+  }
+
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.some((t) => matchesType(value, t))) {
+      errors.push(`${pointer}: expected type ${types.join("|")}, got ${typeof value}`);
+      return errors;
+    }
+  }
+
+  if (schema.enum !== undefined && !schema.enum.includes(value)) {
+    errors.push(`${pointer}: value ${JSON.stringify(value)} not in enum ${JSON.stringify(schema.enum)}`);
+  }
+
+  if (typeof value === "number" && schema.minimum !== undefined && value < schema.minimum) {
+    errors.push(`${pointer}: ${value} < minimum ${schema.minimum}`);
+  }
+
+  if (Array.isArray(value) && schema.items !== undefined && typeof schema.items !== "boolean") {
+    for (let i = 0; i < value.length; i += 1) {
+      errors.push(...validateAgainstSchema(root, schema.items, value[i], `${pointer}[${i}]`));
+    }
+  }
+
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (schema.required) {
+      for (const req of schema.required) {
+        if (!(req in record)) {
+          errors.push(`${pointer}: missing required property "${req}"`);
+        }
+      }
+    }
+    for (const [key, propVal] of Object.entries(record)) {
+      if (propVal === undefined) {
+        errors.push(`${pointer}.${key}: contains forbidden undefined value`);
+        continue;
+      }
+      const propSchema = schema.properties?.[key];
+      if (propSchema) {
+        errors.push(...validateAgainstSchema(root, propSchema, propVal, `${pointer}.${key}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${pointer}.${key}: unknown property rejected by additionalProperties=false`);
+      } else if (
+        typeof schema.additionalProperties === "object" &&
+        schema.additionalProperties !== null
+      ) {
+        errors.push(
+          ...validateAgainstSchema(
+            root,
+            schema.additionalProperties,
+            propVal,
+            `${pointer}.${key}`,
+          ),
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+function assertNoUndefinedDeep(value: unknown, pointer = "$"): void {
+  if (value === undefined) {
+    throw new Error(`Found undefined at ${pointer}`);
+  }
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertNoUndefinedDeep(item, `${pointer}[${idx}]`));
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (entry === undefined) {
+      throw new Error(`Found undefined property at ${pointer}.${key}`);
+    }
+    assertNoUndefinedDeep(entry, `${pointer}.${key}`);
+  }
+}
+
+function assertKeysSortedDeep(value: unknown, pointer = "$"): void {
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertKeysSortedDeep(item, `${pointer}[${idx}]`));
+    return;
+  }
+  const keys = Object.keys(value as Record<string, unknown>);
+  const sorted = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  expect(keys).toEqual(sorted);
+  for (const key of keys) {
+    assertKeysSortedDeep((value as Record<string, unknown>)[key], `${pointer}.${key}`);
+  }
+}
+
+const SCHEMA_PATH = path.resolve(
+  import.meta.dir,
+  "../../../schemas/generated/policy-spec.v1.schema.json",
+);
+const POLICY_SPEC_SCHEMA = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8")) as JsonSchema;
+
+// ---------------------------------------------------------------------------
+// Test suite
+// ---------------------------------------------------------------------------
 
 describe("@polyscript/dsl", () => {
-  it("exports canonical spec version and generated PolicySpec types", () => {
-    const sample: PolicySpec = {
-      schemaVersion: POLICY_SPEC_VERSION,
-      org: {
-        breakGlass: { awsPrincipalArns: ["arn:aws:iam::*:role/BreakGlass*"] },
-        scopes: {},
+  it("builds a strongly-typed OrgHandle with flat and nested target declarations", () => {
+    const org = defineOrg({
+      breakGlass: {
+        awsPrincipalArns: ["arn:aws:iam::*:role/OrgBreakGlass*"],
       },
-      policies: [
-        {
-          id: "restrict-regions",
-          clouds: ["aws", "azure", "gcp"],
-          scopes: ["root"],
-          intent: {
-            kind: "restrict_regions",
-            regions: ["us-east-1"],
+      scopes: {
+        sandbox: {
+          parent: "root",
+          targets: {
+            aws: [{ kind: "ou", id: "ou-ab12-sand0001" }],
           },
         },
+        root: {
+          aws: [{ kind: "root", id: "r-ab12" }],
+          azure: [{ kind: "management_group", id: "mg-root" }],
+          gcp: [{ kind: "organization", id: "organizations/123456789" }],
+        },
+        prod: {
+          parent: "root",
+          aws: [{ kind: "ou", id: "ou-ab12-prod0001" }],
+          azure: [{ kind: "management_group", id: "mg-prod" }],
+          gcp: [{ kind: "folder", id: "folders/987654321" }],
+        },
+      },
+    });
+
+    expect(isScopeHandle(org.scopes.root)).toBe(true);
+    expect(isScopeHandle(org.scopes.prod)).toBe(true);
+    expect(isScopeHandle(org.scopes.sandbox)).toBe(true);
+    expect(isScopeHandle("prod")).toBe(false);
+    expect(isScopeHandle({ name: "prod" })).toBe(false);
+
+    expect(org.scopes.prod.name).toBe("prod");
+    expect(Object.keys(org.graph.scopes)).toEqual(["prod", "root", "sandbox"]);
+    expect(org.graph.breakGlass).toEqual({
+      awsPrincipalArns: ["arn:aws:iam::*:role/OrgBreakGlass*"],
+      azurePrincipalIds: [],
+      gcpPrincipals: [],
+    });
+    expect(org.graph.scopes.root).toEqual({
+      parent: null,
+      targets: {
+        aws: [{ id: "r-ab12", kind: "root" }],
+        azure: [{ id: "mg-root", kind: "management_group" }],
+        gcp: [{ id: "organizations/123456789", kind: "organization" }],
+      },
+    });
+    expect(org.graph.scopes.sandbox).toEqual({
+      parent: "root",
+      targets: {
+        aws: [{ id: "ou-ab12-sand0001", kind: "ou" }],
+        azure: [],
+        gcp: [],
+      },
+    });
+  });
+
+  it("defaults breakGlass arrays to empty when omitted from defineOrg", () => {
+    const org = defineOrg({
+      scopes: {
+        root: {
+          aws: [{ kind: "root", id: "r-0001" }],
+        },
+      },
+    });
+
+    expect(org.graph.breakGlass).toEqual({
+      awsPrincipalArns: [],
+      azurePrincipalIds: [],
+      gcpPrincipals: [],
+    });
+  });
+
+  it("builds all Golden 5 controls with exact schema fields and defaults", () => {
+    expect(
+      controls.restrictRegions({ regions: ["us-east-1", "eu-west-1"] }),
+    ).toEqual({
+      exemptGlobalServices: true,
+      kind: "restrict_regions",
+      regions: ["us-east-1", "eu-west-1"],
+    });
+
+    expect(
+      controls.restrictRegions({
+        regions: ["us-east-1"],
+        exemptGlobalServices: false,
+      }),
+    ).toEqual({
+      exemptGlobalServices: false,
+      kind: "restrict_regions",
+      regions: ["us-east-1"],
+    });
+
+    expect(controls.blockPublicStorage({ storageTypes: ["object"] })).toEqual({
+      kind: "block_public_storage",
+      requireOrgPerimeterRcp: false,
+      storageTypes: ["object"],
+    });
+
+    expect(
+      controls.blockPublicStorage({
+        storageTypes: ["object", "block", "file"],
+        requireOrgPerimeterRcp: true,
+      }),
+    ).toEqual({
+      kind: "block_public_storage",
+      requireOrgPerimeterRcp: true,
+      storageTypes: ["object", "block", "file"],
+    });
+
+    const tagsIntent = controls.requireTagsOnCreate({
+      requiredTags: {
+        owner: {},
+        env: { allowedValues: ["prod", "stage"] },
+        costCenter: { allowedValues: undefined },
+      },
+      resourceTypes: ["ec2_instance", "storage_bucket"],
+    });
+    expect(tagsIntent).toEqual({
+      kind: "require_tags_on_create",
+      requiredTags: {
+        costCenter: {},
+        env: { allowedValues: ["prod", "stage"] },
+        owner: {},
+      },
+      resourceTypes: ["ec2_instance", "storage_bucket"],
+    });
+    expect(Object.keys(tagsIntent.requiredTags)).toEqual(["costCenter", "env", "owner"]);
+    assertNoUndefinedDeep(tagsIntent);
+
+    const cmkDefault = controls.requireCmkEncryption({
+      scopes: ["object_storage", "database"],
+    });
+    expect(cmkDefault).toEqual({
+      kind: "require_cmk_encryption",
+      scopes: ["object_storage", "database"],
+    });
+    expect("kmsKeyPattern" in cmkDefault).toBe(false);
+
+    const cmkWithPattern = controls.requireCmkEncryption({
+      scopes: ["object_storage", "block_storage", "secrets"],
+      kmsKeyPattern: "arn:aws:kms:*:*:key/*",
+    });
+    expect(cmkWithPattern).toEqual({
+      kind: "require_cmk_encryption",
+      kmsKeyPattern: "arn:aws:kms:*:*:key/*",
+      scopes: ["object_storage", "block_storage", "secrets"],
+    });
+
+    expect(
+      controls.protectAuditLogging({
+        targets: ["cloud_trail", "activity_log", "audit_log_sink", "org_membership"],
+      }),
+    ).toEqual({
+      kind: "protect_audit_logging",
+      targets: ["cloud_trail", "activity_log", "audit_log_sink", "org_membership"],
+    });
+  });
+
+  it("builds all 5 provider-native escape hatches cleanly", () => {
+    const scp = escapeHatch.awsScp({
+      statements: [
+        {
+          Sid: "DenyRootUser",
+          Effect: "Deny",
+          Action: "*",
+          Resource: "*",
+        },
       ],
-    };
-    expect(sample.schemaVersion).toBe("policy-spec.v1");
-    expect(sample.policies[0]?.intent?.kind).toBe("restrict_regions");
+    });
+    expect(scp).toEqual({
+      kind: "aws_scp",
+      statements: [
+        {
+          Action: "*",
+          Effect: "Deny",
+          Resource: "*",
+          Sid: "DenyRootUser",
+        },
+      ],
+    });
+
+    const rcp = escapeHatch.awsRcp({
+      statements: [{ Sid: "EnforceOrg", Effect: "Deny", Principal: "*", Action: "s3:*", Resource: "*" }],
+    });
+    expect(rcp.kind).toBe("aws_rcp");
+
+    const azure = escapeHatch.azurePolicy({
+      mode: "Indexed",
+      policyRule: {
+        then: { effect: "deny" },
+        if: { field: "type", equals: "Microsoft.Storage/storageAccounts" },
+      },
+    });
+    expect(azure).toEqual({
+      kind: "azure_policy",
+      mode: "Indexed",
+      parameters: {},
+      policyRule: {
+        if: { equals: "Microsoft.Storage/storageAccounts", field: "type" },
+        then: { effect: "deny" },
+      },
+    });
+
+    const gcpBool = escapeHatch.gcpOrgPolicy({
+      constraint: "constraints/compute.disableSerialPortAccess",
+      enforce: true,
+    });
+    expect(gcpBool).toEqual({
+      allowedValues: [],
+      constraint: "constraints/compute.disableSerialPortAccess",
+      deniedValues: [],
+      enforce: true,
+      kind: "gcp_org_policy",
+    });
+
+    const gcpList = escapeHatch.gcpOrgPolicy({
+      constraint: "constraints/gcp.resourceLocations",
+      allowedValues: ["in:us-locations"],
+    });
+    expect("enforce" in gcpList).toBe(false);
+    expect(gcpList.allowedValues).toEqual(["in:us-locations"]);
+
+    const gcpCel = escapeHatch.gcpCel({
+      resourceTypes: ["storage.googleapis.com/Bucket"],
+      methodTypes: ["CREATE", "UPDATE"],
+      conditionCel: "resource.encryption.defaultKmsKeyName.size() > 0",
+      actionType: "ALLOW",
+    });
+    expect(gcpCel).toEqual({
+      actionType: "ALLOW",
+      conditionCel: "resource.encryption.defaultKmsKeyName.size() > 0",
+      kind: "gcp_cel",
+      methodTypes: ["CREATE", "UPDATE"],
+      resourceTypes: ["storage.googleapis.com/Bucket"],
+    });
+  });
+
+  it("supports fluent chaining, immutability, waivers, and captures call-site sourceSpan", () => {
+    const org = defineOrg({
+      breakGlass: {
+        awsPrincipalArns: ["arn:aws:iam::*:role/BreakGlass*"],
+      },
+      scopes: {
+        root: { aws: [{ kind: "root", id: "r-ab12" }] },
+        prod: { parent: "root", aws: [{ kind: "ou", id: "ou-ab12-prod0001" }] },
+        sandbox: { parent: "root", aws: [{ kind: "ou", id: "ou-ab12-sand0001" }] },
+      },
+    });
+
+    // Keep policy("block-public-storage") on a known line to assert sourceSpan capture
+    const baseBuilder = policy("block-public-storage")
+      .description("Prevent public object storage access")
+      .metadata({
+        frameworks: ["FINOS-CCC-OBJ-01", "CIS-2.1.5"],
+        owner: "cloud-sec@example.com",
+        tags: { tier: "critical", domain: "storage" },
+      })
+      .in(org.scopes.prod, org.scopes.prod)
+      .clouds("aws", "azure", "gcp", "aws")
+      .mode("enforce")
+      .onPartial("allow_with_warning")
+      .onUnsupported("error")
+      .prevent(controls.blockPublicStorage({ storageTypes: ["object"] }));
+
+    // Branch off baseBuilder to prove immutability (does not mutate baseBuilder)
+    const waivedBuilder = baseBuilder
+      .exempt(org.scopes.sandbox, {
+        id: "wv-sandbox-demo",
+        owner: "platform-sec@example.com",
+        reason: "Public static demo assets",
+        until: "2026-09-01T00:00:00Z",
+      })
+      .exempt("arn:aws:iam::123456789012:role/LegacyPublisher", {
+        owner: "app-owner@example.com",
+        reason: "Legacy migration window",
+        until: "2026-10-01T00:00:00Z",
+      })
+      .exempt(
+        { principal: "serviceAccount:legacy@proj.iam.gserviceaccount.com" },
+        {
+          owner: "gcp-team@example.com",
+          reason: "Temporary GCP service account",
+          until: "2026-11-01T00:00:00Z",
+        },
+      )
+      .waiver(
+        waiver({
+          id: "wv-explicit",
+          scope: org.scopes.sandbox,
+          owner: "sec@example.com",
+          reason: "Explicit standalone waiver",
+          until: "2026-12-01T00:00:00Z",
+        }),
+      );
+
+    expect(baseBuilder).toBeInstanceOf(PolicyBuilder);
+    const baseDef = baseBuilder.build();
+    const waivedDef = waivedBuilder.build();
+
+    expect(baseDef.waivers).toEqual([]);
+    expect(baseDef.scopes).toEqual(["prod"]);
+    expect(baseDef.clouds).toEqual(["aws", "azure", "gcp"]);
+
+    expect(waivedDef.waivers).toHaveLength(4);
+    expect(waivedDef.waivers?.[0]).toEqual({
+      expiresAt: "2026-09-01T00:00:00Z",
+      id: "wv-sandbox-demo",
+      owner: "platform-sec@example.com",
+      reason: "Public static demo assets",
+      scope: "sandbox",
+    });
+    expect("principal" in (waivedDef.waivers?.[0] ?? {})).toBe(false);
+
+    expect(waivedDef.waivers?.[1]?.id).toMatch(/^wv-block-public-storage-/);
+    expect(waivedDef.waivers?.[1]?.principal).toBe(
+      "arn:aws:iam::123456789012:role/LegacyPublisher",
+    );
+    expect("scope" in (waivedDef.waivers?.[1] ?? {})).toBe(false);
+
+    expect(waivedDef.waivers?.[2]?.principal).toBe(
+      "serviceAccount:legacy@proj.iam.gserviceaccount.com",
+    );
+    expect(waivedDef.waivers?.[3]).toEqual({
+      expiresAt: "2026-12-01T00:00:00Z",
+      id: "wv-explicit",
+      owner: "sec@example.com",
+      reason: "Explicit standalone waiver",
+      scope: "sandbox",
+    });
+
+    // Verify sourceSpan was automatically captured and points to this test file
+    expect(baseDef.sourceSpan).toBeDefined();
+    expect(baseDef.sourceSpan?.file).toContain("index.test.ts");
+    expect(baseDef.sourceSpan?.line).toBeGreaterThan(300);
+    expect(baseDef.sourceSpan?.col).toBeGreaterThan(0);
+    // Cloned builder retains original policy(id) call-site sourceSpan
+    expect(waivedDef.sourceSpan).toEqual(baseDef.sourceSpan);
+  });
+
+  it("parses V8, Bun, JSC, and file:// stack frame lines accurately", () => {
+    expect(
+      parseStackLine("    at defineAll (/repo/examples/policies.ts:14:3)"),
+    ).toEqual({
+      file: "/repo/examples/policies.ts",
+      line: 14,
+      col: 3,
+    });
+
+    expect(parseStackLine("    at /repo/examples/policies.ts:22:11")).toEqual({
+      file: "/repo/examples/policies.ts",
+      line: 22,
+      col: 11,
+    });
+
+    expect(
+      parseStackLine("    at async evalModule (file:///repo/examples/policies.ts:9:5)"),
+    ).toEqual({
+      file: "/repo/examples/policies.ts",
+      line: 9,
+      col: 5,
+    });
+
+    expect(parseStackLine("build@/repo/examples/policies.ts:31:7")).toEqual({
+      file: "/repo/examples/policies.ts",
+      line: 31,
+      col: 7,
+    });
+
+    expect(parseStackLine("Error")).toBeUndefined();
+    expect(parseStackLine("    at node:internal/modules/cjs/loader:10:2")).toBeUndefined();
+  });
+
+  it("produces deterministic canonical JSON matching policy-spec.v1.schema.json with zero undefined values", () => {
+    const orgA = defineOrg({
+      breakGlass: {
+        gcpPrincipals: ["group:breakglass@example.com"],
+        awsPrincipalArns: ["arn:aws:iam::*:role/OrgBreakGlass*"],
+        azurePrincipalIds: ["00000000-0000-0000-0000-000000000001"],
+      },
+      scopes: {
+        prod: {
+          parent: "root",
+          gcp: [{ kind: "folder", id: "folders/987654321" }],
+          aws: [{ kind: "ou", id: "ou-ab12-prod0001" }],
+          azure: [{ kind: "management_group", id: "mg-prod" }],
+        },
+        root: {
+          azure: [{ kind: "management_group", id: "mg-root" }],
+          gcp: [{ kind: "organization", id: "organizations/123456789" }],
+          aws: [{ kind: "root", id: "r-ab12" }],
+        },
+      },
+    });
+
+    const orgB = defineOrg({
+      breakGlass: {
+        awsPrincipalArns: ["arn:aws:iam::*:role/OrgBreakGlass*"],
+        azurePrincipalIds: ["00000000-0000-0000-0000-000000000001"],
+        gcpPrincipals: ["group:breakglass@example.com"],
+      },
+      scopes: {
+        root: {
+          aws: [{ kind: "root", id: "r-ab12" }],
+          azure: [{ kind: "management_group", id: "mg-root" }],
+          gcp: [{ kind: "organization", id: "organizations/123456789" }],
+        },
+        prod: {
+          parent: "root",
+          aws: [{ kind: "ou", id: "ou-ab12-prod0001" }],
+          azure: [{ kind: "management_group", id: "mg-prod" }],
+          gcp: [{ kind: "folder", id: "folders/987654321" }],
+        },
+      },
+    });
+
+    const fixedSpan = { file: "policies.ts", line: 10, col: 5 };
+
+    const buildPolicies = (org: typeof orgA) => [
+      policy("restrict-regions")
+        .description("Restrict deployments to approved US/EU regions")
+        .metadata({ frameworks: ["FINOS-CCC-GEO-01"], owner: "sec@example.com", tags: { z: "1", a: "2" } })
+        .in(org.scopes.root)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.restrictRegions({ regions: ["us-east-1", "eu-west-1"] }))
+        .sourceSpan(fixedSpan),
+
+      policy("block-public-storage")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .onPartial("allow_with_warning")
+        .prevent(controls.blockPublicStorage({ storageTypes: ["object"], requireOrgPerimeterRcp: true }))
+        .exempt(org.scopes.prod, {
+          id: "wv-prod-temp",
+          owner: "platform@example.com",
+          reason: "Temporary public download bucket",
+          until: "2026-12-31T00:00:00Z",
+        })
+        .sourceSpan(null),
+
+      policy("require-tags")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .onUnsupported("skip")
+        .prevent(
+          controls.requireTagsOnCreate({
+            requiredTags: {
+              owner: {},
+              env: { allowedValues: ["prod", "stage"] },
+            },
+            resourceTypes: ["ec2_instance", "storage_bucket"],
+          }),
+        )
+        .sourceSpan(null),
+
+      policy("require-cmk")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .prevent(
+          controls.requireCmkEncryption({
+            scopes: ["object_storage", "block_storage"],
+            kmsKeyPattern: "arn:aws:kms:*:*:key/*",
+          }),
+        )
+        .sourceSpan(null),
+
+      policy("protect-audit")
+        .in(org.scopes.root)
+        .clouds("aws", "azure", "gcp")
+        .prevent(
+          controls.protectAuditLogging({
+            targets: ["cloud_trail", "activity_log", "audit_log_sink", "org_membership"],
+          }),
+        )
+        .sourceSpan(null),
+
+      policy("native-escape-hatches")
+        .description("Escape-hatch-only policy across all three clouds")
+        .in(org.scopes.root)
+        .clouds("aws", "azure", "gcp")
+        .escapeHatch(
+          "gcp",
+          escapeHatch.gcpCel({
+            resourceTypes: ["storage.googleapis.com/Bucket"],
+            methodTypes: ["CREATE"],
+            conditionCel: "resource.uniformBucketLevelAccess.enabled == true",
+            actionType: "ALLOW",
+          }),
+        )
+        .escapeHatch(
+          "aws",
+          escapeHatch.awsScp({
+            statements: [{ Sid: "DenyLeaveOrg", Effect: "Deny", Action: "organizations:LeaveOrganization", Resource: "*" }],
+          }),
+        )
+        .escapeHatch(
+          "azure",
+          escapeHatch.azurePolicy({
+            mode: "All",
+            policyRule: { if: { field: "type", equals: "Microsoft.Compute/virtualMachines" }, then: { effect: "deny" } },
+            parameters: { effect: { type: "String" } },
+          }),
+        )
+        .sourceSpan(null),
+
+      policy("audit-mode-test")
+        .in(org.scopes.prod)
+        .clouds("azure")
+        .mode("audit")
+        .onPartial("error")
+        .escapeHatch(
+          "azure",
+          escapeHatch.azurePolicy({
+            mode: "Indexed",
+            policyRule: { if: { field: "location", notIn: ["eastus"] }, then: { effect: "audit" } },
+          }),
+        )
+        .sourceSpan(null),
+    ];
+
+    const specA: PolicySpec = definePolicySet({ org: orgA, policies: buildPolicies(orgA) });
+    const specB: PolicySpec = definePolicySet({ org: orgB, policies: buildPolicies(orgB) });
+
+    expect(specA.schemaVersion).toBe(POLICY_SPEC_VERSION);
+    assertNoUndefinedDeep(specA);
+    assertKeysSortedDeep(specA);
+
+    const jsonA = serializePolicySet(specA);
+    const jsonB = serializePolicySet(specB);
+    expect(jsonA).toBe(jsonB);
+
+    const compact = serializePolicySet(specA, { pretty: false });
+    expect(compact.includes("\n")).toBe(false);
+    expect(JSON.parse(compact)).toEqual(JSON.parse(jsonA));
+
+    // Validate parsed JSON against the real generated `policy-spec.v1.schema.json`
+    const parsed: unknown = JSON.parse(jsonA);
+    const schemaErrors = validateAgainstSchema(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, parsed);
+    expect(schemaErrors).toEqual([]);
+
+    // Confirm canonicalizeJson strips nested undefined properties
+    const cleaned = canonicalizeJson({ b: 1, a: undefined, c: { y: undefined, x: "ok" } });
+    expect(cleaned).toEqual({ b: 1, c: { x: "ok" } });
+    expect("a" in cleaned).toBe(false);
+    expect("y" in cleaned.c).toBe(false);
   });
 });
