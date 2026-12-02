@@ -1,0 +1,194 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "require_tags_on_create",
+  "vectors": [
+    {
+      "id": "aws-allow-tagged-ec2-launch",
+      "description": "Allow ec2:RunInstances when both owner and env=prod RequestTags are present",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "*",
+        "context": {
+          "aws:RequestTag/owner": "payments-team",
+          "aws:RequestTag/env": "prod"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-missing-owner-tag",
+      "description": "Deny ec2:RunInstances when mandatory aws:RequestTag/owner is omitted",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "*",
+        "context": {
+          "aws:RequestTag/env": "prod"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-invalid-env-tag-value",
+      "description": "Deny s3:CreateBucket when aws:RequestTag/env is not in allowed values [prod]",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:CreateBucket",
+        "resource": "arn:aws:s3:::mislabelled-prod-bucket",
+        "context": {
+          "aws:RequestTag/owner": "payments-team",
+          "aws:RequestTag/env": "dev"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-untagged-create",
+      "description": "Allow OrgBreakGlass role to launch recovery instance without mandatory tags",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "ec2:RunInstances",
+        "resource": "*",
+        "context": {},
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-waived-untagged-before-expiry",
+      "description": "Allow untagged create in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
+        "action": "ec2:RunInstances",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-waived-untagged-after-expiry",
+      "description": "Deny untagged create in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
+        "action": "ec2:RunInstances",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-allow-compliant-tags",
+      "description": "Allow Azure VM creation carrying both required owner and env=prod tags",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/virtualMachines",
+        "location": "eastus",
+        "properties": {},
+        "tags": {
+          "owner": "payments-team",
+          "env": "prod"
+        }
+      }
+    },
+    {
+      "id": "azure-deny-missing-owner-tag",
+      "description": "Deny Azure VM creation missing required owner tag via built-in 871b6d14-10aa-478d-b590-94f262ecfa99",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/virtualMachines",
+        "location": "eastus",
+        "properties": {},
+        "tags": {
+          "env": "prod"
+        }
+      }
+    },
+    {
+      "id": "azure-deny-wrong-env-tag-value",
+      "description": "Deny Azure VM creation with env=dev via built-in 1e30110a-5ceb-460c-a204-c1c3969c6d62",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/virtualMachines",
+        "location": "eastus",
+        "properties": {},
+        "tags": {
+          "owner": "payments-team",
+          "env": "dev"
+        }
+      }
+    }
+  ]
+}

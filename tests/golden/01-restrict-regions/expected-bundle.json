@@ -1,0 +1,239 @@
+{
+  "schemaVersion": "policy-bundle.v1",
+  "schemaLock": {
+    "schemaPackVersion": "schema-pack.v1",
+    "digestSha256": "01acb4eb6c35a7185d204c746cfde0c1407912e2e47d036ddae712633fca847e",
+    "fetchedAtUtc": "2026-12-02T15:01:11Z"
+  },
+  "aws": {
+    "scps": [
+      {
+        "logicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "name": "polyscript-ou-ab12-prod0001-0",
+        "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsProdUsEu\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 417,
+        "sourcePolicyIds": [
+          "restrict-regions-prod-us-eu"
+        ],
+        "statementIds": [
+          "RestrictRegionsProdUsEu"
+        ]
+      },
+      {
+        "logicalId": "aws_scp_r_ab12_slot_0",
+        "name": "polyscript-r-ab12-0",
+        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobal\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 415,
+        "sourcePolicyIds": [
+          "restrict-regions-global"
+        ],
+        "statementIds": [
+          "RestrictRegionsGlobal"
+        ]
+      }
+    ],
+    "rcps": [],
+    "attachments": [
+      {
+        "logicalId": "aws_attach_ou_ab12_prod0001_scp_0",
+        "policyLogicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "targetId": "ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      },
+      {
+        "logicalId": "aws_attach_r_ab12_scp_0",
+        "policyLogicalId": "aws_scp_r_ab12_slot_0",
+        "targetId": "r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      }
+    ]
+  },
+  "azure": {
+    "customDefinitions": [],
+    "initiatives": [],
+    "assignments": [
+      {
+        "logicalId": "az_assign_mg_prod_restrict_regions_prod_us_eu",
+        "name": "ps-restrict-regions-prod-us-eu",
+        "displayName": "Allowed locations (prod)",
+        "scopeId": "mg-prod",
+        "policyRef": {
+          "kind": "builtin",
+          "definitionId": "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c",
+          "guid": "e56962a6-4747-49cd-b67b-bf8b01975c4c"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {
+          "effect": {
+            "value": "Deny"
+          },
+          "listOfAllowedLocations": {
+            "value": [
+              "eastus",
+              "westeurope",
+              "westus2"
+            ]
+          }
+        },
+        "sourcePolicyIds": [
+          "restrict-regions-prod-us-eu"
+        ]
+      },
+      {
+        "logicalId": "az_assign_mg_root_restrict_regions_global",
+        "name": "ps-restrict-regions-global",
+        "displayName": "Allowed locations (root)",
+        "scopeId": "mg-root",
+        "policyRef": {
+          "kind": "builtin",
+          "definitionId": "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c",
+          "guid": "e56962a6-4747-49cd-b67b-bf8b01975c4c"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {
+          "effect": {
+            "value": "Deny"
+          },
+          "listOfAllowedLocations": {
+            "value": [
+              "eastus",
+              "westeurope",
+              "westus2"
+            ]
+          }
+        },
+        "sourcePolicyIds": [
+          "restrict-regions-global"
+        ]
+      }
+    ],
+    "exemptions": []
+  },
+  "gcp": {
+    "customConstraints": [],
+    "orgPolicies": [
+      {
+        "logicalId": "gcp_orgpol_folders_987654321_gcp_resource_locations",
+        "parentTarget": "folders/987654321",
+        "constraintName": "constraints/gcp.resourceLocations",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "allowedValues": [
+              "in:europe-west1-locations",
+              "in:us-east1-locations"
+            ],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "restrict-regions-prod-data-residency",
+          "restrict-regions-prod-us-eu"
+        ]
+      },
+      {
+        "logicalId": "gcp_orgpol_organizations_123456789_gcp_resource_locations",
+        "parentTarget": "organizations/123456789",
+        "constraintName": "constraints/gcp.resourceLocations",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "allowedValues": [
+              "in:europe-west1-locations",
+              "in:us-east1-locations",
+              "in:us-west2-locations"
+            ],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "restrict-regions-global"
+        ]
+      }
+    ]
+  },
+  "coverage": {
+    "schemaVersion": "coverage.v1",
+    "generatedAtUtc": "2026-12-02T00:00:00Z",
+    "entries": [
+      {
+        "policyId": "restrict-regions-global",
+        "cloud": "aws",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "aws_scp_r_ab12_slot_0",
+          "aws_attach_r_ab12_scp_0"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-global",
+        "cloud": "azure",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "az_assign_mg_root_restrict_regions_global"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-global",
+        "cloud": "gcp",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "gcp_orgpol_organizations_123456789_gcp_resource_locations"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-prod-data-residency",
+        "cloud": "gcp",
+        "scope": "prod",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "gcp_orgpol_folders_987654321_gcp_resource_locations"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-prod-us-eu",
+        "cloud": "aws",
+        "scope": "prod",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "aws_scp_ou_ab12_prod0001_slot_0",
+          "aws_attach_ou_ab12_prod0001_scp_0"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-prod-us-eu",
+        "cloud": "azure",
+        "scope": "prod",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "az_assign_mg_prod_restrict_regions_prod_us_eu"
+        ]
+      },
+      {
+        "policyId": "restrict-regions-prod-us-eu",
+        "cloud": "gcp",
+        "scope": "prod",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "gcp_orgpol_folders_987654321_gcp_resource_locations"
+        ]
+      }
+    ]
+  }
+}

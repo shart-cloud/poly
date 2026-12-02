@@ -1,0 +1,141 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-prod"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-sand0002"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-sandbox"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/111222333"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "protect-audit-logging",
+      "description": "Prevent tampering with org audit logging trails and organization membership with break-glass safety and active sandbox waiver",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-LOG-01",
+          "CIS-AWS-3.1",
+          "CIS-AZURE-5.1",
+          "CIS-GCP-2.2"
+        ],
+        "owner": "secops@example.com",
+        "tags": {
+          "domain": "audit"
+        }
+      },
+      "scopes": [
+        "root"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "protect_audit_logging",
+        "targets": [
+          "cloud_trail",
+          "activity_log",
+          "audit_log_sink",
+          "org_membership"
+        ]
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "wv-sandbox-audit-test",
+          "scope": "sandbox",
+          "principal": null,
+          "owner": "secops@example.com",
+          "reason": "Temporary sandbox log-sink rotation testing",
+          "expiresAt": "2027-03-01T00:00:00Z"
+        }
+      ],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 72,
+        "col": 5
+      }
+    }
+  ]
+}

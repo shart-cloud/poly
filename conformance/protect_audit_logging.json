@@ -1,0 +1,351 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "protect_audit_logging",
+  "vectors": [
+    {
+      "id": "aws-allow-read-cloudtrail",
+      "description": "Allow read-only cloudtrail:DescribeTrails call in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/Auditor",
+        "action": "cloudtrail:DescribeTrails",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-stop-cloudtrail",
+      "description": "Deny stopping CloudTrail logging for non-break-glass principals",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AdminUser",
+        "action": "cloudtrail:StopLogging",
+        "resource": "arn:aws:cloudtrail:us-east-1:111122223333:trail/org-trail",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-leave-organization",
+      "description": "Deny member account leaving AWS Organizations",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AdminUser",
+        "action": "organizations:LeaveOrganization",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-update-trail",
+      "description": "Allow OrgBreakGlass role to update CloudTrail during emergency maintenance",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "cloudtrail:UpdateTrail",
+        "resource": "arn:aws:cloudtrail:us-east-1:111122223333:trail/org-trail",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow CloudTrail rotation in waived sandbox OU before 2027-03-01T00:00:00Z",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SecOpsTester",
+        "action": "cloudtrail:UpdateTrail",
+        "resource": "arn:aws:cloudtrail:us-east-1:222233334444:trail/sandbox-trail",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny CloudTrail mutation in sandbox OU after waiver expiresAt (2027-03-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-03-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SecOpsTester",
+        "action": "cloudtrail:UpdateTrail",
+        "resource": "arn:aws:cloudtrail:us-east-1:222233334444:trail/sandbox-trail",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-allow-enabled-diagnostic-settings",
+      "description": "Allow Azure diagnosticSettings when all Activity Log categories remain enabled",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Insights/diagnosticSettings",
+        "location": "global",
+        "properties": {
+          "logs": [
+            {
+              "category": "Administrative",
+              "enabled": true
+            },
+            {
+              "category": "Security",
+              "enabled": true
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-disabled-diagnostic-settings",
+      "description": "Deny Azure diagnosticSettings attempting to disable Activity Log categories",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Insights/diagnosticSettings",
+        "location": "global",
+        "properties": {
+          "logs": [
+            {
+              "category": "Administrative",
+              "enabled": false
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-sandbox-exemption-before-expiry",
+      "description": "Allow modifying diagnostic settings in mg-sandbox while AzureExemption is active",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Insights/diagnosticSettings",
+        "location": "global",
+        "properties": {
+          "logs": [
+            {
+              "category": "Administrative",
+              "enabled": false
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-sandbox-exemption-after-expiry",
+      "description": "Deny disabling diagnostic settings in mg-sandbox after AzureExemption expiresOn (2027-03-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2027-03-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Insights/diagnosticSettings",
+        "location": "global",
+        "properties": {
+          "logs": [
+            {
+              "category": "Administrative",
+              "enabled": false
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-allow-active-non-org-log-sink-update",
+      "description": "Allow updating an enabled team log sink in prod",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "UPDATE",
+        "location": null,
+        "resource": {
+          "name": "team-app-sink",
+          "destination": "storage.googleapis.com/team-logs",
+          "disabled": false,
+          "filter": "severity>=WARNING"
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-delete-org-audit-log-sink",
+      "description": "Deny deleting an org-audit-* Cloud Logging sink via Custom Org Policy CEL",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "DELETE",
+        "location": null,
+        "resource": {
+          "name": "org-audit-central-sink",
+          "destination": "storage.googleapis.com/org-audit-logs",
+          "disabled": false,
+          "filter": ""
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-disable-log-sink",
+      "description": "Deny disabling any Cloud Logging sink via Custom Org Policy CEL",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "UPDATE",
+        "location": null,
+        "resource": {
+          "name": "team-app-sink",
+          "destination": "storage.googleapis.com/team-logs",
+          "disabled": true,
+          "filter": ""
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-sandbox-waiver-before-expiry",
+      "description": "Allow disabling sandbox log sink while waiver condition request.time < 2027-03-01T00:00:00Z holds",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "UPDATE",
+        "location": null,
+        "resource": {
+          "name": "sandbox-rotation-sink",
+          "destination": "storage.googleapis.com/sandbox-logs",
+          "disabled": true,
+          "filter": ""
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-sandbox-waiver-after-expiry",
+      "description": "Deny disabling sandbox log sink after waiver timestamp 2027-03-01T00:00:00Z",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2027-03-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "UPDATE",
+        "location": null,
+        "resource": {
+          "name": "sandbox-rotation-sink",
+          "destination": "storage.googleapis.com/sandbox-logs",
+          "disabled": true,
+          "filter": ""
+        }
+      }
+    }
+  ]
+}

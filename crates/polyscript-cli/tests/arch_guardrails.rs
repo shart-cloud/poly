@@ -163,3 +163,80 @@ fn software_factory_docs_and_ticket_headers_are_valid() {
         "expected full v0.1 roadmap (>= 14 tickets), found {ticket_count}"
     );
 }
+
+#[test]
+fn every_control_intent_has_valid_conformance_suite() {
+    let root = repo_root();
+    let conf_dir = root.join("conformance");
+    for slug in polyscript_ir::ControlIntent::ALL_SLUGS {
+        let path = conf_dir.join(format!("{slug}.json"));
+        assert!(
+            path.is_file(),
+            "adding-a-control.md violation: missing conformance suite {}",
+            path.display()
+        );
+        let raw = read_text(&path);
+        let suite: polyscript_ir::ConformanceSuite = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{} failed strict ConformanceSuite parse: {e}", path.display()));
+        assert_eq!(suite.control, *slug, "conformance control slug mismatch in {}", path.display());
+        assert!(
+            suite.vectors.iter().any(|v| v.expected == polyscript_ir::ExpectedDecision::Allow),
+            "conformance suite {} must include at least one Allow vector",
+            path.display()
+        );
+        assert!(
+            suite.vectors.iter().any(|v| v.expected == polyscript_ir::ExpectedDecision::Deny),
+            "conformance suite {} must include at least one Deny vector",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn golden_fixtures_deserialize_strictly_and_pass_live_schema_gate() {
+    let root = repo_root();
+    let pack = polyscript_schemas::load_schema_snapshot(
+        &root.join("schemas/snapshots/schema-pack.v1.json"),
+    )
+    .unwrap_or_else(|e| panic!("failed to load live schema snapshot: {e}"));
+
+    let golden_dir = root.join("tests/golden");
+    let dirs = fs::read_dir(&golden_dir)
+        .unwrap_or_else(|e| panic!("failed to list {}: {e}", golden_dir.display()));
+
+    let mut spec_count = 0usize;
+    let mut bundle_count = 0usize;
+    for dir_entry in dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let files = fs::read_dir(&dir_path)
+            .unwrap_or_else(|e| panic!("failed to list {}: {e}", dir_path.display()));
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Some(name) = file_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("spec") && name.ends_with(".json") {
+                spec_count += 1;
+                let raw = read_text(&file_path);
+                let _spec: polyscript_ir::PolicySpec = serde_json::from_str(&raw)
+                    .unwrap_or_else(|e| panic!("{} failed strict PolicySpec parse: {e}", file_path.display()));
+            } else if name == "expected-bundle.json" {
+                bundle_count += 1;
+                let raw = read_text(&file_path);
+                let bundle: polyscript_ir::PolicyBundle = serde_json::from_str(&raw)
+                    .unwrap_or_else(|e| panic!("{} failed strict PolicyBundle parse: {e}", file_path.display()));
+                let drift_diags = polyscript_core::validate_bundle_against_schemas(&bundle, &pack);
+                assert!(
+                    drift_diags.is_empty(),
+                    "golden oracle {} failed live SchemaPack conformance gate: {drift_diags:#?}",
+                    file_path.display()
+                );
+            }
+        }
+    }
+    assert!(spec_count >= 5, "expected >= 5 golden specs, found {spec_count}");
+    assert!(bundle_count >= 5, "expected >= 5 golden expected bundles, found {bundle_count}");
+}

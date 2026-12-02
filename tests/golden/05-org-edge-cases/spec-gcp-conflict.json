@@ -1,0 +1,110 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [],
+          "azure": [],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [],
+          "azure": [],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "gcp-us-only",
+      "description": "Allow only US regions on prod GCP folder",
+      "metadata": {
+        "frameworks": [],
+        "owner": "us-compliance@example.com",
+        "tags": {}
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "us-west-2"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 44,
+        "col": 5
+      }
+    },
+    {
+      "id": "gcp-eu-only",
+      "description": "Allow only EU/APAC regions on the same prod GCP folder (empty intersection -> E_GCP_CONSTRAINT_CONFLICT)",
+      "metadata": {
+        "frameworks": [],
+        "owner": "eu-compliance@example.com",
+        "tags": {}
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "eu-west-1",
+          "ap-southeast-1"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 56,
+        "col": 5
+      }
+    }
+  ]
+}

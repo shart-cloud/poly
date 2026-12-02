@@ -440,6 +440,7 @@ dependencies = [
  "polyscript-ir",
  "polyscript-schemas",
  "polyscript-sim",
+ "serde_json",
 ]
 
 [[package]]
@@ -447,6 +448,8 @@ name = "polyscript-core"
 version = "0.1.0"
 dependencies = [
  "polyscript-ir",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

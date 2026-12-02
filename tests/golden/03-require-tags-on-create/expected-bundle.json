@@ -1,0 +1,142 @@
+{
+  "schemaVersion": "policy-bundle.v1",
+  "schemaLock": {
+    "schemaPackVersion": "schema-pack.v1",
+    "digestSha256": "01acb4eb6c35a7185d204c746cfde0c1407912e2e47d036ddae712633fca847e",
+    "fetchedAtUtc": "2026-12-02T15:01:11Z"
+  },
+  "aws": {
+    "scps": [
+      {
+        "logicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "name": "polyscript-ou-ab12-prod0001-0",
+        "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreate\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 563,
+        "sourcePolicyIds": [
+          "require-tags-on-create"
+        ],
+        "statementIds": [
+          "RequireTagEnvOnCreate",
+          "RequireTagOwnerOnCreate"
+        ]
+      }
+    ],
+    "rcps": [],
+    "attachments": [
+      {
+        "logicalId": "aws_attach_ou_ab12_prod0001_scp_0",
+        "policyLogicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "targetId": "ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      }
+    ]
+  },
+  "azure": {
+    "customDefinitions": [],
+    "initiatives": [
+      {
+        "logicalId": "az_init_mg_prod_default",
+        "name": "ps-init-mg-prod-default",
+        "displayName": "Polyscript Preventive Guardrails (mg-prod)",
+        "description": "Bundled Azure Policy Initiative for mg-prod",
+        "managementGroupId": "mg-prod",
+        "members": [
+          {
+            "referenceId": "require_tags_on_create_env",
+            "policyRef": {
+              "kind": "builtin",
+              "definitionId": "/providers/Microsoft.Authorization/policyDefinitions/1e30110a-5ceb-460c-a204-c1c3969c6d62",
+              "guid": "1e30110a-5ceb-460c-a204-c1c3969c6d62"
+            },
+            "parameterValues": {
+              "tagName": {
+                "value": "env"
+              },
+              "tagValue": {
+                "value": "prod"
+              }
+            }
+          },
+          {
+            "referenceId": "require_tags_on_create_owner",
+            "policyRef": {
+              "kind": "builtin",
+              "definitionId": "/providers/Microsoft.Authorization/policyDefinitions/871b6d14-10aa-478d-b590-94f262ecfa99",
+              "guid": "871b6d14-10aa-478d-b590-94f262ecfa99"
+            },
+            "parameterValues": {
+              "tagName": {
+                "value": "owner"
+              }
+            }
+          }
+        ],
+        "sourcePolicyIds": [
+          "require-tags-on-create"
+        ]
+      }
+    ],
+    "assignments": [
+      {
+        "logicalId": "az_assign_mg_prod_init_default",
+        "name": "ps-assign-mg-prod-default",
+        "displayName": "Polyscript Preventive Guardrails (mg-prod)",
+        "scopeId": "mg-prod",
+        "policyRef": {
+          "kind": "initiative",
+          "logicalId": "az_init_mg_prod_default"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {},
+        "sourcePolicyIds": [
+          "require-tags-on-create"
+        ]
+      }
+    ],
+    "exemptions": []
+  },
+  "gcp": {
+    "customConstraints": [],
+    "orgPolicies": []
+  },
+  "coverage": {
+    "schemaVersion": "coverage.v1",
+    "generatedAtUtc": "2026-12-02T00:00:00Z",
+    "entries": [
+      {
+        "policyId": "require-tags-on-create",
+        "cloud": "aws",
+        "scope": "prod",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "AWS SCP enforces aws:RequestTag/<key> at resource creation time only; cannot remediate pre-existing untagged resources or actions without RequestTag support.",
+        "artifactLogicalIds": [
+          "aws_scp_ou_ab12_prod0001_slot_0",
+          "aws_attach_ou_ab12_prod0001_scp_0"
+        ]
+      },
+      {
+        "policyId": "require-tags-on-create",
+        "cloud": "azure",
+        "scope": "prod",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "az_init_mg_prod_default",
+          "az_assign_mg_prod_init_default"
+        ]
+      },
+      {
+        "policyId": "require-tags-on-create",
+        "cloud": "gcp",
+        "scope": "prod",
+        "fidelity": "unsupported",
+        "status": "skipped",
+        "rationale": "GCP Organization Policy does not support universal creation-time label enforcement across arbitrary resource types; skipped per onUnsupported=skip.",
+        "artifactLogicalIds": []
+      }
+    ]
+  }
+}

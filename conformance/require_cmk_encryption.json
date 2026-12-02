@@ -1,0 +1,249 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "require_cmk_encryption",
+  "vectors": [
+    {
+      "id": "aws-allow-s3-put-with-approved-kms-key",
+      "description": "Allow s3:PutObject encrypted with aws:kms and an approved KMS key ARN",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppWriter",
+        "action": "s3:PutObject",
+        "resource": "arn:aws:s3:::prod-ledger/2026/tx.parquet",
+        "context": {
+          "s3:x-amz-server-side-encryption": "aws:kms",
+          "s3:x-amz-server-side-encryption-aws-kms-key-id": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-s3-put-with-aes256",
+      "description": "Deny s3:PutObject using SSE-S3 (AES256) instead of customer-managed aws:kms",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppWriter",
+        "action": "s3:PutObject",
+        "resource": "arn:aws:s3:::prod-ledger/2026/tx.parquet",
+        "context": {
+          "s3:x-amz-server-side-encryption": "AES256"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-unencrypted-ebs-volume",
+      "description": "Deny ec2:CreateVolume when ec2:Encrypted is false",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:CreateVolume",
+        "resource": "*",
+        "context": {
+          "ec2:Encrypted": false
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-encrypted-ebs-volume",
+      "description": "Allow ec2:CreateVolume when ec2:Encrypted is true",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:CreateVolume",
+        "resource": "*",
+        "context": {
+          "ec2:Encrypted": true
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-s3-put",
+      "description": "Allow OrgBreakGlass role to write emergency diagnostic object without KMS header",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "s3:PutObject",
+        "resource": "arn:aws:s3:::prod-ledger/emergency.log",
+        "context": {
+          "s3:x-amz-server-side-encryption": "AES256"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-waived-sandbox-before-expiry",
+      "description": "Allow unencrypted EBS volume in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
+        "action": "ec2:CreateVolume",
+        "resource": "*",
+        "context": {
+          "ec2:Encrypted": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-waived-sandbox-after-expiry",
+      "description": "Deny unencrypted EBS volume in sandbox OU once waiver expiresAt (2027-06-01T00:00:00Z) has passed",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
+        "action": "ec2:CreateVolume",
+        "resource": "*",
+        "context": {
+          "ec2:Encrypted": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-allow-storage-account-with-keyvault-cmk",
+      "description": "Allow Azure Storage Account configured with Microsoft.Keyvault CMK encryption",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "encryption": {
+            "keySource": "Microsoft.Keyvault",
+            "keyvaultproperties": {
+              "keyvaulturi": "https://prod-kv.vault.azure.net"
+            }
+          }
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-storage-account-with-platform-keys",
+      "description": "Deny Azure Storage Account using platform-managed Microsoft.Storage encryption",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "encryption": {
+            "keySource": "Microsoft.Storage"
+          }
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-allow-bucket-with-cmek",
+      "description": "Allow Cloud Storage bucket with a default Cloud KMS key configured",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "prod-cmek-bucket",
+          "encryption": {
+            "defaultKmsKeyName": "projects/sec-kms/locations/us-east1/keyRings/prod/cryptoKeys/storage-cmek"
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-bucket-without-cmek",
+      "description": "Deny Cloud Storage bucket missing defaultKmsKeyName via Custom Org Policy CEL",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "prod-google-managed-bucket",
+          "encryption": {
+            "defaultKmsKeyName": ""
+          }
+        }
+      }
+    }
+  ]
+}

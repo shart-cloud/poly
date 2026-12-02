@@ -1,0 +1,184 @@
+{
+  "schemaVersion": "policy-bundle.v1",
+  "schemaLock": {
+    "schemaPackVersion": "schema-pack.v1",
+    "digestSha256": "01acb4eb6c35a7185d204c746cfde0c1407912e2e47d036ddae712633fca847e",
+    "fetchedAtUtc": "2026-12-02T15:01:11Z"
+  },
+  "aws": {
+    "scps": [
+      {
+        "logicalId": "aws_scp_r_ab12_slot_0",
+        "name": "polyscript-r-ab12-0",
+        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Action\":[\"s3:PutAccessPointPublicAccessBlock\",\"s3:PutAccountPublicAccessBlock\",\"s3:PutBucketPublicAccessBlock\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyDisableS3PublicAccessBlock\"},{\"Action\":[\"s3:PutAccessPointPublicAccessBlock\",\"s3:PutAccountPublicAccessBlock\",\"s3:PutBucketPublicAccessBlock\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyDisableS3PublicAccessBlockAfterWaiver\"},{\"Action\":[\"s3:PutBucketAcl\",\"s3:PutObjectAcl\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringEquals\":{\"s3:x-amz-acl\":[\"authenticated-read\",\"public-read\",\"public-read-write\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyS3PublicCannedAcl\"},{\"Action\":[\"s3:PutBucketAcl\",\"s3:PutObjectAcl\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringEquals\":{\"s3:x-amz-acl\":[\"authenticated-read\",\"public-read\",\"public-read-write\"]},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyS3PublicCannedAclAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 1632,
+        "sourcePolicyIds": [
+          "block-public-storage"
+        ],
+        "statementIds": [
+          "DenyDisableS3PublicAccessBlock",
+          "DenyDisableS3PublicAccessBlockAfterWaiver",
+          "DenyS3PublicCannedAcl",
+          "DenyS3PublicCannedAclAfterWaiver"
+        ]
+      }
+    ],
+    "rcps": [
+      {
+        "logicalId": "aws_rcp_r_ab12_slot_0",
+        "name": "polyscript-rcp-r-ab12-0",
+        "description": "Polyscript managed RCP slot 0 for r-ab12",
+        "policyType": "RESOURCE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Action\":[\"s3:*\"],\"Condition\":{\"BoolIfExists\":{\"aws:PrincipalIsAWSService\":\"false\"},\"StringNotEqualsIfExists\":{\"aws:PrincipalOrgID\":\"o-org1234567\"}},\"Effect\":\"Deny\",\"Principal\":\"*\",\"Resource\":\"*\",\"Sid\":\"EnforceS3OrgPerimeter\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 266,
+        "sourcePolicyIds": [
+          "block-public-storage"
+        ],
+        "statementIds": [
+          "EnforceS3OrgPerimeter"
+        ]
+      }
+    ],
+    "attachments": [
+      {
+        "logicalId": "aws_attach_r_ab12_scp_0",
+        "policyLogicalId": "aws_scp_r_ab12_slot_0",
+        "targetId": "r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      },
+      {
+        "logicalId": "aws_attach_r_ab12_rcp_0",
+        "policyLogicalId": "aws_rcp_r_ab12_slot_0",
+        "targetId": "r-ab12",
+        "policyType": "RESOURCE_CONTROL_POLICY"
+      }
+    ]
+  },
+  "azure": {
+    "customDefinitions": [],
+    "initiatives": [],
+    "assignments": [
+      {
+        "logicalId": "az_assign_mg_root_block_public_storage",
+        "name": "ps-block-public-storage",
+        "displayName": "Storage accounts should disable public network access",
+        "scopeId": "mg-root",
+        "policyRef": {
+          "kind": "builtin",
+          "definitionId": "/providers/Microsoft.Authorization/policyDefinitions/b2982f36-99f2-4db5-8eff-283140c09693",
+          "guid": "b2982f36-99f2-4db5-8eff-283140c09693"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {
+          "effect": {
+            "value": "Deny"
+          }
+        },
+        "sourcePolicyIds": [
+          "block-public-storage"
+        ]
+      }
+    ],
+    "exemptions": [
+      {
+        "logicalId": "az_exempt_wv_sandbox_demo",
+        "name": "ps-exempt-wv-sandbox-demo",
+        "scopeId": "mg-sandbox",
+        "assignmentLogicalId": "az_assign_mg_root_block_public_storage",
+        "category": "Waiver",
+        "expiresOn": "2027-06-01T00:00:00Z",
+        "description": "Public static demo assets in isolated sandbox scope (owner: platform-sec@example.com)",
+        "waiverId": "wv-sandbox-demo"
+      }
+    ]
+  },
+  "gcp": {
+    "customConstraints": [],
+    "orgPolicies": [
+      {
+        "logicalId": "gcp_orgpol_folders_111222333_storage_public_access_prevention",
+        "parentTarget": "folders/111222333",
+        "constraintName": "constraints/storage.publicAccessPrevention",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "enforce": false,
+            "allowedValues": [],
+            "deniedValues": [],
+            "conditionCel": "request.time < timestamp('2027-06-01T00:00:00Z')"
+          },
+          {
+            "enforce": true,
+            "allowedValues": [],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "block-public-storage"
+        ]
+      },
+      {
+        "logicalId": "gcp_orgpol_organizations_123456789_storage_public_access_prevention",
+        "parentTarget": "organizations/123456789",
+        "constraintName": "constraints/storage.publicAccessPrevention",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "enforce": true,
+            "allowedValues": [],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "block-public-storage"
+        ]
+      }
+    ]
+  },
+  "coverage": {
+    "schemaVersion": "coverage.v1",
+    "generatedAtUtc": "2026-12-02T00:00:00Z",
+    "entries": [
+      {
+        "policyId": "block-public-storage",
+        "cloud": "aws",
+        "scope": "root",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "AWS SCP prevents disabling S3 Public Access Block and applying public canned ACLs, and RCP restricts cross-org S3 access, but cannot retroactively remediate pre-existing public bucket policies.",
+        "artifactLogicalIds": [
+          "aws_scp_r_ab12_slot_0",
+          "aws_rcp_r_ab12_slot_0",
+          "aws_attach_r_ab12_scp_0",
+          "aws_attach_r_ab12_rcp_0"
+        ]
+      },
+      {
+        "policyId": "block-public-storage",
+        "cloud": "azure",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "az_assign_mg_root_block_public_storage",
+          "az_exempt_wv_sandbox_demo"
+        ]
+      },
+      {
+        "policyId": "block-public-storage",
+        "cloud": "gcp",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "gcp_orgpol_organizations_123456789_storage_public_access_prevention",
+          "gcp_orgpol_folders_111222333_storage_public_access_prevention"
+        ]
+      }
+    ]
+  }
+}

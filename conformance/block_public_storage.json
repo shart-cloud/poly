@@ -1,0 +1,354 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "block_public_storage",
+  "vectors": [
+    {
+      "id": "aws-allow-private-s3-acl",
+      "description": "Allow setting private canned ACL on S3 bucket in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:PutBucketAcl",
+        "resource": "arn:aws:s3:::prod-data-bucket",
+        "context": {
+          "s3:x-amz-acl": "private",
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-disable-s3-bpa",
+      "description": "Deny disabling S3 account Public Access Block in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:PutAccountPublicAccessBlock",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-public-read-acl",
+      "description": "Deny applying public-read canned ACL on S3 bucket in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:PutBucketAcl",
+        "resource": "arn:aws:s3:::prod-data-bucket",
+        "context": {
+          "s3:x-amz-acl": "public-read",
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-rcp-deny-external-org-s3-access",
+      "description": "Deny S3 GetObject from principal outside organization o-org1234567 via RCP",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::999988887777:role/ExternalReader",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/secret.json",
+        "context": {
+          "aws:PrincipalOrgID": "o-external999",
+          "aws:PrincipalIsAWSService": false
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
+      "id": "aws-rcp-allow-same-org-s3-access",
+      "description": "Allow S3 GetObject from principal inside organization o-org1234567 via RCP",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/InternalReader",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:PrincipalOrgID": "o-org1234567",
+          "aws:PrincipalIsAWSService": false
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-s3-bpa",
+      "description": "Allow OrgBreakGlass role to adjust S3 Public Access Block during incident response",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "s3:PutBucketPublicAccessBlock",
+        "resource": "arn:aws:s3:::prod-data-bucket",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow public-read ACL in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "s3:PutBucketAcl",
+        "resource": "arn:aws:s3:::sandbox-demo-site",
+        "context": {
+          "s3:x-amz-acl": "public-read",
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny public-read ACL in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "s3:PutBucketAcl",
+        "resource": "arn:aws:s3:::sandbox-demo-site",
+        "context": {
+          "s3:x-amz-acl": "public-read",
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-allow-private-storage-account",
+      "description": "Allow Azure Storage Account with publicNetworkAccess Disabled",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "publicNetworkAccess": "Disabled",
+          "allowBlobPublicAccess": false
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-public-storage-account",
+      "description": "Deny Azure Storage Account with publicNetworkAccess Enabled in prod",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "publicNetworkAccess": "Enabled",
+          "allowBlobPublicAccess": true
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-sandbox-exemption-before-expiry",
+      "description": "Allow public Storage Account in mg-sandbox while AzureExemption is active",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "publicNetworkAccess": "Enabled"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-sandbox-exemption-after-expiry",
+      "description": "Deny public Storage Account in mg-sandbox after AzureExemption expiresOn (2027-06-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "publicNetworkAccess": "Enabled"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-allow-enforced-pap-bucket",
+      "description": "Allow Cloud Storage bucket with publicAccessPrevention enforced",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "prod-private-bucket",
+          "iamConfiguration": {
+            "publicAccessPrevention": "enforced"
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-public-bucket-in-prod",
+      "description": "Deny Cloud Storage bucket without publicAccessPrevention enforced in prod",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "prod-public-bucket",
+          "iamConfiguration": {
+            "publicAccessPrevention": "inherited"
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-sandbox-waiver-before-expiry",
+      "description": "Allow public bucket in waived sandbox folder while request.time < 2027-06-01T00:00:00Z",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "sandbox-demo-bucket",
+          "iamConfiguration": {
+            "publicAccessPrevention": "inherited"
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-sandbox-waiver-after-expiry",
+      "description": "Deny public bucket in sandbox folder after waiver timestamp 2027-06-01T00:00:00Z",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "storage.googleapis.com/Bucket",
+        "method": "CREATE",
+        "location": "us-east1",
+        "resource": {
+          "name": "sandbox-demo-bucket",
+          "iamConfiguration": {
+            "publicAccessPrevention": "inherited"
+          }
+        }
+      }
+    }
+  ]
+}

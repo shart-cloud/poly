@@ -1,0 +1,1468 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [],
+      "gcpPrincipals": []
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [],
+          "gcp": []
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [],
+          "gcp": []
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "aws-scp-budget-overflow",
+      "description": "Deliberately attaches 48 non-coalesceable verified AWS SCP statements to ou-ab12-prod0001 exceeding the 4 x 5120-byte budget (expects E_AWS_SCP_BUDGET_EXCEEDED)",
+      "metadata": {
+        "frameworks": [],
+        "owner": "cloud-sec@example.com",
+        "tags": {
+          "fixture": "scp-overflow"
+        }
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "aws"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": null,
+      "escapeHatches": {
+        "aws": {
+          "kind": "aws_scp",
+          "statements": [
+            {
+              "Sid": "DenyProtectedWorkloadBoundary01",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-01-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223301",
+                    "444455556601",
+                    "777788889901"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary02",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-02-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223302",
+                    "444455556602",
+                    "777788889902"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary03",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-03-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223303",
+                    "444455556603",
+                    "777788889903"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary04",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-04-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223304",
+                    "444455556604",
+                    "777788889904"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary05",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-05-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223305",
+                    "444455556605",
+                    "777788889905"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary06",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-06-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223306",
+                    "444455556606",
+                    "777788889906"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary07",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-07-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223307",
+                    "444455556607",
+                    "777788889907"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary08",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-08-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223308",
+                    "444455556608",
+                    "777788889908"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary09",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-09-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223309",
+                    "444455556609",
+                    "777788889909"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary10",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-10-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223310",
+                    "444455556610",
+                    "777788889910"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary11",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-11-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223311",
+                    "444455556611",
+                    "777788889911"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary12",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-12-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223312",
+                    "444455556612",
+                    "777788889912"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary13",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-13-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223313",
+                    "444455556613",
+                    "777788889913"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary14",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-14-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223314",
+                    "444455556614",
+                    "777788889914"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary15",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-15-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223315",
+                    "444455556615",
+                    "777788889915"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary16",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-16-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223316",
+                    "444455556616",
+                    "777788889916"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary17",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-17-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223317",
+                    "444455556617",
+                    "777788889917"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary18",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-18-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223318",
+                    "444455556618",
+                    "777788889918"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary19",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-19-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223319",
+                    "444455556619",
+                    "777788889919"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary20",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-20-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223320",
+                    "444455556620",
+                    "777788889920"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary21",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-21-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223321",
+                    "444455556621",
+                    "777788889921"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary22",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-22-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223322",
+                    "444455556622",
+                    "777788889922"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary23",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-23-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223323",
+                    "444455556623",
+                    "777788889923"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary24",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-24-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223324",
+                    "444455556624",
+                    "777788889924"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary25",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-25-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223325",
+                    "444455556625",
+                    "777788889925"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary26",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-26-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223326",
+                    "444455556626",
+                    "777788889926"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary27",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-27-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223327",
+                    "444455556627",
+                    "777788889927"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary28",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-28-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223328",
+                    "444455556628",
+                    "777788889928"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary29",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-29-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223329",
+                    "444455556629",
+                    "777788889929"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary30",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-30-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223330",
+                    "444455556630",
+                    "777788889930"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary31",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-31-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223331",
+                    "444455556631",
+                    "777788889931"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary32",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-32-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223332",
+                    "444455556632",
+                    "777788889932"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary33",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-33-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223333",
+                    "444455556633",
+                    "777788889933"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary34",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-34-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223334",
+                    "444455556634",
+                    "777788889934"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary35",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-35-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223335",
+                    "444455556635",
+                    "777788889935"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary36",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-36-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223336",
+                    "444455556636",
+                    "777788889936"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary37",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-37-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223337",
+                    "444455556637",
+                    "777788889937"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary38",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-38-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223338",
+                    "444455556638",
+                    "777788889938"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary39",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-39-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223339",
+                    "444455556639",
+                    "777788889939"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary40",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-40-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223340",
+                    "444455556640",
+                    "777788889940"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary41",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-41-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223341",
+                    "444455556641",
+                    "777788889941"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary42",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-42-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223342",
+                    "444455556642",
+                    "777788889942"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary43",
+              "Effect": "Deny",
+              "Action": [
+                "s3:DeleteBucket",
+                "s3:DeleteBucketPolicy",
+                "s3:DeleteObject",
+                "s3:PutBucketAcl",
+                "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-43-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223343",
+                    "444455556643",
+                    "777788889943"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary44",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVpc",
+                "ec2:DeleteVpc",
+                "ec2:CreateSubnet",
+                "ec2:DeleteSubnet",
+                "ec2:CreateVolume",
+                "ec2:DeleteVolume"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-44-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223344",
+                    "444455556644",
+                    "777788889944"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary45",
+              "Effect": "Deny",
+              "Action": [
+                "rds:CreateDBInstance",
+                "rds:DeleteDBInstance",
+                "rds:ModifyDBInstance",
+                "rds:CreateDBCluster",
+                "rds:DeleteDBCluster",
+                "rds:ModifyDBCluster"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-45-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223345",
+                    "444455556645",
+                    "777788889945"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary46",
+              "Effect": "Deny",
+              "Action": [
+                "kms:DisableKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:PutKeyPolicy",
+                "kms:RevokeGrant",
+                "kms:DisableKeyRotation",
+                "kms:DeleteAlias"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-46-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223346",
+                    "444455556646",
+                    "777788889946"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary47",
+              "Effect": "Deny",
+              "Action": [
+                "logs:DeleteLogGroup",
+                "logs:DeleteLogStream",
+                "logs:DeleteRetentionPolicy",
+                "logs:PutRetentionPolicy",
+                "logs:DeleteSubscriptionFilter",
+                "logs:DeleteMetricFilter"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-47-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223347",
+                    "444455556647",
+                    "777788889947"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "DenyProtectedWorkloadBoundary48",
+              "Effect": "Deny",
+              "Action": [
+                "iam:DeleteRole",
+                "iam:DeleteRolePolicy",
+                "iam:DetachRolePolicy",
+                "iam:PutRolePolicy",
+                "iam:DeleteUser",
+                "iam:CreateAccessKey"
+              ],
+              "Resource": "arn:aws:s3:::enterprise-regulated-workload-bucket-segment-48-production-archive/*",
+              "Condition": {
+                "StringNotEquals": {
+                  "aws:PrincipalAccount": [
+                    "111122223348",
+                    "444455556648",
+                    "777788889948"
+                  ]
+                },
+                "StringEquals": {
+                  "aws:RequestedRegion": [
+                    "us-east-1",
+                    "us-west-2",
+                    "eu-west-1"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 90,
+        "col": 5
+      }
+    }
+  ]
+}

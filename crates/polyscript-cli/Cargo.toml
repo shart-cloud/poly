@@ -11,5 +11,8 @@ polyscript-core = { path = "../polyscript-core" }
 polyscript-sim = { path = "../polyscript-sim" }
 polyscript-emit-tf = { path = "../polyscript-emit-tf" }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

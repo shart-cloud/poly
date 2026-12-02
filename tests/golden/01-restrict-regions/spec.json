@@ -1,0 +1,185 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-prod"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "restrict-regions-global",
+      "description": "Restrict organization root deployments to approved US and EU regions",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-GEO-01",
+          "ISO-27001-A.5.31"
+        ],
+        "owner": "cloud-sec@example.com",
+        "tags": {
+          "tier": "baseline"
+        }
+      },
+      "scopes": [
+        "root"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "us-west-2",
+          "eu-west-1"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/01-restrict-regions.ts",
+        "line": 12,
+        "col": 5
+      }
+    },
+    {
+      "id": "restrict-regions-prod-us-eu",
+      "description": "Restrict production scope to approved US and EU regions",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-GEO-01"
+        ],
+        "owner": "cloud-sec@example.com",
+        "tags": {
+          "tier": "prod"
+        }
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "us-west-2",
+          "eu-west-1"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/01-restrict-regions.ts",
+        "line": 22,
+        "col": 5
+      }
+    },
+    {
+      "id": "restrict-regions-prod-data-residency",
+      "description": "Overlay data residency allowlist on GCP prod folder to demonstrate deterministic GCP region intersection",
+      "metadata": {
+        "frameworks": [
+          "GDPR-ART-44"
+        ],
+        "owner": "privacy-eng@example.com",
+        "tags": {
+          "tier": "prod"
+        }
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "eu-west-1",
+          "ap-southeast-1"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/01-restrict-regions.ts",
+        "line": 32,
+        "col": 5
+      }
+    }
+  ]
+}

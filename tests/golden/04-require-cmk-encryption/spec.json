@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-prod"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "require-cmk-encryption",
+      "description": "Require customer-managed KMS encryption keys for production object and block storage",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-ENC-02",
+          "PCI-DSS-3.5"
+        ],
+        "owner": "crypto-sec@example.com",
+        "tags": {
+          "domain": "encryption"
+        }
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "require_cmk_encryption",
+        "scopes": [
+          "object_storage",
+          "block_storage"
+        ],
+        "kmsKeyPattern": "arn:aws:kms:us-east-1:111122223333:key/*"
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/04-require-cmk-encryption.ts",
+        "line": 16,
+        "col": 5
+      }
+    }
+  ]
+}

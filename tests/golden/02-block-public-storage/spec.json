@@ -1,0 +1,139 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-prod"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-sand0002"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-sandbox"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/111222333"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "block-public-storage",
+      "description": "Prevent public object storage access and enforce S3 organization perimeter RCP",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-OBJ-01",
+          "CIS-AWS-2.1.5",
+          "CIS-AZURE-3.7",
+          "CIS-GCP-5.1"
+        ],
+        "owner": "storage-sec@example.com",
+        "tags": {
+          "domain": "data-protection"
+        }
+      },
+      "scopes": [
+        "root"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "block_public_storage",
+        "storageTypes": [
+          "object"
+        ],
+        "requireOrgPerimeterRcp": true
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "wv-sandbox-demo",
+          "scope": "sandbox",
+          "principal": null,
+          "owner": "platform-sec@example.com",
+          "reason": "Public static demo assets in isolated sandbox scope",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ],
+      "sourceSpan": {
+        "file": "policies/02-block-public-storage.ts",
+        "line": 18,
+        "col": 5
+      }
+    }
+  ]
+}

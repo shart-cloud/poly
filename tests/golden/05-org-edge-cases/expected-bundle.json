@@ -1,0 +1,202 @@
+{
+  "schemaVersion": "policy-bundle.v1",
+  "schemaLock": {
+    "schemaPackVersion": "schema-pack.v1",
+    "digestSha256": "01acb4eb6c35a7185d204c746cfde0c1407912e2e47d036ddae712633fca847e",
+    "fetchedAtUtc": "2026-12-02T15:01:11Z"
+  },
+  "aws": {
+    "scps": [
+      {
+        "logicalId": "aws_scp_r_ab12_slot_0",
+        "name": "polyscript-r-ab12-0",
+        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Action\":[\"cloudtrail:DeleteTrail\",\"cloudtrail:PutEventSelectors\",\"cloudtrail:StopLogging\",\"cloudtrail:UpdateTrail\",\"organizations:LeaveOrganization\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"ProtectAuditLoggingAndOrg\"},{\"Action\":[\"cloudtrail:DeleteTrail\",\"cloudtrail:PutEventSelectors\",\"cloudtrail:StopLogging\",\"cloudtrail:UpdateTrail\",\"organizations:LeaveOrganization\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-03-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"ProtectAuditLoggingAndOrgAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 887,
+        "sourcePolicyIds": [
+          "protect-audit-logging"
+        ],
+        "statementIds": [
+          "ProtectAuditLoggingAndOrg",
+          "ProtectAuditLoggingAndOrgAfterWaiver"
+        ]
+      }
+    ],
+    "rcps": [],
+    "attachments": [
+      {
+        "logicalId": "aws_attach_r_ab12_scp_0",
+        "policyLogicalId": "aws_scp_r_ab12_slot_0",
+        "targetId": "r-ab12",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      }
+    ]
+  },
+  "azure": {
+    "customDefinitions": [
+      {
+        "logicalId": "az_def_protect_audit_logging",
+        "name": "ps-protect-activity-log-diagnostics-deny",
+        "displayName": "Deny disabling Activity Log diagnostic settings",
+        "description": "Custom preventive Deny policy preventing diagnostic settings from disabling log categories.",
+        "mode": "All",
+        "managementGroupId": "mg-root",
+        "policyRule": {
+          "if": {
+            "allOf": [
+              {
+                "field": "type",
+                "equals": "Microsoft.Insights/diagnosticSettings"
+              },
+              {
+                "field": "Microsoft.Insights/diagnosticSettings/logs[*].enabled",
+                "equals": false
+              }
+            ]
+          },
+          "then": {
+            "effect": "Deny"
+          }
+        },
+        "parameters": {},
+        "sourcePolicyId": "protect-audit-logging"
+      }
+    ],
+    "initiatives": [],
+    "assignments": [
+      {
+        "logicalId": "az_assign_mg_root_protect_audit_logging",
+        "name": "ps-protect-audit-logging",
+        "displayName": "Deny disabling Activity Log diagnostic settings",
+        "scopeId": "mg-root",
+        "policyRef": {
+          "kind": "custom",
+          "logicalId": "az_def_protect_audit_logging"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {},
+        "sourcePolicyIds": [
+          "protect-audit-logging"
+        ]
+      }
+    ],
+    "exemptions": [
+      {
+        "logicalId": "az_exempt_wv_sandbox_audit_test",
+        "name": "ps-exempt-wv-sandbox-audit-test",
+        "scopeId": "mg-sandbox",
+        "assignmentLogicalId": "az_assign_mg_root_protect_audit_logging",
+        "category": "Waiver",
+        "expiresOn": "2027-03-01T00:00:00Z",
+        "description": "Temporary sandbox log-sink rotation testing (owner: secops@example.com)",
+        "waiverId": "wv-sandbox-audit-test"
+      }
+    ]
+  },
+  "gcp": {
+    "customConstraints": [
+      {
+        "logicalId": "gcp_cc_protect_audit_logging",
+        "name": "organizations/123456789/customConstraints/custom.protectAuditLogSink",
+        "parentOrg": "organizations/123456789",
+        "displayName": "Protect Organization Audit Log Sinks",
+        "description": "Deny disabling Cloud Logging sinks or deleting/mutating org-audit-* log sinks.",
+        "resourceTypes": [
+          "logging.googleapis.com/LogSink"
+        ],
+        "methodTypes": [
+          "UPDATE",
+          "DELETE"
+        ],
+        "conditionCel": "resource.disabled == true || resource.name.startsWith('org-audit-')",
+        "actionType": "DENY",
+        "sourcePolicyId": "protect-audit-logging"
+      }
+    ],
+    "orgPolicies": [
+      {
+        "logicalId": "gcp_orgpol_folders_111222333_custom_protect_audit_log_sink",
+        "parentTarget": "folders/111222333",
+        "constraintName": "custom.protectAuditLogSink",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "enforce": false,
+            "allowedValues": [],
+            "deniedValues": [],
+            "conditionCel": "request.time < timestamp('2027-03-01T00:00:00Z')"
+          },
+          {
+            "enforce": true,
+            "allowedValues": [],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "protect-audit-logging"
+        ]
+      },
+      {
+        "logicalId": "gcp_orgpol_organizations_123456789_custom_protect_audit_log_sink",
+        "parentTarget": "organizations/123456789",
+        "constraintName": "custom.protectAuditLogSink",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "enforce": true,
+            "allowedValues": [],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "protect-audit-logging"
+        ]
+      }
+    ]
+  },
+  "coverage": {
+    "schemaVersion": "coverage.v1",
+    "generatedAtUtc": "2026-12-02T00:00:00Z",
+    "entries": [
+      {
+        "policyId": "protect-audit-logging",
+        "cloud": "aws",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "aws_scp_r_ab12_slot_0",
+          "aws_attach_r_ab12_scp_0"
+        ]
+      },
+      {
+        "policyId": "protect-audit-logging",
+        "cloud": "azure",
+        "scope": "root",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "Custom Deny Azure Policy blocks disabling Activity Log diagnostic settings on create/update; Azure Policy cannot block DELETE requests without ARM resource locks.",
+        "artifactLogicalIds": [
+          "az_def_protect_audit_logging",
+          "az_assign_mg_root_protect_audit_logging",
+          "az_exempt_wv_sandbox_audit_test"
+        ]
+      },
+      {
+        "policyId": "protect-audit-logging",
+        "cloud": "gcp",
+        "scope": "root",
+        "fidelity": "preventive_full",
+        "status": "enforced",
+        "artifactLogicalIds": [
+          "gcp_cc_protect_audit_logging",
+          "gcp_orgpol_organizations_123456789_custom_protect_audit_log_sink",
+          "gcp_orgpol_folders_111222333_custom_protect_audit_log_sink"
+        ]
+      }
+    ]
+  }
+}

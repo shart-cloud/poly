@@ -1,0 +1,78 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "audit-mode-rejected",
+      "description": "Requests mode=audit, which v0.1 preventive-only compiler must reject with E_PREVENTIVE_ONLY",
+      "metadata": {
+        "frameworks": [],
+        "owner": "cloud-sec@example.com",
+        "tags": {}
+      },
+      "scopes": [
+        "root"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "audit",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "eu-west-1"
+        ],
+        "exemptGlobalServices": true
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 10,
+        "col": 5
+      }
+    }
+  ]
+}

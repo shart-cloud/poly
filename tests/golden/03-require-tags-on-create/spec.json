@@ -1,0 +1,112 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-prod0001"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-prod"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/987654321"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "require-tags-on-create",
+      "description": "Require mandatory owner and env tags at resource creation time; skip GCP where unsupported",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-GOV-03"
+        ],
+        "owner": "finops-platform@example.com",
+        "tags": {
+          "domain": "governance"
+        }
+      },
+      "scopes": [
+        "prod"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "skip",
+      "intent": {
+        "kind": "require_tags_on_create",
+        "requiredTags": {
+          "env": {
+            "allowedValues": [
+              "prod"
+            ]
+          },
+          "owner": {}
+        },
+        "resourceTypes": [
+          "ec2_instance",
+          "storage_bucket"
+        ]
+      },
+      "escapeHatches": {},
+      "waivers": [],
+      "sourceSpan": {
+        "file": "policies/03-require-tags-on-create.ts",
+        "line": 14,
+        "col": 5
+      }
+    }
+  ]
+}

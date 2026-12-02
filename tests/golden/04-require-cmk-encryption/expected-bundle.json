@@ -1,0 +1,169 @@
+{
+  "schemaVersion": "policy-bundle.v1",
+  "schemaLock": {
+    "schemaPackVersion": "schema-pack.v1",
+    "digestSha256": "01acb4eb6c35a7185d204c746cfde0c1407912e2e47d036ddae712633fca847e",
+    "fetchedAtUtc": "2026-12-02T15:01:11Z"
+  },
+  "aws": {
+    "scps": [
+      {
+        "logicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "name": "polyscript-ou-ab12-prod0001-0",
+        "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY",
+        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"BoolIfExists\":{\"ec2:Encrypted\":\"false\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireEbsEncryption\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"s3:x-amz-server-side-encryption\":\"aws:kms\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3KmsEncryption\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"s3:x-amz-server-side-encryption-aws-kms-key-id\":\"arn:aws:kms:us-east-1:111122223333:key/*\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3ApprovedKmsKey\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 806,
+        "sourcePolicyIds": [
+          "require-cmk-encryption"
+        ],
+        "statementIds": [
+          "RequireEbsEncryption",
+          "RequireS3KmsEncryption",
+          "RequireS3ApprovedKmsKey"
+        ]
+      }
+    ],
+    "rcps": [],
+    "attachments": [
+      {
+        "logicalId": "aws_attach_ou_ab12_prod0001_scp_0",
+        "policyLogicalId": "aws_scp_ou_ab12_prod0001_slot_0",
+        "targetId": "ou-ab12-prod0001",
+        "policyType": "SERVICE_CONTROL_POLICY"
+      }
+    ]
+  },
+  "azure": {
+    "customDefinitions": [
+      {
+        "logicalId": "az_def_require_cmk_encryption",
+        "name": "ps-require-cmk-storage-deny",
+        "displayName": "Require customer-managed key encryption on Azure Storage Accounts (Deny)",
+        "description": "Custom preventive Deny policy emitted because built-in 6fac406b-40ca-413b-bf8e-0bf964659c25 is Audit-only.",
+        "mode": "Indexed",
+        "managementGroupId": "mg-root",
+        "policyRule": {
+          "if": {
+            "allOf": [
+              {
+                "field": "type",
+                "equals": "Microsoft.Storage/storageAccounts"
+              },
+              {
+                "field": "Microsoft.Storage/storageAccounts/encryption.keySource",
+                "notEquals": "Microsoft.Keyvault"
+              }
+            ]
+          },
+          "then": {
+            "effect": "Deny"
+          }
+        },
+        "parameters": {},
+        "sourcePolicyId": "require-cmk-encryption"
+      }
+    ],
+    "initiatives": [],
+    "assignments": [
+      {
+        "logicalId": "az_assign_mg_prod_require_cmk_encryption",
+        "name": "ps-require-cmk-encryption",
+        "displayName": "Require customer-managed key encryption on Azure Storage Accounts (Deny)",
+        "scopeId": "mg-prod",
+        "policyRef": {
+          "kind": "custom",
+          "logicalId": "az_def_require_cmk_encryption"
+        },
+        "enforcementMode": "Default",
+        "parameterValues": {},
+        "sourcePolicyIds": [
+          "require-cmk-encryption"
+        ]
+      }
+    ],
+    "exemptions": []
+  },
+  "gcp": {
+    "customConstraints": [
+      {
+        "logicalId": "gcp_cc_require_cmk_encryption",
+        "name": "organizations/123456789/customConstraints/custom.requireCmkStorageBucket",
+        "parentOrg": "organizations/123456789",
+        "displayName": "Require CMEK on Cloud Storage Buckets",
+        "description": "Deny creating or updating Cloud Storage buckets without a default Cloud KMS key.",
+        "resourceTypes": [
+          "storage.googleapis.com/Bucket"
+        ],
+        "methodTypes": [
+          "CREATE",
+          "UPDATE"
+        ],
+        "conditionCel": "!has(resource.encryption.defaultKmsKeyName) || resource.encryption.defaultKmsKeyName == ''",
+        "actionType": "DENY",
+        "sourcePolicyId": "require-cmk-encryption"
+      }
+    ],
+    "orgPolicies": [
+      {
+        "logicalId": "gcp_orgpol_folders_987654321_custom_require_cmk_storage_bucket",
+        "parentTarget": "folders/987654321",
+        "constraintName": "custom.requireCmkStorageBucket",
+        "inheritFromParent": false,
+        "reset": false,
+        "rules": [
+          {
+            "enforce": true,
+            "allowedValues": [],
+            "deniedValues": []
+          }
+        ],
+        "sourcePolicyIds": [
+          "require-cmk-encryption"
+        ]
+      }
+    ]
+  },
+  "coverage": {
+    "schemaVersion": "coverage.v1",
+    "generatedAtUtc": "2026-12-02T00:00:00Z",
+    "entries": [
+      {
+        "policyId": "require-cmk-encryption",
+        "cloud": "aws",
+        "scope": "prod",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "AWS SCP enforces SSE-KMS and approved KMS key pattern on s3:PutObject and ec2:Encrypted on EBS creation, but does not retroactively re-encrypt existing objects or volumes.",
+        "artifactLogicalIds": [
+          "aws_scp_ou_ab12_prod0001_slot_0",
+          "aws_attach_ou_ab12_prod0001_scp_0"
+        ]
+      },
+      {
+        "policyId": "require-cmk-encryption",
+        "cloud": "azure",
+        "scope": "prod",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage disk encryption set aliases are not yet covered in v0.1.",
+        "artifactLogicalIds": [
+          "az_def_require_cmk_encryption",
+          "az_assign_mg_prod_require_cmk_encryption"
+        ]
+      },
+      {
+        "policyId": "require-cmk-encryption",
+        "cloud": "gcp",
+        "scope": "prod",
+        "fidelity": "preventive_partial",
+        "status": "enforced",
+        "rationale": "GCP Custom Org Policy CEL enforces CMEK on storage.googleapis.com/Bucket; Compute Engine disk custom constraint schema is not in v0.1 SchemaPack.",
+        "artifactLogicalIds": [
+          "gcp_cc_require_cmk_encryption",
+          "gcp_orgpol_folders_987654321_custom_require_cmk_storage_bucket"
+        ]
+      }
+    ]
+  }
+}

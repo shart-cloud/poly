@@ -1,0 +1,111 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "kind": "root",
+              "id": "r-ab12"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-root"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "organization",
+              "id": "organizations/123456789"
+            }
+          ]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-sand0002"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-sandbox"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/111222333"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "block-public-storage-expired-waiver",
+      "description": "Contains a waiver expired before reference clock 2026-12-02T00:00:00Z (expects E_WAIVER_EXPIRED)",
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-OBJ-01"
+        ],
+        "owner": "storage-sec@example.com",
+        "tags": {}
+      },
+      "scopes": [
+        "root"
+      ],
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "block_public_storage",
+        "storageTypes": [
+          "object"
+        ],
+        "requireOrgPerimeterRcp": false
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "wv-expired-demo",
+          "scope": "sandbox",
+          "principal": null,
+          "owner": "legacy-team@example.com",
+          "reason": "Legacy migration window that expired in June 2026",
+          "expiresAt": "2026-06-01T00:00:00Z"
+        }
+      ],
+      "sourceSpan": {
+        "file": "policies/05-edge-cases.ts",
+        "line": 28,
+        "col": 5
+      }
+    }
+  ]
+}
