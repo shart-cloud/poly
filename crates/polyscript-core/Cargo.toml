@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 polyscript-ir = { path = "../polyscript-ir" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
