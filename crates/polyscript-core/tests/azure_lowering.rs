@@ -1,0 +1,925 @@
+//! Azure lowering, Initiative bundling, exemption, and conformance tests (ticket `09`).
+//!
+//! Golden specs are compiled through `polyscript_core::compile` against the checked-in live
+//! `SchemaPack` snapshot, and every Azure `ConformanceVector` is simulated by `polyscript-sim`
+//! against the *actually compiled* bundle.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use polyscript_core::{CompileOptions, compile};
+use polyscript_ir::{
+    AzureAssignment, AzurePolicyRef, AzureTarget, AzureTargetKind, BreakGlassConfig, Cloud,
+    CloudTargets, CompileOutput, ConformanceSuite, ControlIntent, DiagnosticCode, EncryptionScope,
+    EnforcementMode, EscapeHatch, Lockfile, OrgGraph, PartialPolicyBehavior, PolicyBundle,
+    PolicyDefinition, PolicyMetadata, PolicySpec, SchemaPack, ScopeNode, StorageType,
+    TagConstraint, UnsupportedPolicyBehavior, Waiver,
+};
+use polyscript_sim::{evaluate_suite, evaluate_vector};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+const NOW: &str = "2026-12-02T00:00:00Z";
+
+fn repo_path(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel)
+}
+
+fn load<T: DeserializeOwned>(rel: &str) -> T {
+    let path = repo_path(rel);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()))
+}
+
+fn schema_pack() -> SchemaPack {
+    load("schemas/snapshots/schema-pack.v1.json")
+}
+
+fn compile_with(spec: &PolicySpec, pack: &SchemaPack) -> CompileOutput {
+    compile(
+        spec,
+        pack,
+        &Lockfile::default(),
+        NOW,
+        &CompileOptions::default(),
+    )
+}
+
+fn bundle_of(out: &CompileOutput, label: &str) -> PolicyBundle {
+    let errors: Vec<_> = out.diagnostics.iter().filter(|d| d.is_error()).collect();
+    assert!(
+        errors.is_empty(),
+        "{label}: unexpected error diagnostics: {errors:#?}"
+    );
+    out.bundle
+        .clone()
+        .unwrap_or_else(|| panic!("{label}: compile produced no bundle"))
+}
+
+fn assert_no_drift(out: &CompileOutput, label: &str) {
+    let drift: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT)
+        .collect();
+    assert!(drift.is_empty(), "{label}: E_SCHEMA_DRIFT: {drift:#?}");
+}
+
+fn assert_assignment_names_capped(assignments: &[AzureAssignment]) {
+    for a in assignments {
+        assert!(
+            a.name.len() <= 24,
+            "assignment `{}` name `{}` exceeds 24 chars",
+            a.logical_id,
+            a.name
+        );
+        assert!(
+            a.name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "assignment name `{}` is lowercase alphanumeric/hyphen",
+            a.name
+        );
+    }
+}
+
+/// `(golden spec, conformance suite)` pairs.
+const GOLDEN: &[(&str, &str)] = &[
+    (
+        "tests/golden/01-restrict-regions/spec.json",
+        "restrict_regions",
+    ),
+    (
+        "tests/golden/02-block-public-storage/spec.json",
+        "block_public_storage",
+    ),
+    (
+        "tests/golden/03-require-tags-on-create/spec.json",
+        "require_tags_on_create",
+    ),
+    (
+        "tests/golden/04-require-cmk-encryption/spec.json",
+        "require_cmk_encryption",
+    ),
+    (
+        "tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json",
+        "protect_audit_logging",
+    ),
+];
+
+#[test]
+fn golden_specs_compile_without_errors_or_drift() {
+    let pack = schema_pack();
+    for (spec_path, _) in GOLDEN {
+        let spec: PolicySpec = load(spec_path);
+        let out = compile_with(&spec, &pack);
+        assert_no_drift(&out, spec_path);
+        let bundle = bundle_of(&out, spec_path);
+        assert!(
+            !bundle.azure.assignments.is_empty(),
+            "{spec_path}: Azure assignments emitted"
+        );
+        assert_assignment_names_capped(&bundle.azure.assignments);
+        // Every enforced Azure coverage entry is attributed to emitted artifacts.
+        for entry in out
+            .coverage
+            .entries
+            .iter()
+            .filter(|e| e.cloud == Cloud::Azure)
+        {
+            assert!(
+                !entry.artifact_logical_ids.is_empty(),
+                "{spec_path}: Azure coverage for {}@{} has no artifacts",
+                entry.policy_id,
+                entry.scope
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_golden_bundles_pass_every_azure_conformance_vector() {
+    let pack = schema_pack();
+    let mut passed = 0usize;
+    let mut total = 0usize;
+    let mut failures = String::new();
+    for (spec_path, control) in GOLDEN {
+        let spec: PolicySpec = load(spec_path);
+        let bundle = bundle_of(&compile_with(&spec, &pack), spec_path);
+        let suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
+        let report = evaluate_suite(&bundle, &suite);
+        assert!(report.errors.is_empty(), "{control}: {:?}", report.errors);
+        for result in report.results.iter().filter(|r| r.cloud == Cloud::Azure) {
+            total += 1;
+            if result.passed {
+                passed += 1;
+            } else {
+                failures.push_str(&result.failure_report());
+            }
+        }
+    }
+    assert_eq!(
+        total, 15,
+        "expected 15 Azure conformance vectors across the Golden 5"
+    );
+    assert_eq!(passed, total, "Azure conformance failures:\n{failures}");
+}
+
+#[test]
+fn golden_shapes_match_expected_azure_artifacts() {
+    let pack = schema_pack();
+
+    // 01: built-in Allowed locations resolved by catalog key with Azure location names.
+    let spec: PolicySpec = load(GOLDEN[0].0);
+    let b = bundle_of(&compile_with(&spec, &pack), "01");
+    let prod = b
+        .azure
+        .assignments
+        .iter()
+        .find(|a| a.scope_id == "mg-prod")
+        .unwrap_or_else(|| panic!("mg-prod assignment"));
+    assert_eq!(
+        prod.policy_ref,
+        AzurePolicyRef::Builtin {
+            definition_id: pack.azure.builtins["allowed_locations"]
+                .definition_id
+                .clone(),
+            guid: pack.azure.builtins["allowed_locations"].guid.clone(),
+        }
+    );
+    assert_eq!(
+        prod.parameter_values["listOfAllowedLocations"],
+        json!({ "value": ["eastus", "westeurope", "westus2"] })
+    );
+    assert_eq!(prod.parameter_values["effect"], json!({ "value": "Deny" }));
+
+    // 03: two tags -> one Initiative on mg-prod assigned once.
+    let spec: PolicySpec = load(GOLDEN[2].0);
+    let b = bundle_of(&compile_with(&spec, &pack), "03");
+    assert_eq!(b.azure.initiatives.len(), 1);
+    let init = &b.azure.initiatives[0];
+    assert_eq!(init.logical_id, "az_init_mg_prod_default");
+    let refs: Vec<&str> = init
+        .members
+        .iter()
+        .map(|m| m.reference_id.as_str())
+        .collect();
+    assert_eq!(
+        refs,
+        ["require_tags_on_create_env", "require_tags_on_create_owner"]
+    );
+    assert_eq!(b.azure.assignments.len(), 1);
+    assert_eq!(
+        b.azure.assignments[0].policy_ref,
+        AzurePolicyRef::Initiative {
+            logical_id: "az_init_mg_prod_default".to_owned()
+        }
+    );
+
+    // 04: custom CMK definition stored at the root MG, assigned at mg-prod.
+    let spec: PolicySpec = load(GOLDEN[3].0);
+    let b = bundle_of(&compile_with(&spec, &pack), "04");
+    assert_eq!(b.azure.custom_definitions.len(), 1);
+    assert_eq!(b.azure.custom_definitions[0].management_group_id, "mg-root");
+    assert_eq!(b.azure.assignments[0].scope_id, "mg-prod");
+
+    // 05: protect_audit_logging custom def + sandbox exemption linked to its assignment.
+    let spec: PolicySpec = load(GOLDEN[4].0);
+    let b = bundle_of(&compile_with(&spec, &pack), "05");
+    assert_eq!(b.azure.exemptions.len(), 1);
+    let ex = &b.azure.exemptions[0];
+    assert_eq!(ex.scope_id, "mg-sandbox");
+    assert_eq!(ex.category, "Waiver");
+    assert_eq!(ex.expires_on, "2027-03-01T00:00:00Z");
+    assert_eq!(ex.waiver_id, "wv-sandbox-audit-test");
+    assert!(
+        b.azure
+            .assignments
+            .iter()
+            .any(|a| a.logical_id == ex.assignment_logical_id && a.scope_id == "mg-root")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic specs
+// ---------------------------------------------------------------------------
+
+fn mg(id: &str) -> CloudTargets {
+    CloudTargets {
+        azure: vec![AzureTarget {
+            kind: AzureTargetKind::ManagementGroup,
+            id: id.to_owned(),
+        }],
+        ..CloudTargets::default()
+    }
+}
+
+fn org() -> OrgGraph {
+    let mut scopes = BTreeMap::new();
+    scopes.insert(
+        "root".to_owned(),
+        ScopeNode {
+            parent: None,
+            targets: mg("mg-root"),
+        },
+    );
+    scopes.insert(
+        "prod".to_owned(),
+        ScopeNode {
+            parent: Some("root".to_owned()),
+            targets: mg("mg-prod"),
+        },
+    );
+    scopes.insert(
+        "sandbox".to_owned(),
+        ScopeNode {
+            parent: Some("root".to_owned()),
+            targets: mg("mg-sandbox"),
+        },
+    );
+    OrgGraph {
+        aws_org_id: None,
+        break_glass: BreakGlassConfig {
+            azure_principal_ids: vec!["11111111-2222-3333-4444-555555555555".to_owned()],
+            ..BreakGlassConfig::default()
+        },
+        scopes,
+    }
+}
+
+fn policy(id: &str, scopes: &[&str], intent: ControlIntent) -> PolicyDefinition {
+    PolicyDefinition {
+        id: id.to_owned(),
+        description: String::new(),
+        metadata: PolicyMetadata::default(),
+        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+        clouds: vec![Cloud::Azure],
+        mode: EnforcementMode::Enforce,
+        on_partial: PartialPolicyBehavior::AllowWithWarning,
+        on_unsupported: UnsupportedPolicyBehavior::Error,
+        intent: Some(intent),
+        escape_hatches: BTreeMap::new(),
+        waivers: Vec::new(),
+        source_span: None,
+    }
+}
+
+fn spec(policies: Vec<PolicyDefinition>) -> PolicySpec {
+    PolicySpec {
+        schema_version: polyscript_ir::POLICY_SPEC_VERSION.to_owned(),
+        org: org(),
+        policies,
+    }
+}
+
+fn regions() -> ControlIntent {
+    ControlIntent::RestrictRegions {
+        regions: vec!["us-east-1".to_owned(), "eu-west-1".to_owned()],
+        exempt_global_services: true,
+    }
+}
+
+fn public_storage() -> ControlIntent {
+    ControlIntent::BlockPublicStorage {
+        storage_types: vec![StorageType::Object],
+        require_org_perimeter_rcp: false,
+    }
+}
+
+fn cmk() -> ControlIntent {
+    ControlIntent::RequireCmkEncryption {
+        scopes: vec![EncryptionScope::ObjectStorage],
+        kms_key_pattern: None,
+    }
+}
+
+fn tags(entries: &[(&str, Option<&[&str]>)]) -> ControlIntent {
+    ControlIntent::RequireTagsOnCreate {
+        required_tags: entries
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (*k).to_owned(),
+                    TagConstraint {
+                        allowed_values: v
+                            .map(|vals| vals.iter().map(|s| (*s).to_owned()).collect()),
+                    },
+                )
+            })
+            .collect(),
+        resource_types: vec!["compute_instance".to_owned()],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_vector(
+    id: &str,
+    path: &[&str],
+    now: &str,
+    expected: &str,
+    resource_type: &str,
+    location: &str,
+    properties: serde_json::Value,
+    tags: serde_json::Value,
+) -> polyscript_ir::ConformanceVector {
+    serde_json::from_value(json!({
+        "id": id,
+        "description": id,
+        "cloud": "azure",
+        "targetPath": path,
+        "nowUtc": now,
+        "expected": expected,
+        "input": {
+            "kind": "azure_arm_resource",
+            "resourceType": resource_type,
+            "location": location,
+            "properties": properties,
+            "tags": tags
+        }
+    }))
+    .unwrap_or_else(|e| panic!("vector {id}: {e}"))
+}
+
+fn assert_vector(bundle: &PolicyBundle, vector: &polyscript_ir::ConformanceVector) {
+    let result = evaluate_vector(bundle, vector);
+    assert!(result.passed, "{}", result.failure_report());
+}
+
+#[test]
+fn multi_policy_same_scope_bundles_into_one_initiative() {
+    let pack = schema_pack();
+    let s = spec(vec![
+        policy("regions", &["root"], regions()),
+        policy("public-storage", &["root"], public_storage()),
+        policy("cmk", &["root"], cmk()),
+        policy(
+            "tags",
+            &["root"],
+            tags(&[
+                ("cost-center", Some(&["a", "b", "c"][..])),
+                ("env", Some(&["prod"][..])),
+                ("owner", None),
+                ("team", Some(&[][..])),
+            ]),
+        ),
+    ]);
+    let out = compile_with(&s, &pack);
+    assert_no_drift(&out, "multi");
+    let b = bundle_of(&out, "multi");
+    let az = &b.azure;
+
+    assert_eq!(az.initiatives.len(), 1, "{az:#?}");
+    assert_eq!(
+        az.assignments.len(),
+        1,
+        "a single assignment for the whole scope"
+    );
+    let init = &az.initiatives[0];
+    assert_eq!(init.logical_id, "az_init_mg_root_default");
+    assert_eq!(init.members.len(), 7);
+    assert_eq!(
+        init.source_policy_ids,
+        ["cmk", "public-storage", "regions", "tags"]
+    );
+    let refs: BTreeSet<&str> = init
+        .members
+        .iter()
+        .map(|m| m.reference_id.as_str())
+        .collect();
+    assert_eq!(refs.len(), init.members.len(), "reference IDs are unique");
+
+    // Tag lowering choices.
+    let guid_of = |key: &str| pack.azure.builtins[key].guid.clone();
+    let member = |r: &str| {
+        init.members
+            .iter()
+            .find(|m| m.reference_id == r)
+            .unwrap_or_else(|| panic!("member {r}"))
+    };
+    assert!(matches!(&member("tags_env").policy_ref,
+        AzurePolicyRef::Builtin { guid, .. } if *guid == guid_of("require_tag_and_value_deny")));
+    assert!(matches!(&member("tags_owner").policy_ref,
+        AzurePolicyRef::Builtin { guid, .. } if *guid == guid_of("require_tag_deny")));
+    assert!(matches!(&member("tags_team").policy_ref,
+        AzurePolicyRef::Builtin { guid, .. } if *guid == guid_of("require_tag_deny")));
+    assert!(matches!(
+        &member("tags_cost_center").policy_ref,
+        AzurePolicyRef::Custom { .. }
+    ));
+
+    // Custom definitions: CMK + multi-value tag only, all at root.
+    let defs: Vec<&str> = az
+        .custom_definitions
+        .iter()
+        .map(|d| d.logical_id.as_str())
+        .collect();
+    assert_eq!(defs, ["az_def_cmk", "az_def_tags_cost_center"]);
+    assert_assignment_names_capped(&az.assignments);
+
+    // Attribution covers every policy and points at the initiative + shared assignment.
+    for pid in ["cmk", "public-storage", "regions", "tags"] {
+        let entry = out
+            .coverage
+            .entries
+            .iter()
+            .find(|e| e.policy_id == pid && e.cloud == Cloud::Azure)
+            .unwrap_or_else(|| panic!("coverage {pid}"));
+        assert!(entry.artifact_logical_ids.contains(&init.logical_id));
+        assert!(
+            entry
+                .artifact_logical_ids
+                .contains(&az.assignments[0].logical_id)
+        );
+    }
+
+    // Behavior through the simulator.
+    let ok_tags = json!({"cost-center": "b", "env": "prod", "owner": "x", "team": "y"});
+    let root = ["mg-root"];
+    assert_vector(
+        &b,
+        &arm_vector(
+            "ok",
+            &root,
+            NOW,
+            "allow",
+            "Microsoft.Compute/virtualMachines",
+            "eastus",
+            json!({}),
+            ok_tags.clone(),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "bad-cc",
+            &root,
+            NOW,
+            "deny",
+            "Microsoft.Compute/virtualMachines",
+            "eastus",
+            json!({}),
+            json!({"cost-center": "z", "env": "prod", "owner": "x", "team": "y"}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "no-cc",
+            &root,
+            NOW,
+            "deny",
+            "Microsoft.Compute/virtualMachines",
+            "eastus",
+            json!({}),
+            json!({"env": "prod", "owner": "x", "team": "y"}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "bad-loc",
+            &root,
+            NOW,
+            "deny",
+            "Microsoft.Compute/virtualMachines",
+            "japaneast",
+            json!({}),
+            ok_tags.clone(),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "platform-keys",
+            &root,
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({"publicNetworkAccess": "Disabled", "encryption": {"keySource": "Microsoft.Storage"}}),
+            ok_tags.clone(),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "good-storage",
+            &root,
+            NOW,
+            "allow",
+            "Microsoft.Storage/storageAccounts",
+            "westeurope",
+            json!({"publicNetworkAccess": "Disabled", "encryption": {"keySource": "Microsoft.Keyvault"}}),
+            ok_tags,
+        ),
+    );
+}
+
+#[test]
+fn custom_definitions_deduplicate_across_scopes() {
+    let pack = schema_pack();
+    let s = spec(vec![policy("cmk", &["prod", "sandbox"], cmk())]);
+    let b = bundle_of(&compile_with(&s, &pack), "dedup");
+    assert_eq!(b.azure.custom_definitions.len(), 1);
+    assert_eq!(b.azure.custom_definitions[0].management_group_id, "mg-root");
+    assert_eq!(
+        b.azure.initiatives.len(),
+        0,
+        "single member per scope is assigned directly"
+    );
+    let scopes: Vec<&str> = b
+        .azure
+        .assignments
+        .iter()
+        .map(|a| a.scope_id.as_str())
+        .collect();
+    assert_eq!(scopes, ["mg-prod", "mg-sandbox"]);
+    assert!(b.azure.assignments.iter().all(|a| a.policy_ref
+        == AzurePolicyRef::Custom {
+            logical_id: "az_def_cmk".to_owned()
+        }));
+}
+
+#[test]
+fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
+    let pack = schema_pack();
+    let mut waived = policy("public-storage", &["root"], public_storage());
+    waived.waivers.push(Waiver {
+        id: "wv-demo".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: None,
+        owner: "sec@example.com".to_owned(),
+        reason: "demo bucket".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    // Principal-only waivers have no Azure equivalent and must not exempt anything.
+    waived.waivers.push(Waiver {
+        id: "wv-principal".to_owned(),
+        scope: None,
+        principal: Some("arn:aws:iam::1:role/x".to_owned()),
+        owner: "sec@example.com".to_owned(),
+        reason: "aws only".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let s = spec(vec![
+        waived,
+        policy("regions", &["root"], regions()),
+        policy("cmk", &["root"], cmk()),
+    ]);
+    let out = compile_with(&s, &pack);
+    let b = bundle_of(&out, "waiver");
+    let az = &b.azure;
+
+    // The waivered policy is NOT folded into the shared Initiative (exemptions are per assignment).
+    assert_eq!(az.initiatives.len(), 1);
+    assert_eq!(az.initiatives[0].source_policy_ids, ["cmk", "regions"]);
+    assert_eq!(az.assignments.len(), 2);
+    let storage_assign = az
+        .assignments
+        .iter()
+        .find(|a| a.source_policy_ids == ["public-storage"])
+        .unwrap_or_else(|| panic!("dedicated storage assignment"));
+    assert!(matches!(
+        storage_assign.policy_ref,
+        AzurePolicyRef::Builtin { .. }
+    ));
+
+    assert_eq!(az.exemptions.len(), 1);
+    let ex = &az.exemptions[0];
+    assert_eq!(ex.assignment_logical_id, storage_assign.logical_id);
+    assert_eq!(ex.scope_id, "mg-sandbox");
+    assert_eq!(ex.expires_on, "2027-06-01T00:00:00Z");
+    assert_eq!(ex.category, "Waiver");
+    assert_eq!(ex.description, "demo bucket (owner: sec@example.com)");
+    assert!(ex.name.len() <= 64);
+
+    let entry = out
+        .coverage
+        .entries
+        .iter()
+        .find(|e| e.policy_id == "public-storage")
+        .unwrap_or_else(|| panic!("coverage"));
+    assert_eq!(
+        entry.artifact_logical_ids,
+        [storage_assign.logical_id.clone(), ex.logical_id.clone()]
+    );
+
+    let public = json!({"publicNetworkAccess": "Enabled",
+                        "encryption": {"keySource": "Microsoft.Keyvault"}});
+    let sandbox = ["mg-root", "mg-sandbox"];
+    let st = "Microsoft.Storage/storageAccounts";
+    // Before expiry: exempted in sandbox, still denied in prod.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "before",
+            &sandbox,
+            NOW,
+            "allow",
+            st,
+            "eastus",
+            public.clone(),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "prod",
+            &["mg-root", "mg-prod"],
+            NOW,
+            "deny",
+            st,
+            "eastus",
+            public.clone(),
+            json!({}),
+        ),
+    );
+    // After expiry: the exemption grants nothing.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "after",
+            &sandbox,
+            "2027-06-02T00:00:00Z",
+            "deny",
+            st,
+            "eastus",
+            public,
+            json!({}),
+        ),
+    );
+    // The waiver does not leak to the other bundled policies in the sandbox.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "cmk-still-enforced",
+            &sandbox,
+            NOW,
+            "deny",
+            st,
+            "eastus",
+            json!({"publicNetworkAccess": "Disabled", "encryption": {"keySource": "Microsoft.Storage"}}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn waivered_multi_tag_policy_gets_per_policy_initiative() {
+    let pack = schema_pack();
+    let mut p = policy(
+        "tags",
+        &["root"],
+        tags(&[("env", Some(&["prod"][..])), ("owner", None)]),
+    );
+    p.waivers.push(Waiver {
+        id: "wv-tags".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: None,
+        owner: "o".to_owned(),
+        reason: "r".to_owned(),
+        expires_at: "2027-01-01T00:00:00Z".to_owned(),
+    });
+    let b = bundle_of(&compile_with(&spec(vec![p]), &pack), "tags-waiver");
+    assert_eq!(b.azure.initiatives.len(), 1);
+    assert_eq!(b.azure.initiatives[0].logical_id, "az_init_mg_root_tags");
+    assert_eq!(b.azure.assignments.len(), 1);
+    assert_eq!(b.azure.exemptions.len(), 1);
+    assert_eq!(
+        b.azure.exemptions[0].assignment_logical_id,
+        b.azure.assignments[0].logical_id
+    );
+}
+
+#[test]
+fn missing_builtin_key_is_schema_drift_not_panic() {
+    for (key, intent) in [
+        ("allowed_locations", regions()),
+        ("storage_public_network_access_deny", public_storage()),
+        ("require_tag_deny", tags(&[("owner", None)])),
+        (
+            "require_tag_and_value_deny",
+            tags(&[("env", Some(&["prod"][..]))]),
+        ),
+    ] {
+        let mut pack = schema_pack();
+        pack.azure.builtins.remove(key);
+        let out = compile_with(&spec(vec![policy("p", &["root"], intent)]), &pack);
+        assert!(out.bundle.is_none(), "{key}: drift blocks the bundle");
+        let drift: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.cloud == Some(Cloud::Azure))
+            .collect();
+        assert_eq!(drift.len(), 1, "{key}: {:#?}", out.diagnostics);
+        assert!(drift[0].message.contains(key));
+        assert_eq!(drift[0].policy_id.as_deref(), Some("p"));
+    }
+
+    // An undeclared parameter on a present built-in is also drift.
+    let mut pack = schema_pack();
+    if let Some(b) = pack.azure.builtins.get_mut("allowed_locations") {
+        b.parameters.remove("listOfAllowedLocations");
+    }
+    let out = compile_with(&spec(vec![policy("p", &["root"], regions())]), &pack);
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT
+                && d.message.contains("listOfAllowedLocations"))
+    );
+}
+
+#[test]
+fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
+    let pack = schema_pack();
+    let mut s = spec(Vec::new());
+    let subs = [
+        "00000000-1111-2222-3333-444444444444",
+        "00000000-1111-2222-3333-555555555555",
+    ];
+    s.org.scopes.insert(
+        "subs".to_owned(),
+        ScopeNode {
+            parent: Some("prod".to_owned()),
+            targets: CloudTargets {
+                azure: subs
+                    .iter()
+                    .map(|id| AzureTarget {
+                        kind: AzureTargetKind::Subscription,
+                        id: (*id).to_owned(),
+                    })
+                    .collect(),
+                ..CloudTargets::default()
+            },
+        },
+    );
+    let mut a = policy(
+        "a-very-long-policy-identifier-for-regions",
+        &["subs"],
+        regions(),
+    );
+    a.waivers.push(Waiver {
+        id: "wv-x".to_owned(),
+        scope: Some("subs".to_owned()),
+        principal: None,
+        owner: "o".to_owned(),
+        reason: "r".to_owned(),
+        expires_at: "2027-01-01T00:00:00Z".to_owned(),
+    });
+    let b_ = policy(
+        "a-very-long-policy-identifier-for-storage",
+        &["subs"],
+        public_storage(),
+    );
+    s.policies = vec![a, b_];
+    let out = compile_with(&s, &pack);
+    assert_no_drift(&out, "long");
+    let b = bundle_of(&out, "long");
+    assert_eq!(b.azure.assignments.len(), 4);
+    assert_assignment_names_capped(&b.azure.assignments);
+    let names: BTreeSet<(&str, &str)> = b
+        .azure
+        .assignments
+        .iter()
+        .map(|a| (a.scope_id.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(names.len(), 4, "names are unique per scope");
+    // Deterministic across compiles.
+    let again = bundle_of(&compile_with(&s, &pack), "long-again");
+    assert_eq!(again.azure, b.azure);
+    // Each subscription exempts itself from its own assignment only.
+    assert_eq!(b.azure.exemptions.len(), 2);
+}
+
+#[test]
+fn azure_policy_escape_hatch_emits_custom_definition_and_assignment() {
+    let pack = schema_pack();
+    let mut p = policy("https-only", &["prod"], public_storage());
+    p.intent = None;
+    p.escape_hatches.insert(
+        Cloud::Azure,
+        EscapeHatch::AzurePolicy {
+            mode: "Indexed".to_owned(),
+            policy_rule: json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+                    {"field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+                     "notEquals": "[parameters('want')]"}
+                ]},
+                "then": {"effect": "Deny"}
+            }),
+            parameters: BTreeMap::from([(
+                "want".to_owned(),
+                json!({"type": "Boolean", "defaultValue": true}),
+            )]),
+        },
+    );
+    let b = bundle_of(&compile_with(&spec(vec![p]), &pack), "hatch");
+    assert_eq!(b.azure.custom_definitions.len(), 1);
+    let def = &b.azure.custom_definitions[0];
+    assert_eq!(def.logical_id, "az_def_https_only");
+    assert_eq!(def.mode, "Indexed");
+    assert_eq!(b.azure.assignments.len(), 1);
+    assert_eq!(
+        b.azure.assignments[0].policy_ref,
+        AzurePolicyRef::Custom {
+            logical_id: def.logical_id.clone()
+        }
+    );
+    let st = "Microsoft.Storage/storageAccounts";
+    let prod = ["mg-root", "mg-prod"];
+    assert_vector(
+        &b,
+        &arm_vector(
+            "https",
+            &prod,
+            NOW,
+            "allow",
+            st,
+            "eastus",
+            json!({"supportsHttpsTrafficOnly": true}),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "http",
+            &prod,
+            NOW,
+            "deny",
+            st,
+            "eastus",
+            json!({"supportsHttpsTrafficOnly": false}),
+            json!({}),
+        ),
+    );
+
+    // An escape hatch referencing an unknown ARM alias is rejected by the schema gate.
+    let mut bad = policy("bad-hatch", &["prod"], public_storage());
+    bad.intent = None;
+    bad.escape_hatches.insert(
+        Cloud::Azure,
+        EscapeHatch::AzurePolicy {
+            mode: "All".to_owned(),
+            policy_rule: json!({
+                "if": {"field": "Microsoft.Storage/storageAccounts/madeUpAlias", "equals": true},
+                "then": {"effect": "Deny"}
+            }),
+            parameters: BTreeMap::new(),
+        },
+    );
+    let out = compile_with(&spec(vec![bad]), &pack);
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT)
+    );
+}
