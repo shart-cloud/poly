@@ -8,6 +8,7 @@
 
 pub mod capability;
 pub mod lowering;
+pub mod packing;
 pub mod regions;
 pub mod schema_gate;
 pub mod time;

@@ -9,5 +9,8 @@ polyscript-ir = { path = "../polyscript-ir" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+polyscript-sim = { path = "../polyscript-sim" }
+
 [lints]
 workspace = true

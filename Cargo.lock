@@ -448,6 +448,7 @@ name = "polyscript-core"
 version = "0.1.0"
 dependencies = [
  "polyscript-ir",
+ "polyscript-sim",
  "serde",
  "serde_json",
 ]
