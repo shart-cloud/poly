@@ -1,6 +1,6 @@
 # Ticket 06: Offline Behavioral Policy Simulators (`crates/polyscript-sim`)
 
-Status: ready
+Status: done
 Wave: 1
 Label: simulator
 Depends on: 02, 04
@@ -34,3 +34,14 @@ cargo test -p polyscript-sim && make verify
 ```
 
 ## Comments
+
+- 2026-12-02 (impl sub-agent): Implemented `crates/polyscript-sim` (pure Rust, no new deps; `cel-interpreter` not used because external crates were out of scope, so `src/cel.rs` is a hand-rolled bounded-depth CEL subset).
+  - Public API: `evaluate_vector(&PolicyBundle, &ConformanceVector) -> SimResult` and `evaluate_suite(&PolicyBundle, &ConformanceSuite) -> SuiteReport`. `SimResult` carries `decision`, `passed`, `matched_artifacts` (e.g. `aws:<scp>#<Sid>@<target>`, `azure:<assignment>#<member>`, `gcp:<orgpol>#<constraint>`), `unsimulated`, and a step-by-step `trace`; `failure_report()` renders a surgical explanation.
+  - Fail-closed: unknown IAM operators, unmodelled Azure built-in GUIDs / `count` / ARM template expressions, unknown GCP managed constraints, and CEL runtime errors land in `unsimulated` and fail the vector rather than being guessed.
+  - Modules: `time.rs` (RFC 3339 with offsets/fractions), `aws.rs` (SCP/RCP along the path, FullAWSAccess assumed per level, Action/NotAction/Resource/Principal, full condition-operator matrix incl. IfExists / ForAnyValue / ForAllValues / Null / Date* / Numeric*), `azure.rs` (assignments + initiatives + exemptions with expiry, policyRule engine, `[*]` aliases, 4 Golden built-ins), `gcp.rs` (effective-policy resolution with inherit/reset, conditional rules on `request.time`, `gcp.resourceLocations` `in:` groups, `storage.publicAccessPrevention`, `storage.uniformBucketLevelAccess`, custom CEL constraints).
+  - Verified: `cargo clippy -p polyscript-sim --all-targets -- -D warnings` clean; `cargo test -p polyscript-sim` 42/42 (24 unit + 18 integration); `cargo check -p polyscript-sim --target wasm32-unknown-unknown` clean; `arch_guardrails` 6/6. Full `make verify` not run (other crates were mid-edit by parallel tickets).
+  - **Conformance: 59/62 against the unmodified Golden bundles.** The 3 failures are fixture inconsistencies, not simulator bugs. Each assumes an AWS sandbox-OU waiver that the paired golden `spec.json` does not declare (goldens 01/03/04 have no `sandbox` scope and no waivers):
+    - `restrict_regions/aws-allow-waived-sandbox-before-expiry`: golden 01 root SCP `RestrictRegionsGlobal` correctly denies ap-southeast-1 for `SandboxDev`.
+    - `require_tags_on_create/aws-deny-waived-untagged-after-expiry`: golden 03 attaches its SCP only to `ou-ab12-prod0001`, so nothing applies on `r-ab12 > ou-ab12-sand0002`.
+    - `require_cmk_encryption/aws-deny-waived-sandbox-after-expiry`: same as above for golden 04.
+    `tests/conformance_oracle.rs` pins exactly these 3 in `KNOWN_FIXTURE_GAPS` (each must be a pure decision mismatch with nothing unsimulated) and fails if any other vector fails or if a listed gap starts passing. Follow-up (owner of ticket 04 / goldens): either add a sandbox scope + waiver to goldens 01/03/04 and regenerate, or rescope those 3 vectors. Then delete the entries.

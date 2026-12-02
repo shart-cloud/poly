@@ -457,6 +457,8 @@ name = "polyscript-emit-tf"
 version = "0.1.0"
 dependencies = [
  "polyscript-ir",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -486,6 +488,8 @@ name = "polyscript-sim"
 version = "0.1.0"
 dependencies = [
  "polyscript-ir",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
