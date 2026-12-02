@@ -643,56 +643,56 @@
           "description": "Emitted symbol (action, condition key, Azure alias/GUID, GCP constraint/CEL field) does not match the active live-fetched `SchemaPack` (ADR 0003).",
           "type": "string",
           "enum": [
-            "E__S_C_H_E_M_A__D_R_I_F_T"
+            "E_SCHEMA_DRIFT"
           ]
         },
         {
           "description": "Policy requested `mode = \"audit\"` in preventive-only v0.1 (ADR 0004).",
           "type": "string",
           "enum": [
-            "E__P_R_E_V_E_N_T_I_V_E__O_N_L_Y"
+            "E_PREVENTIVE_ONLY"
           ]
         },
         {
           "description": "Control cannot be enforced preventively on target cloud and `onUnsupported = \"error\"`.",
           "type": "string",
           "enum": [
-            "E__U_N_S_U_P_P_O_R_T_E_D__C_O_N_T_R_O_L"
+            "E_UNSUPPORTED_CONTROL"
           ]
         },
         {
           "description": "Control is only partially enforceable preventively (`preventive_partial`).",
           "type": "string",
           "enum": [
-            "W__P_A_R_T_I_A_L__E_N_F_O_R_C_E_M_E_N_T"
+            "W_PARTIAL_ENFORCEMENT"
           ]
         },
         {
           "description": "A waiver's `expiresAt` timestamp is at or before the compiler's injected `now_utc`.",
           "type": "string",
           "enum": [
-            "E__W_A_I_V_E_R__E_X_P_I_R_E_D"
+            "E_WAIVER_EXPIRED"
           ]
         },
         {
           "description": "Packed AWS SCP/RCP statements exceed the 5,120-byte or max-policies-per-target budget.",
           "type": "string",
           "enum": [
-            "E__A_W_S__S_C_P__B_U_D_G_E_T__E_X_C_E_E_D_E_D"
+            "E_AWS_SCP_BUDGET_EXCEEDED"
           ]
         },
         {
           "description": "Multiple GCP policies targeting the same managed constraint on the same scope conflict.",
           "type": "string",
           "enum": [
-            "E__G_C_P__C_O_N_S_T_R_A_I_N_T__C_O_N_F_L_I_C_T"
+            "E_GCP_CONSTRAINT_CONFLICT"
           ]
         },
         {
           "description": "Structural `PolicySpec` validation failure (cycles, dangling scope, duplicate ID, etc.).",
           "type": "string",
           "enum": [
-            "E__I_N_V_A_L_I_D__S_P_E_C"
+            "E_INVALID_SPEC"
           ]
         }
       ]

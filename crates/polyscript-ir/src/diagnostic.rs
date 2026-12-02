@@ -13,7 +13,6 @@ use crate::common::{Cloud, SourceSpan};
 #[derive(
     Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[allow(non_camel_case_types)]
 pub enum DiagnosticCode {
     /// Emitted symbol (action, condition key, Azure alias/GUID, GCP constraint/CEL field)

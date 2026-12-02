@@ -392,10 +392,16 @@ fn compile_output_bundle_lockfile_schema_pack_and_conformance_round_trip() {
     };
     assert_eq!(suite, cs_parsed);
 
-    // Ensure GcpActionType serializes in SCREAMING_SNAKE_CASE as GCP API expects.
+    // Ensure GcpActionType and DiagnosticCode serialize cleanly without mangling.
     let gcp_action = match serde_json::to_string(&GcpActionType::Deny) {
         Ok(s) => s,
         Err(e) => panic!("serialize GcpActionType failed: {e}"),
     };
     assert_eq!(gcp_action, r#""DENY""#);
+
+    let diag_code = match serde_json::to_string(&DiagnosticCode::E_PREVENTIVE_ONLY) {
+        Ok(s) => s,
+        Err(e) => panic!("serialize DiagnosticCode failed: {e}"),
+    };
+    assert_eq!(diag_code, r#""E_PREVENTIVE_ONLY""#);
 }
