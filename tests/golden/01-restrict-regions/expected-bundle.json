@@ -26,13 +26,14 @@
         "name": "polyscript-r-ab12-0",
         "description": "Polyscript managed SCP slot 0 for r-ab12",
         "policyType": "SERVICE_CONTROL_POLICY",
-        "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobal\"}],\"Version\":\"2012-10-17\"}",
-        "byteLen": 415,
+        "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobal\"},{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobalAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 1031,
         "sourcePolicyIds": [
           "restrict-regions-global"
         ],
         "statementIds": [
-          "RestrictRegionsGlobal"
+          "RestrictRegionsGlobal",
+          "RestrictRegionsGlobalAfterWaiver"
         ]
       }
     ],
@@ -58,7 +59,7 @@
     "assignments": [
       {
         "logicalId": "az_assign_mg_prod_restrict_regions_prod_us_eu",
-        "name": "ps-restrict-regions-prod-us-eu",
+        "name": "ps-regions-prod",
         "displayName": "Allowed locations (prod)",
         "scopeId": "mg-prod",
         "policyRef": {
@@ -85,7 +86,7 @@
       },
       {
         "logicalId": "az_assign_mg_root_restrict_regions_global",
-        "name": "ps-restrict-regions-global",
+        "name": "ps-regions-root",
         "displayName": "Allowed locations (root)",
         "scopeId": "mg-root",
         "policyRef": {

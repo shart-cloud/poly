@@ -209,6 +209,19 @@ fn validate_azure_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut V
 
     for assign in &bundle.azure.assignments {
         let policy_id = assign.source_policy_ids.first().map(String::as_str);
+        if assign.name.len() > 24 {
+            diags.push(drift(
+                Cloud::Azure,
+                policy_id,
+                format!(
+                    "Azure management group policy assignment `{}` has name `{}` ({} chars), exceeding ARM's 24-character limit",
+                    assign.logical_id,
+                    assign.name,
+                    assign.name.len()
+                ),
+                "Shorten the Azure policy assignment name to <= 24 characters.",
+            ));
+        }
         validate_azure_ref(&assign.policy_ref, &assign.parameter_values, policy_id, pack, diags);
     }
 }

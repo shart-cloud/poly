@@ -12,14 +12,16 @@
         "name": "polyscript-ou-ab12-prod0001-0",
         "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
         "policyType": "SERVICE_CONTROL_POLICY",
-        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreate\"}],\"Version\":\"2012-10-17\"}",
-        "byteLen": 563,
+        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreateAfterWaiver\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreateAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 1474,
         "sourcePolicyIds": [
           "require-tags-on-create"
         ],
         "statementIds": [
           "RequireTagEnvOnCreate",
-          "RequireTagOwnerOnCreate"
+          "RequireTagEnvOnCreateAfterWaiver",
+          "RequireTagOwnerOnCreate",
+          "RequireTagOwnerOnCreateAfterWaiver"
         ]
       }
     ],
@@ -81,7 +83,7 @@
     "assignments": [
       {
         "logicalId": "az_assign_mg_prod_init_default",
-        "name": "ps-assign-mg-prod-default",
+        "name": "ps-tags-mg-prod",
         "displayName": "Polyscript Preventive Guardrails (mg-prod)",
         "scopeId": "mg-prod",
         "policyRef": {

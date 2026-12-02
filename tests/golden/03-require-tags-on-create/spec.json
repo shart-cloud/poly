@@ -101,7 +101,15 @@
         ]
       },
       "escapeHatches": {},
-      "waivers": [],
+      "waivers": [
+        {
+          "id": "wv-sandboxdev-tags",
+          "principal": "arn:aws:iam::222233334444:role/SandboxDev",
+          "owner": "finops-platform@example.com",
+          "reason": "Legacy SandboxDev role migration window for mandatory create tags",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ],
       "sourceSpan": {
         "file": "policies/03-require-tags-on-create.ts",
         "line": 14,

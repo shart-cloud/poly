@@ -58,8 +58,32 @@
             }
           ]
         }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "kind": "ou",
+              "id": "ou-ab12-sand0002"
+            }
+          ],
+          "azure": [
+            {
+              "kind": "management_group",
+              "id": "mg-sandbox"
+            }
+          ],
+          "gcp": [
+            {
+              "kind": "folder",
+              "id": "folders/111222333"
+            }
+          ]
+        }
       }
-    }
+    },
+    "awsOrgId": "o-org1234567"
   },
   "policies": [
     {
@@ -96,7 +120,15 @@
         "exemptGlobalServices": true
       },
       "escapeHatches": {},
-      "waivers": [],
+      "waivers": [
+        {
+          "id": "wv-sandbox-regions",
+          "scope": "sandbox",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox APAC region testing window",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ],
       "sourceSpan": {
         "file": "policies/01-restrict-regions.ts",
         "line": 12,

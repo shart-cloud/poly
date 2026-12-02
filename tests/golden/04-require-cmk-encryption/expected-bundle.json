@@ -12,15 +12,18 @@
         "name": "polyscript-ou-ab12-prod0001-0",
         "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
         "policyType": "SERVICE_CONTROL_POLICY",
-        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"BoolIfExists\":{\"ec2:Encrypted\":\"false\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireEbsEncryption\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"s3:x-amz-server-side-encryption\":\"aws:kms\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3KmsEncryption\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"s3:x-amz-server-side-encryption-aws-kms-key-id\":\"arn:aws:kms:us-east-1:111122223333:key/*\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3ApprovedKmsKey\"}],\"Version\":\"2012-10-17\"}",
-        "byteLen": 806,
+        "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"BoolIfExists\":{\"ec2:Encrypted\":\"false\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireEbsEncryption\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"BoolIfExists\":{\"ec2:Encrypted\":\"false\"},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireEbsEncryptionAfterWaiver\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"StringNotEquals\":{\"s3:x-amz-server-side-encryption\":\"aws:kms\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3KmsEncryption\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringNotEquals\":{\"s3:x-amz-server-side-encryption\":\"aws:kms\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3KmsEncryptionAfterWaiver\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"StringNotLike\":{\"s3:x-amz-server-side-encryption-aws-kms-key-id\":\"arn:aws:kms:us-east-1:111122223333:key/*\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3ApprovedKmsKey\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringNotLike\":{\"s3:x-amz-server-side-encryption-aws-kms-key-id\":\"arn:aws:kms:us-east-1:111122223333:key/*\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireS3ApprovedKmsKeyAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
+        "byteLen": 2153,
         "sourcePolicyIds": [
           "require-cmk-encryption"
         ],
         "statementIds": [
           "RequireEbsEncryption",
+          "RequireEbsEncryptionAfterWaiver",
           "RequireS3KmsEncryption",
-          "RequireS3ApprovedKmsKey"
+          "RequireS3KmsEncryptionAfterWaiver",
+          "RequireS3ApprovedKmsKey",
+          "RequireS3ApprovedKmsKeyAfterWaiver"
         ]
       }
     ],
@@ -68,7 +71,7 @@
     "assignments": [
       {
         "logicalId": "az_assign_mg_prod_require_cmk_encryption",
-        "name": "ps-require-cmk-encryption",
+        "name": "ps-cmk-mg-prod",
         "displayName": "Require customer-managed key encryption on Azure Storage Accounts (Deny)",
         "scopeId": "mg-prod",
         "policyRef": {

@@ -114,7 +114,7 @@
       "cloud": "aws",
       "targetPath": [
         "r-ab12",
-        "ou-ab12-sand0002"
+        "ou-ab12-prod0001"
       ],
       "nowUtc": "2026-12-02T00:00:00Z",
       "expected": "allow",
@@ -136,7 +136,7 @@
       "cloud": "aws",
       "targetPath": [
         "r-ab12",
-        "ou-ab12-sand0002"
+        "ou-ab12-prod0001"
       ],
       "nowUtc": "2027-06-02T00:00:00Z",
       "expected": "deny",

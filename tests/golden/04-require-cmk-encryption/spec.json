@@ -95,7 +95,15 @@
         "kmsKeyPattern": "arn:aws:kms:us-east-1:111122223333:key/*"
       },
       "escapeHatches": {},
-      "waivers": [],
+      "waivers": [
+        {
+          "id": "wv-sandboxdev-cmk",
+          "principal": "arn:aws:iam::222233334444:role/SandboxDev",
+          "owner": "crypto-sec@example.com",
+          "reason": "Legacy SandboxDev role migration window for EBS/S3 CMK enforcement",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ],
       "sourceSpan": {
         "file": "policies/04-require-cmk-encryption.ts",
         "line": 16,
