@@ -1,6 +1,6 @@
 # PRD: Polyscript v0.1 Foundation (Preventive Guardrail Compiler)
 
-Status: **Active**
+Status: **Done**
 Milestone: `v0.1-foundation`
 Authoritative Spec: `SPEC.md`
 

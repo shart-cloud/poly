@@ -4,12 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "polyscript"
+path = "src/main.rs"
+
 [dependencies]
 polyscript-ir = { path = "../polyscript-ir" }
 polyscript-schemas = { path = "../polyscript-schemas" }
 polyscript-core = { path = "../polyscript-core" }
 polyscript-sim = { path = "../polyscript-sim" }
 polyscript-emit-tf = { path = "../polyscript-emit-tf" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
