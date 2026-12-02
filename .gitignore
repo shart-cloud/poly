@@ -11,6 +11,7 @@ dist/
 # Generated / local verification artifacts
 /out/
 /.cache/
+packages/playground/public/
 *.tfstate
 *.tfstate.*
 .terraform/

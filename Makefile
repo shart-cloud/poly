@@ -1,4 +1,7 @@
-.PHONY: verify test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt
+.PHONY: verify test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt \
+	wasm-build playground-build playground
+
+PLAYGROUND_WASM := packages/playground/public/wasm/polyscript_wasm_bg.wasm
 
 # Single <10s offline verification gate for agents and humans.
 verify:
@@ -33,3 +36,18 @@ codegen-check:
 
 schemas-live:
 	cargo run -p polyscript-schemas --bin polyscript-schemas -- fetch schemas/sources.toml schemas/snapshots
+
+# Compile crates/polyscript-wasm with wasm-pack into the (gitignored) playground public dir.
+wasm-build:
+	wasm-pack build crates/polyscript-wasm --target web --no-pack --out-dir ../../packages/playground/public/wasm
+
+# Bundle the browser playground (TS DSL evaluator + UI) and copy schema pack + conformance data.
+playground-build:
+	bun run --cwd packages/playground build
+
+# Build (running wasm-build first if the .wasm is missing), then serve http://127.0.0.1:4173
+# (override with POLYSCRIPT_PLAYGROUND_PORT).
+playground:
+	@if [ ! -f $(PLAYGROUND_WASM) ]; then $(MAKE) --no-print-directory wasm-build; fi
+	@$(MAKE) --no-print-directory playground-build
+	bun packages/playground/src/server.ts

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Polyscript Playground</title>
+    <meta name="description" content="Polyscript multi-cloud preventive policy compiler, running entirely in your browser via WebAssembly." />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="wordmark">POLYSCRIPT</span>
+        <span id="wasm-badge" class="badge badge--loading" title="Loading polyscript_wasm…">WASM · loading</span>
+      </div>
+
+      <label class="field">
+        <span class="field__label sr-only">Preset</span>
+        <select id="preset" class="select" title="Preset"></select>
+      </label>
+
+      <div class="field field--clock">
+        <label class="field__label" for="clock">UTC Clock</label>
+        <div class="clock">
+          <input id="clock" class="input input--mono" type="text" spellcheck="false" autocomplete="off" value="2026-12-02T00:00:00Z" />
+          <button type="button" class="btn btn--seg" data-clock="2026-12-02T00:00:00Z">Before Waiver (2026-12-02)</button>
+          <button type="button" class="btn btn--seg" data-clock="2027-06-02T00:00:00Z">After Waiver (2027-06-02)</button>
+        </div>
+      </div>
+
+      <label class="check" title="Ignore lockfile slot assignments and re-pack SCP/RCP statements from scratch">
+        <input id="repack" type="checkbox" />
+        <code>--repack</code>
+      </label>
+
+      <div class="topbar__spacer"></div>
+      <span id="compile-status" class="status dim"></span>
+      <button id="compile" type="button" class="btn btn--primary" title="Compile &amp; Simulate (Ctrl/Cmd + Enter)">
+        Compile &amp; Simulate <kbd id="shortcut">Ctrl ↵</kbd>
+      </button>
+    </header>
+
+    <main class="workspace">
+      <section class="pane pane--editor" aria-label="TypeScript DSL editor">
+        <div class="pane__head">
+          <div class="tabline">
+            <span id="file-name" class="file">policies.ts</span>
+            <span class="dim">TypeScript · @polyscript/dsl</span>
+          </div>
+          <div class="pane__actions">
+            <span id="cursor-pos" class="dim mono">Ln 1, Col 1</span>
+            <button id="reset" type="button" class="btn btn--ghost" title="Discard edits and reload the preset">Reset</button>
+          </div>
+        </div>
+        <p id="preset-summary" class="preset-summary dim"></p>
+        <div class="editor">
+          <pre id="gutter" class="editor__gutter" aria-hidden="true"></pre>
+          <textarea id="source" class="editor__text" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Policy source"></textarea>
+        </div>
+        <div id="eval-error" class="eval-error" role="alert" hidden></div>
+      </section>
+
+      <section class="pane pane--output" aria-label="Compiler output">
+        <nav class="tabs" role="tablist">
+          <button type="button" class="tab is-active" role="tab" data-tab="overview">Overview <span id="badge-overview" class="tab__badge"></span></button>
+          <button type="button" class="tab" role="tab" data-tab="aws">AWS (SCP / RCP) <span id="badge-aws" class="tab__badge"></span></button>
+          <button type="button" class="tab" role="tab" data-tab="azure-gcp">Azure &amp; GCP <span id="badge-azure-gcp" class="tab__badge"></span></button>
+          <button type="button" class="tab" role="tab" data-tab="terraform">Terraform <code>*.tf.json</code></button>
+          <button type="button" class="tab" role="tab" data-tab="simulator">Simulator <span id="badge-simulator" class="tab__badge"></span></button>
+        </nav>
+        <div class="panels">
+          <div class="panel is-active" data-panel="overview" id="panel-overview"><div class="empty">Loading WebAssembly compiler…</div></div>
+          <div class="panel" data-panel="aws" id="panel-aws"></div>
+          <div class="panel" data-panel="azure-gcp" id="panel-azure-gcp"></div>
+          <div class="panel" data-panel="terraform" id="panel-terraform"></div>
+          <div class="panel" data-panel="simulator">
+            <div class="sim-controls">
+              <label class="field">
+                <span class="field__label">Conformance suite</span>
+                <select id="suite" class="select"></select>
+              </label>
+              <label class="check">
+                <input id="override-clock" type="checkbox" />
+                Override vector clocks with Top Bar UTC Clock
+              </label>
+              <span class="dim">Runs <code>polyscript-sim</code> in WASM via <code>simulate_json</code></span>
+            </div>
+            <div id="panel-simulator"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

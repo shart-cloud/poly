@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use polyscript_ir::{CompileOutput, Diagnostic, DiagnosticCode, PolicyBundle};
-use polyscript_wasm::{compile_json, simulate_json, validate_bundle_json, versions_json};
+use polyscript_wasm::{
+    compile_json, emit_terraform_json, simulate_json, validate_bundle_json, versions_json,
+};
 use serde_json::Value;
 
 const NOW: &str = "2026-12-02T00:00:00Z";
@@ -167,6 +169,38 @@ fn validate_bundle_json_returns_diagnostic_array() {
 }
 
 #[test]
+fn emit_terraform_json_emits_valid_per_cloud_tf_json_for_golden_02() {
+    let bundle_json = serde_json::to_string(&compile_golden_02())
+        .unwrap_or_else(|e| panic!("encode bundle: {e}"));
+    let raw = emit_terraform_json(&bundle_json);
+    let envelope = as_value(&raw);
+    assert!(envelope.get("error").is_none(), "{raw}");
+
+    for (key, resource_type) in [
+        ("awsTfJson", "aws_organizations_policy"),
+        ("azureTfJson", "azurerm_management_group_policy_assignment"),
+        ("gcpTfJson", "google_org_policy_policy"),
+    ] {
+        let tf_json = envelope[key].as_str().unwrap_or_else(|| {
+            panic!("golden 02 touches every cloud, so `{key}` is non-null: {raw}")
+        });
+        let tf = as_value(tf_json);
+        assert!(
+            tf["resource"][resource_type]
+                .as_object()
+                .is_some_and(|r| !r.is_empty()),
+            "`{key}` declares `{resource_type}` resources: {tf_json}"
+        );
+    }
+
+    assert_eq!(
+        emit_terraform_json(&bundle_json),
+        raw,
+        "Terraform emission is deterministic"
+    );
+}
+
+#[test]
 fn malformed_json_yields_error_envelopes_not_panics() {
     let pack = schema_pack();
     let spec = repo_file("tests/golden/02-block-public-storage/spec.json");
@@ -190,6 +224,8 @@ fn malformed_json_yields_error_envelopes_not_panics() {
     assert_envelope(&simulate_json(&bundle, "{\"vectors\":0}"), "suite_json");
     assert_envelope(&validate_bundle_json("null", &pack), "bundle_json");
     assert_envelope(&validate_bundle_json(&bundle, "\u{0}"), "schema_pack_json");
+    assert_envelope(&emit_terraform_json("{"), "bundle_json");
+    assert_envelope(&emit_terraform_json(&suite), "bundle_json");
 }
 
 #[test]

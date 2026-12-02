@@ -116,6 +116,24 @@ pub fn validate_bundle_json(bundle_json: &str, schema_pack_json: &str) -> String
     ))
 }
 
+/// Emit deterministic per-cloud Terraform (`*.tf.json`) from a compiled `PolicyBundle`.
+///
+/// Returns `{ "awsTfJson": string | null, "azureTfJson": string | null, "gcpTfJson": string | null }`
+/// or a structured `{ "error": ... }` envelope on invalid input.
+#[wasm_bindgen]
+pub fn emit_terraform_json(bundle_json: &str) -> String {
+    let bundle: PolicyBundle = match parse("bundle_json", bundle_json) {
+        Ok(b) => b,
+        Err(envelope) => return envelope,
+    };
+    let tf = polyscript_emit_tf::emit_terraform(&bundle);
+    encode(&serde_json::json!({
+        "awsTfJson": tf.aws_tf_json,
+        "azureTfJson": tf.azure_tf_json,
+        "gcpTfJson": tf.gcp_tf_json,
+    }))
+}
+
 /// Contract versions compiled into this bridge.
 #[wasm_bindgen]
 pub fn versions_json() -> String {

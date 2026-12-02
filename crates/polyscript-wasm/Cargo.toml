@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 polyscript-ir = { path = "../polyscript-ir" }
 polyscript-core = { path = "../polyscript-core" }
 polyscript-sim = { path = "../polyscript-sim" }
+polyscript-emit-tf = { path = "../polyscript-emit-tf" }
 wasm-bindgen = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }

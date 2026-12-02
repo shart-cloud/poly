@@ -500,6 +500,7 @@ name = "polyscript-wasm"
 version = "0.1.0"
 dependencies = [
  "polyscript-core",
+ "polyscript-emit-tf",
  "polyscript-ir",
  "polyscript-sim",
  "serde",
