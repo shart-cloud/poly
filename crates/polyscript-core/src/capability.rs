@@ -2,7 +2,7 @@
 
 use polyscript_ir::{
     Cloud, ControlIntent, CoverageEntry, CoverageStatus, Diagnostic, DiagnosticCode,
-    DiagnosticSeverity, EnforcementMode, Fidelity, PartialPolicyBehavior, PolicyDefinition,
+    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, PartialPolicyBehavior, PolicyDefinition,
     PolicySpec, UnsupportedPolicyBehavior,
 };
 
@@ -58,8 +58,17 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
             Fidelity::PreventivePartial,
             Some("AWS SCP enforces KMS encryption parameters on creation/write APIs; pre-existing unencrypted resources are not retroactively re-encrypted."),
         ),
-        (ControlIntent::RequireCmkEncryption { .. }, Cloud::Azure) => {
-            (Fidelity::PreventiveFull, None)
+        (ControlIntent::RequireCmkEncryption { scopes, .. }, Cloud::Azure) => {
+            let object_storage_only = !scopes.is_empty()
+                && scopes.iter().all(|s| *s == EncryptionScope::ObjectStorage);
+            if object_storage_only {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::PreventivePartial,
+                    Some("Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage, database, and secrets CMK aliases are not yet covered in v0.1."),
+                )
+            }
         }
         (ControlIntent::RequireCmkEncryption { .. }, Cloud::Gcp) => (
             Fidelity::PreventivePartial,

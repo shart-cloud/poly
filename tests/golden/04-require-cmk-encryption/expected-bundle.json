@@ -146,7 +146,7 @@
         "scope": "prod",
         "fidelity": "preventive_partial",
         "status": "enforced",
-        "rationale": "Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage disk encryption set aliases are not yet covered in v0.1.",
+        "rationale": "Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage, database, and secrets CMK aliases are not yet covered in v0.1.",
         "artifactLogicalIds": [
           "az_def_require_cmk_encryption",
           "az_assign_mg_prod_require_cmk_encryption"

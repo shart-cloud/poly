@@ -2,14 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use polyscript_core::{CompileOptions, compile, validate_bundle_against_schemas};
+use polyscript_core::{
+    CompileOptions, compile, intent_fidelity, resolve_region, resolve_regions_for_cloud,
+    validate_bundle_against_schemas,
+};
 use polyscript_ir::{
     AwsBundle, AwsPolicyDoc, AwsPolicyType, AwsQuotas, AwsRcpServiceSchema, AwsSchemaCatalog,
     AwsServiceSchema, AwsTarget, AwsTargetKind, AzureAssignment, AzureBuiltinPolicy, AzureBundle,
     AzureCustomDefinition, AzureEnforcementMode, AzurePolicyRef, AzureSchemaCatalog, AzureTarget,
     AzureTargetKind, BreakGlassConfig, BundleSchemaLock, COVERAGE_REPORT_VERSION, Cloud,
-    CloudTargets, ControlIntent, CoverageReport, CoverageStatus, DiagnosticCode,
-    DiagnosticSeverity, EnforcementMode, Fidelity, GcpActionType, GcpBundle, GcpConstraintKind,
+    CloudTargets, CompileOutput, ControlIntent, CoverageReport, CoverageStatus, DiagnosticCode,
+    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, GcpActionType, GcpBundle, GcpConstraintKind,
     GcpCustomConstraint, GcpCustomResourceSchema, GcpManagedConstraintSchema, GcpOrgPolicy,
     GcpOrgPolicyRule, GcpSchemaCatalog, GcpTarget, GcpTargetKind, Lockfile, OrgGraph,
     POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyBundle,
@@ -162,6 +165,7 @@ fn base_org() -> OrgGraph {
         },
     );
     OrgGraph {
+        aws_org_id: Some("o-org1234567".to_owned()),
         break_glass: BreakGlassConfig {
             aws_principal_arns: vec!["arn:aws:iam::*:role/OrgBreakGlass*".to_owned()],
             azure_principal_ids: vec![],
@@ -459,4 +463,364 @@ fn schema_gate_detects_drift_across_aws_azure_and_gcp() {
     assert!(diags.iter().all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT));
     // Expect 2 AWS (action + condition key), 2 Azure (alias + GUID), 2 GCP (CEL field + managed constraint)
     assert_eq!(diags.len(), 6, "expected 6 E_SCHEMA_DRIFT errors, got: {diags:#?}");
+}
+
+const NOW: &str = "2026-12-02T00:00:00Z";
+
+fn compile_spec(org: OrgGraph, policies: Vec<PolicyDefinition>) -> CompileOutput {
+    compile(
+        &PolicySpec {
+            schema_version: POLICY_SPEC_VERSION.to_owned(),
+            org,
+            policies,
+        },
+        &fixture_schema_pack(),
+        &Lockfile::default(),
+        NOW,
+        &CompileOptions::default(),
+    )
+}
+
+fn has_invalid_spec(out: &CompileOutput, needle: &str) -> bool {
+    out.diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains(needle))
+}
+
+fn sandbox_scope_waiver() -> Waiver {
+    Waiver {
+        id: "wv-sandbox".to_owned(),
+        scope: Some("prod".to_owned()),
+        principal: None,
+        owner: "sec@example.com".to_owned(),
+        reason: "Temporary migration".to_owned(),
+        expires_at: "2027-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+fn perimeter_rcp_policy() -> PolicyDefinition {
+    simple_policy(
+        "block-public-rcp",
+        ControlIntent::BlockPublicStorage {
+            storage_types: vec![StorageType::Object],
+            require_org_perimeter_rcp: true,
+        },
+    )
+}
+
+#[test]
+fn aws_org_id_required_for_org_perimeter_rcp_and_scope_waivers() {
+    let mut no_org_id = base_org();
+    no_org_id.aws_org_id = None;
+
+    // (a) AWS org-perimeter RCP without awsOrgId -> E_INVALID_SPEC.
+    let rcp = compile_spec(no_org_id.clone(), vec![perimeter_rcp_policy()]);
+    assert!(rcp.bundle.is_none());
+    assert!(has_invalid_spec(&rcp, "requires `org.awsOrgId`"), "{:#?}", rcp.diagnostics);
+
+    // (b) AWS-applicable scope waiver without awsOrgId -> E_INVALID_SPEC.
+    let mut waived = simple_policy(
+        "block-public-waived",
+        ControlIntent::BlockPublicStorage {
+            storage_types: vec![StorageType::Object],
+            require_org_perimeter_rcp: false,
+        },
+    );
+    waived.waivers.push(sandbox_scope_waiver());
+    let scope_waiver = compile_spec(no_org_id.clone(), vec![waived.clone()]);
+    assert!(scope_waiver.bundle.is_none());
+    assert!(has_invalid_spec(&scope_waiver, "requires `org.awsOrgId`"));
+
+    // Scope waivers on non-AWS policies do not need an AWS org ID.
+    let mut azure_only = waived.clone();
+    azure_only.clouds = vec![Cloud::Azure];
+    let azure_out = compile_spec(no_org_id.clone(), vec![azure_only]);
+    assert!(!has_invalid_spec(&azure_out, "awsOrgId"), "{:#?}", azure_out.diagnostics);
+
+    // Malformed awsOrgId is rejected even when present.
+    let mut bad_org_id = base_org();
+    bad_org_id.aws_org_id = Some("org1234567".to_owned());
+    let bad = compile_spec(bad_org_id, vec![perimeter_rcp_policy()]);
+    assert!(has_invalid_spec(&bad, "not a valid AWS Organizations ID"));
+
+    // Valid awsOrgId compiles both shapes.
+    let ok = compile_spec(base_org(), vec![perimeter_rcp_policy(), waived]);
+    assert!(ok.bundle.is_some(), "{:#?}", ok.diagnostics);
+}
+
+#[test]
+fn azure_cmk_fidelity_is_scope_aware() {
+    let object_only = ControlIntent::RequireCmkEncryption {
+        scopes: vec![EncryptionScope::ObjectStorage],
+        kms_key_pattern: None,
+    };
+    assert_eq!(
+        intent_fidelity(&object_only, Cloud::Azure),
+        (Fidelity::PreventiveFull, None)
+    );
+
+    let object_and_block = ControlIntent::RequireCmkEncryption {
+        scopes: vec![EncryptionScope::ObjectStorage, EncryptionScope::BlockStorage],
+        kms_key_pattern: None,
+    };
+    let (fidelity, rationale) = intent_fidelity(&object_and_block, Cloud::Azure);
+    assert_eq!(fidelity, Fidelity::PreventivePartial);
+    assert_eq!(
+        rationale,
+        Some("Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage, database, and secrets CMK aliases are not yet covered in v0.1.")
+    );
+
+    let empty_scopes = ControlIntent::RequireCmkEncryption {
+        scopes: vec![],
+        kms_key_pattern: None,
+    };
+    assert_eq!(
+        intent_fidelity(&empty_scopes, Cloud::Azure).0,
+        Fidelity::PreventivePartial
+    );
+
+    // Compiled coverage + warnings reflect the scope-aware Azure fidelity.
+    let out = compile_spec(base_org(), vec![simple_policy("cmk", object_and_block)]);
+    let azure_cov = out.coverage.entries.iter().find(|e| e.cloud == Cloud::Azure);
+    assert_eq!(azure_cov.map(|c| c.fidelity), Some(Fidelity::PreventivePartial));
+    assert!(out.diagnostics.iter().any(|d| {
+        d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT && d.cloud == Some(Cloud::Azure)
+    }));
+
+    let full = compile_spec(base_org(), vec![simple_policy("cmk-obj", object_only)]);
+    let azure_full = full.coverage.entries.iter().find(|e| e.cloud == Cloud::Azure);
+    assert_eq!(azure_full.map(|c| c.fidelity), Some(Fidelity::PreventiveFull));
+}
+
+#[test]
+fn region_table_normalizes_across_all_three_clouds() {
+    let golden = vec![
+        "us-east-1".to_owned(),
+        "us-west-2".to_owned(),
+        "eu-west-1".to_owned(),
+    ];
+    // Matches tests/golden/01-restrict-regions/expected-bundle.json.
+    assert_eq!(
+        resolve_regions_for_cloud(&golden, Cloud::Aws),
+        Ok(vec!["eu-west-1".to_owned(), "us-east-1".to_owned(), "us-west-2".to_owned()])
+    );
+    assert_eq!(
+        resolve_regions_for_cloud(&golden, Cloud::Azure),
+        Ok(vec!["eastus".to_owned(), "westeurope".to_owned(), "westus2".to_owned()])
+    );
+    assert_eq!(
+        resolve_regions_for_cloud(&golden, Cloud::Gcp),
+        Ok(vec![
+            "in:europe-west1-locations".to_owned(),
+            "in:us-east1-locations".to_owned(),
+            "in:us-west2-locations".to_owned(),
+        ])
+    );
+
+    let ap = resolve_region("ap-southeast-1");
+    assert_eq!(ap.map(|m| m.azure), Ok("southeastasia"));
+    assert_eq!(
+        resolve_region("ap-southeast-1").map(|m| m.gcp_location),
+        Ok("in:asia-southeast1-locations")
+    );
+
+    // Duplicates collapse deterministically.
+    let dup = vec!["us-east-1".to_owned(), "us-east-1".to_owned()];
+    assert_eq!(
+        resolve_regions_for_cloud(&dup, Cloud::Azure),
+        Ok(vec!["eastus".to_owned()])
+    );
+
+    assert!(resolve_region("mars-north-1").is_err());
+    assert!(resolve_region("eastus").is_err(), "native Azure names are not canonical codes");
+    assert!(resolve_regions_for_cloud(&[], Cloud::Gcp).is_err());
+}
+
+#[test]
+fn restrict_regions_rejects_unknown_and_empty_region_lists() {
+    let unknown = simple_policy(
+        "bad-regions",
+        ControlIntent::RestrictRegions {
+            regions: vec!["us-east-1".to_owned(), "mars-north-1".to_owned()],
+            exempt_global_services: true,
+        },
+    );
+    let out = compile_spec(base_org(), vec![unknown]);
+    assert!(out.bundle.is_none());
+    assert!(has_invalid_spec(&out, "unknown canonical region `mars-north-1`"));
+
+    let empty = simple_policy(
+        "empty-regions",
+        ControlIntent::RestrictRegions {
+            regions: vec![],
+            exempt_global_services: true,
+        },
+    );
+    let out = compile_spec(base_org(), vec![empty]);
+    assert!(out.bundle.is_none());
+    assert!(has_invalid_spec(&out, "lists no regions"));
+}
+
+#[test]
+fn rejects_policy_scope_without_targets_for_a_targeted_cloud() {
+    let mut org = base_org();
+    if let Some(prod) = org.scopes.get_mut("prod") {
+        prod.targets.gcp.clear();
+    }
+    let pol = simple_policy(
+        "regions",
+        ControlIntent::RestrictRegions {
+            regions: vec!["us-east-1".to_owned()],
+            exempt_global_services: true,
+        },
+    );
+    let out = compile_spec(org.clone(), vec![pol.clone()]);
+    assert!(out.bundle.is_none());
+    let diag = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("binds no `gcp` targets"));
+    assert_eq!(diag.and_then(|d| d.cloud), Some(Cloud::Gcp));
+    assert_eq!(diag.and_then(|d| d.scope.clone()), Some("prod".to_owned()));
+
+    // Dropping GCP from `.clouds(...)` makes the same scope valid.
+    let mut aws_azure = pol;
+    aws_azure.clouds = vec![Cloud::Aws, Cloud::Azure];
+    let ok = compile_spec(org, vec![aws_azure]);
+    assert!(!ok.diagnostics.iter().any(|d| d.code == DiagnosticCode::E_INVALID_SPEC));
+}
+
+fn bundle_with_scp(doc: AwsPolicyDoc, rcps: Vec<AwsPolicyDoc>) -> PolicyBundle {
+    PolicyBundle {
+        schema_version: POLICY_BUNDLE_VERSION.to_owned(),
+        schema_lock: BundleSchemaLock {
+            schema_pack_version: SCHEMA_PACK_VERSION.to_owned(),
+            digest_sha256: "test-digest".to_owned(),
+            fetched_at_utc: NOW.to_owned(),
+        },
+        aws: AwsBundle {
+            scps: vec![doc],
+            rcps,
+            attachments: vec![],
+        },
+        azure: AzureBundle::default(),
+        gcp: GcpBundle::default(),
+        coverage: CoverageReport {
+            schema_version: COVERAGE_REPORT_VERSION.to_owned(),
+            generated_at_utc: NOW.to_owned(),
+            entries: vec![],
+        },
+    }
+}
+
+fn scp_doc(document_json: String, byte_len: usize, policy_type: AwsPolicyType) -> AwsPolicyDoc {
+    AwsPolicyDoc {
+        logical_id: "scp_ext".to_owned(),
+        name: "scp-ext".to_owned(),
+        description: "external".to_owned(),
+        policy_type,
+        byte_len,
+        document_json,
+        source_policy_ids: vec!["p-ext".to_owned()],
+        statement_ids: vec![],
+    }
+}
+
+#[test]
+fn schema_gate_reports_oversized_and_corrupt_external_bundles_without_panicking() {
+    let pack = fixture_schema_pack();
+
+    // Oversized SCP (> 5120 bytes) with honest byteLen -> E_AWS_SCP_BUDGET_EXCEEDED.
+    let padding = "x".repeat(6000);
+    let big_json = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Sid":"{padding}","Effect":"Deny","Action":["s3:PutBucketAcl"],"Resource":"*"}}]}}"#
+    );
+    let big_len = big_json.len();
+    let oversized = bundle_with_scp(
+        scp_doc(big_json, big_len, AwsPolicyType::ServiceControlPolicy),
+        vec![],
+    );
+    let diags = validate_bundle_against_schemas(&oversized, &pack);
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(diags[0].code, DiagnosticCode::E_AWS_SCP_BUDGET_EXCEEDED);
+
+    // Lying byteLen (claims small, document is large) still trips the quota + drift.
+    let lying_json = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Sid":"{padding}","Effect":"Deny","Action":["s3:PutBucketAcl"],"Resource":"*"}}]}}"#
+    );
+    let lying = bundle_with_scp(
+        scp_doc(lying_json, 10, AwsPolicyType::ServiceControlPolicy),
+        vec![],
+    );
+    let diags = validate_bundle_against_schemas(&lying, &pack);
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains("byteLen")));
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E_AWS_SCP_BUDGET_EXCEEDED));
+
+    // RCP listed under `scps` and SCP listed under `rcps` -> E_SCHEMA_DRIFT, plus invalid JSON.
+    let small = r#"{"Version":"2012-10-17","Statement":[]}"#.to_owned();
+    let small_len = small.len();
+    let mislabeled = bundle_with_scp(
+        scp_doc(small.clone(), small_len, AwsPolicyType::ResourceControlPolicy),
+        vec![scp_doc("not json".to_owned(), 8, AwsPolicyType::ServiceControlPolicy)],
+    );
+    let diags = validate_bundle_against_schemas(&mislabeled, &pack);
+    assert!(diags.iter().all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT), "{diags:#?}");
+    assert_eq!(
+        diags.iter().filter(|d| d.message.contains("policyType")).count(),
+        2,
+        "{diags:#?}"
+    );
+    assert!(diags.iter().any(|d| d.message.contains("invalid JSON")));
+}
+
+#[test]
+fn golden_specs_pass_structural_validation() {
+    let golden_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden");
+    let mut checked = 0usize;
+    let mut dirs: Vec<_> = std::fs::read_dir(&golden_dir)
+        .unwrap_or_else(|e| panic!("failed to list {}: {e}", golden_dir.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to list {}: {e}", dir.display()))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        for file in files {
+            let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !(name.starts_with("spec") && name.ends_with(".json")) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            let spec: PolicySpec = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("{} failed PolicySpec parse: {e}", file.display()));
+            let out = compile(
+                &spec,
+                &fixture_schema_pack(),
+                &Lockfile::default(),
+                NOW,
+                &CompileOptions::default(),
+            );
+            let invalid: Vec<_> = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::E_INVALID_SPEC)
+                .collect();
+            assert!(
+                invalid.is_empty(),
+                "golden spec {} must pass Pass 1 validation: {invalid:#?}",
+                file.display()
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 5, "expected >= 5 golden specs, found {checked}");
 }

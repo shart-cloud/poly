@@ -1,4 +1,4 @@
-.PHONY: verify test test-rust test-ts check-wasm clippy arch-check codegen schemas-live fmt
+.PHONY: verify test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt
 
 # Single <10s offline verification gate for agents and humans.
 verify:
@@ -15,6 +15,9 @@ check-wasm:
 
 arch-check:
 	cargo test -p polyscript-cli --test arch_guardrails
+
+typecheck:
+	bun run typecheck
 
 test-ts:
 	bun test packages

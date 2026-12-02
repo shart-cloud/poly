@@ -58,19 +58,59 @@ fn validate_aws_policy_doc(
     } else {
         pack.aws.quotas.scp_max_bytes
     };
-    assert!(
-        doc.byte_len == doc.document_json.len(),
-        "AWS policy doc byte_len matches document_json.len()"
-    );
-    assert!(
-        doc.byte_len <= max_bytes,
-        "packed AWS policy doc fits within quota byte limit"
-    );
-    assert!(
-        (is_rcp && doc.policy_type == AwsPolicyType::ResourceControlPolicy)
-            || (!is_rcp && doc.policy_type == AwsPolicyType::ServiceControlPolicy),
-        "AWS policy_type matches bucket (scps vs rcps)"
-    );
+    let kind = if is_rcp { "RCP" } else { "SCP" };
+
+    // `PolicyBundle` may arrive from outside the compiler (CLI `--bundle`, WASM API), so
+    // structural corruption and quota overflow are operating errors, never panics.
+    let actual_len = doc.document_json.len();
+    if doc.byte_len != actual_len {
+        diags.push(drift(
+            Cloud::Aws,
+            policy_id,
+            format!(
+                "AWS {kind} `{}` declares byteLen {} but documentJson is {actual_len} bytes",
+                doc.logical_id, doc.byte_len
+            ),
+            "Recompile the PolicyBundle; do not hand-edit `documentJson` without updating `byteLen`.",
+        ));
+    }
+    let measured_len = doc.byte_len.max(actual_len);
+    if measured_len > max_bytes {
+        diags.push(Diagnostic {
+            code: DiagnosticCode::E_AWS_SCP_BUDGET_EXCEEDED,
+            severity: DiagnosticSeverity::Error,
+            policy_id: policy_id.map(str::to_owned),
+            cloud: Some(Cloud::Aws),
+            scope: None,
+            source_span: None,
+            message: format!(
+                "AWS {kind} `{}` is {measured_len} bytes, exceeding the {max_bytes}-byte quota",
+                doc.logical_id
+            ),
+            remediation: Some(
+                "Recompile so the sticky bin-packer splits statements across slots (`--repack` if needed)."
+                    .to_owned(),
+            ),
+        });
+    }
+    let expected_type = if is_rcp {
+        AwsPolicyType::ResourceControlPolicy
+    } else {
+        AwsPolicyType::ServiceControlPolicy
+    };
+    if doc.policy_type != expected_type {
+        diags.push(drift(
+            Cloud::Aws,
+            policy_id,
+            format!(
+                "AWS policy `{}` is listed under `aws.{}s` but declares policyType {:?}",
+                doc.logical_id,
+                kind.to_ascii_lowercase(),
+                doc.policy_type
+            ),
+            "Recompile the PolicyBundle; SCPs and RCPs must be listed under their matching bucket.",
+        ));
+    }
 
     let parsed: Value = match serde_json::from_str(&doc.document_json) {
         Ok(v) => v,
@@ -99,7 +139,7 @@ fn validate_aws_policy_doc(
         for field in ["Action", "NotAction"] {
             if let Some(val) = stmt.get(field) {
                 for action in extract_string_list(val) {
-                    if let Err(msg) = check_aws_action(pack, &action, is_rcp) {
+                    if let Err(msg) = pack.validate_aws_action(&action, is_rcp) {
                         diags.push(drift(
                             Cloud::Aws,
                             policy_id,
@@ -114,7 +154,7 @@ fn validate_aws_policy_doc(
             for operator_map in cond_obj.values() {
                 if let Some(keys_map) = operator_map.as_object() {
                     for key in keys_map.keys() {
-                        if let Err(msg) = check_aws_condition_key(pack, key, is_rcp) {
+                        if let Err(msg) = pack.validate_aws_condition_key(key, is_rcp) {
                             diags.push(drift(
                                 Cloud::Aws,
                                 policy_id,
@@ -140,113 +180,6 @@ fn extract_string_list(val: &Value) -> Vec<String> {
     }
 }
 
-fn aws_key_matches(catalog_key: &str, candidate: &str) -> bool {
-    if catalog_key.eq_ignore_ascii_case(candidate) {
-        return true;
-    }
-    if let Some(prefix) = catalog_key.split("${").next()
-        && catalog_key.contains("${")
-        && !prefix.is_empty()
-        && candidate
-            .to_ascii_lowercase()
-            .starts_with(&prefix.to_ascii_lowercase())
-        && candidate.len() > prefix.len()
-    {
-        return true;
-    }
-    false
-}
-
-fn action_matches_set(actions: &BTreeSet<String>, prefix: &str, raw_op: &str) -> bool {
-    let target = format!("{prefix}:{raw_op}");
-    if let Some(wild_prefix) = target.strip_suffix('*') {
-        let lower_prefix = wild_prefix.to_ascii_lowercase();
-        return actions
-            .iter()
-            .any(|a| a.to_ascii_lowercase().starts_with(&lower_prefix));
-    }
-    actions.iter().any(|a| a.eq_ignore_ascii_case(&target))
-}
-
-fn check_aws_action(pack: &SchemaPack, action: &str, is_rcp: bool) -> Result<(), String> {
-    if action == "*" && !is_rcp {
-        return Ok(());
-    }
-    let Some((raw_prefix, raw_op)) = action.split_once(':') else {
-        return Err(format!("invalid AWS action `{action}` (expected `service:Action`)"));
-    };
-    let prefix = raw_prefix.to_ascii_lowercase();
-
-    if is_rcp {
-        let Some(rcp_svc) = pack.aws.rcp_supported_services.get(&prefix) else {
-            return Err(format!(
-                "AWS service `{prefix}` is not supported by AWS RCPs in active SchemaPack"
-            ));
-        };
-        if raw_op == "*" || action_matches_set(&rcp_svc.actions, &prefix, raw_op) {
-            return Ok(());
-        }
-        return Err(format!(
-            "AWS RCP action `{action}` does not exist in active SchemaPack"
-        ));
-    }
-
-    let Some(svc) = pack.aws.services.get(&prefix) else {
-        if raw_op == "*" && pack.aws.global_service_prefixes.contains(&prefix) {
-            return Ok(());
-        }
-        return Err(format!(
-            "AWS service `{prefix}` (from action `{action}`) is missing from active SchemaPack"
-        ));
-    };
-
-    if raw_op == "*" || action_matches_set(&svc.actions, &prefix, raw_op) {
-        return Ok(());
-    }
-    Err(format!(
-        "AWS action `{action}` does not exist in active SchemaPack for service `{prefix}`"
-    ))
-}
-
-fn check_aws_condition_key(pack: &SchemaPack, key: &str, is_rcp: bool) -> Result<(), String> {
-    if !is_rcp
-        && pack
-            .aws
-            .global_condition_keys
-            .iter()
-            .any(|k| aws_key_matches(k, key))
-    {
-        return Ok(());
-    }
-    if is_rcp {
-        let ok = pack.aws.rcp_supported_services.values().any(|svc| {
-            svc.condition_keys
-                .iter()
-                .any(|k| aws_key_matches(k, key))
-        });
-        return if ok {
-            Ok(())
-        } else {
-            Err(format!(
-                "AWS RCP condition key `{key}` is not supported in active SchemaPack"
-            ))
-        };
-    }
-
-    let ok = pack.aws.services.values().any(|svc| {
-        svc.condition_keys
-            .iter()
-            .any(|k| aws_key_matches(k, key))
-    });
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "AWS condition key `{key}` does not exist in active SchemaPack"
-        ))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Azure validation
 // ---------------------------------------------------------------------------
@@ -256,14 +189,11 @@ fn validate_azure_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut V
         let mut aliases = BTreeSet::new();
         collect_arm_fields(&custom.policy_rule, &mut aliases);
         for alias in aliases {
-            if !azure_alias_valid(pack, &alias) {
+            if let Err(msg) = pack.validate_azure_alias(&alias) {
                 diags.push(drift(
                     Cloud::Azure,
                     Some(&custom.source_policy_id),
-                    format!(
-                        "Azure custom definition `{}` references unknown ARM alias `{alias}`",
-                        custom.logical_id
-                    ),
+                    format!("Azure custom definition `{}`: {msg}", custom.logical_id),
                     "Verify the ARM field alias against live Azure metadata via `make schemas-live`.",
                 ));
             }
@@ -291,30 +221,22 @@ fn validate_azure_ref(
     diags: &mut Vec<Diagnostic>,
 ) {
     if let AzurePolicyRef::Builtin { guid, .. } = policy_ref {
-        let Some(builtin) = pack
-            .azure
-            .builtins
-            .values()
-            .find(|b| b.guid.eq_ignore_ascii_case(guid))
-        else {
+        if let Err(msg) = pack.validate_azure_builtin(guid, std::iter::empty()) {
             diags.push(drift(
                 Cloud::Azure,
                 policy_id,
-                format!("Azure built-in Policy GUID `{guid}` not found in active SchemaPack"),
+                msg,
                 "Verify the built-in GUID in `schemas/sources.toml` and run `make schemas-live`.",
             ));
             return;
-        };
-
+        }
+        // One diagnostic per undeclared parameter.
         for param_name in param_values.keys() {
-            if !builtin.parameters.contains(param_name) {
+            if let Err(msg) = pack.validate_azure_builtin(guid, [param_name.as_str()]) {
                 diags.push(drift(
                     Cloud::Azure,
                     policy_id,
-                    format!(
-                        "Azure built-in `{}` ({guid}) does not declare parameter `{param_name}`",
-                        builtin.display_name
-                    ),
+                    msg,
                     "Check supported parameter names in `schemas/snapshots/schema-pack.v1.json`.",
                 ));
             }
@@ -344,19 +266,6 @@ fn collect_arm_fields(val: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn azure_alias_valid(pack: &SchemaPack, alias: &str) -> bool {
-    if alias.starts_with("tags['")
-        && alias.ends_with("']")
-        && pack.azure.aliases.contains("tags['*']")
-    {
-        return true;
-    }
-    pack.azure
-        .aliases
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(alias))
-}
-
 // ---------------------------------------------------------------------------
 // GCP validation
 // ---------------------------------------------------------------------------
@@ -382,29 +291,29 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
         let referenced_fields = extract_cel_resource_paths(&cc.condition_cel);
 
         for rt in &cc.resource_types {
-            let Some(schema) = pack.gcp.custom_resources.get(rt) else {
+            if let Err(msg) = pack.validate_gcp_custom_resource(rt, std::iter::empty()) {
                 diags.push(drift(
                     Cloud::Gcp,
                     Some(&cc.source_policy_id),
-                    format!(
-                        "GCP Custom Org Policy resource type `{rt}` is not supported in active SchemaPack"
-                    ),
+                    msg,
                     "Check GCP Custom Org Policy supported resource types via `make schemas-live`.",
                 ));
                 continue;
-            };
+            }
+            // One diagnostic per unsupported method.
             for method in &cc.method_types {
-                if !schema.supported_methods.contains(method) {
+                if let Err(msg) = pack.validate_gcp_custom_resource(rt, [method.as_str()]) {
                     diags.push(drift(
                         Cloud::Gcp,
                         Some(&cc.source_policy_id),
-                        format!(
-                            "GCP resource `{rt}` does not support Custom Org Policy method `{method}`"
-                        ),
+                        msg,
                         "Use only supported methodTypes from SchemaPack.",
                     ));
                 }
             }
+            let Some(schema) = pack.gcp.custom_resources.get(rt) else {
+                continue;
+            };
             for field_path in &referenced_fields {
                 if !cel_field_allowed(&schema.fields, field_path) {
                     diags.push(drift(
@@ -422,7 +331,9 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
 
     for op in &bundle.gcp.org_policies {
         let policy_id = op.source_policy_ids.first().map(String::as_str);
-        let is_managed = pack.gcp.managed_constraints.contains_key(&op.constraint_name);
+        let is_managed = pack
+            .validate_gcp_managed_constraint(&op.constraint_name)
+            .is_ok();
         let is_custom = declared_custom_names.contains(&op.constraint_name)
             || op
                 .constraint_name

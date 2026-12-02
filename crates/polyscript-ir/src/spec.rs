@@ -27,6 +27,10 @@ pub struct PolicySpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrgGraph {
+    /// AWS Organizations ID (e.g., `"o-a1b2c3d4e5"`). Required when AWS policies emit an
+    /// org-perimeter RCP (`aws:PrincipalOrgID`) or OU-scoped waivers (`aws:PrincipalOrgPaths`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_org_id: Option<String>,
     pub break_glass: BreakGlassConfig,
     /// Logical scope name (e.g., `"root"`, `"prod"`, `"sandbox"`) -> scope node.
     pub scopes: BTreeMap<String, ScopeNode>,

@@ -34,7 +34,7 @@ pub use lockfile::{AwsScpSlotLock, LOCKFILE_VERSION, Lockfile};
 pub use schema_pack::{
     AwsQuotas, AwsRcpServiceSchema, AwsSchemaCatalog, AwsServiceSchema, AzureBuiltinPolicy,
     AzureSchemaCatalog, GcpConstraintKind, GcpCustomResourceSchema, GcpManagedConstraintSchema,
-    GcpSchemaCatalog, SCHEMA_PACK_VERSION, SchemaPack, SchemaSourceMeta,
+    GcpSchemaCatalog, SCHEMA_PACK_VERSION, SchemaPack, SchemaSourceMeta, aws_condition_key_matches,
 };
 pub use spec::{
     AwsTarget, AwsTargetKind, AzureTarget, AzureTargetKind, BreakGlassConfig, CloudTargets,

@@ -70,20 +70,26 @@ export function defaultWaiverId(policyId: string, target: string, existingCount:
  */
 export function buildWaiverFromTarget(
   policyId: string,
-  target: ScopeHandle<string> | PrincipalTarget | string,
+  target: ScopeHandle<string> | PrincipalTarget,
   options: ExemptionOptions,
   existingCount: number,
 ): Waiver {
+  if (
+    typeof target !== "object" ||
+    target === null ||
+    (!isScopeHandle(target) && typeof (target as { principal?: unknown }).principal !== "string")
+  ) {
+    // Untyped JS callers: refuse to guess whether a raw string or malformed object is a scope or principal.
+    throw new TypeError(
+      `policy "${policyId}".exempt(...) requires a ScopeHandle (org.scopes.<name>) or { principal }, got ${JSON.stringify(target)}`,
+    );
+  }
   const out: Waiver = {
     id:
       options.id ??
       defaultWaiverId(
         policyId,
-        isScopeHandle(target)
-          ? target.name
-          : typeof target === "string"
-            ? target
-            : target.principal,
+        isScopeHandle(target) ? target.name : target.principal,
         existingCount,
       ),
     owner: options.owner,
@@ -93,8 +99,6 @@ export function buildWaiverFromTarget(
 
   if (isScopeHandle(target)) {
     out.scope = target.name;
-  } else if (typeof target === "string") {
-    out.principal = target;
   } else {
     out.principal = target.principal;
   }

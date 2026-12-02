@@ -7,5 +7,9 @@
   "scripts": {
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test packages"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
   }
 }

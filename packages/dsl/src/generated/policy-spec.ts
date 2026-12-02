@@ -151,6 +151,10 @@ export type GcpTargetKind = "organization" | "folder" | "project";
  * Cloud-agnostic organizational hierarchy and emergency break-glass exclusions.
  */
 export interface OrgGraph {
+  /**
+   * AWS Organizations ID (e.g., `"o-a1b2c3d4e5"`). Required when AWS policies emit an org-perimeter RCP (`aws:PrincipalOrgID`) or OU-scoped waivers (`aws:PrincipalOrgPaths`).
+   */
+  awsOrgId?: string | null | undefined;
   breakGlass: BreakGlassConfig;
   /**
    * Logical scope name (e.g., `"root"`, `"prod"`, `"sandbox"`) -> scope node.

@@ -3,10 +3,11 @@
 use std::collections::BTreeSet;
 
 use polyscript_ir::{
-    Cloud, Diagnostic, DiagnosticCode, DiagnosticSeverity, POLICY_SPEC_VERSION, PolicySpec,
-    SourceSpan,
+    Cloud, ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity, OrgGraph,
+    POLICY_SPEC_VERSION, PolicyDefinition, PolicySpec, SourceSpan,
 };
 
+use crate::regions;
 use crate::time::UtcTimestamp;
 
 fn invalid_spec(
@@ -104,6 +105,7 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
     // Validate policies
     let mut seen_policy_ids = BTreeSet::new();
     let mut targets_aws = false;
+    let mut aws_org_id_required_by: Option<&str> = None;
 
     for pol in &spec.policies {
         let span = pol.source_span.as_ref();
@@ -163,6 +165,12 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
                     "Declare the scope in `defineOrg({ scopes: ... })`.",
                 ));
             }
+        }
+
+        validate_scope_targets(&spec.org, pol, &mut diags);
+        validate_intent_regions(pol, &mut diags);
+        if aws_org_id_required_by.is_none() && requires_aws_org_id(pol) {
+            aws_org_id_required_by = Some(pol.id.as_str());
         }
 
         for &cloud in &pol.clouds {
@@ -253,6 +261,8 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
         ));
     }
 
+    validate_aws_org_id(spec.org.aws_org_id.as_deref(), aws_org_id_required_by, &mut diags);
+
     if !diags.is_empty() {
         return Err(diags);
     }
@@ -260,5 +270,126 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
     match parsed_now {
         Some(ts) => Ok(ts),
         None => Err(diags),
+    }
+}
+
+/// Every `(scope, cloud)` a policy targets must bind at least one concrete cloud target;
+/// otherwise the policy would silently attach nowhere on that cloud (ADR 0004).
+fn validate_scope_targets(org: &OrgGraph, pol: &PolicyDefinition, diags: &mut Vec<Diagnostic>) {
+    for scope in &pol.scopes {
+        let Some(node) = org.scopes.get(scope) else {
+            continue; // dangling scope already reported
+        };
+        for &cloud in &pol.clouds {
+            let target_count = match cloud {
+                Cloud::Aws => node.targets.aws.len(),
+                Cloud::Azure => node.targets.azure.len(),
+                Cloud::Gcp => node.targets.gcp.len(),
+            };
+            if target_count == 0 {
+                diags.push(invalid_spec(
+                    Some(&pol.id),
+                    Some(cloud),
+                    Some(scope),
+                    pol.source_span.as_ref(),
+                    format!(
+                        "policy `{}` targets cloud `{}` in scope `{scope}`, but scope `{scope}` binds no `{}` targets",
+                        pol.id,
+                        cloud.as_str(),
+                        cloud.as_str()
+                    ),
+                    "Add concrete cloud targets to the scope in `defineOrg({ scopes: ... })` or remove the cloud from `.clouds(...)`.",
+                ));
+            }
+        }
+    }
+}
+
+/// `restrict_regions` must list at least one region, and every region must be a known
+/// canonical code in the cross-cloud region table (`regions.rs`).
+fn validate_intent_regions(pol: &PolicyDefinition, diags: &mut Vec<Diagnostic>) {
+    let Some(ControlIntent::RestrictRegions { regions: codes, .. }) = &pol.intent else {
+        return;
+    };
+    let span = pol.source_span.as_ref();
+    if codes.is_empty() {
+        diags.push(invalid_spec(
+            Some(&pol.id),
+            None,
+            None,
+            span,
+            format!("policy `{}` restrict_regions lists no regions", pol.id),
+            "Pass at least one canonical region to `controls.restrictRegions({ regions: [...] })`.",
+        ));
+        return;
+    }
+    for code in codes {
+        if let Err(msg) = regions::resolve_region(code) {
+            diags.push(invalid_spec(
+                Some(&pol.id),
+                None,
+                None,
+                span,
+                format!("policy `{}` restrict_regions: {msg}", pol.id),
+                "Use canonical AWS-style region codes from the SPEC.md §4 region table (e.g., `us-east-1`).",
+            ));
+        }
+    }
+}
+
+/// AWS lowering needs the Organizations ID for the org-perimeter RCP (`aws:PrincipalOrgID`)
+/// and for OU-scoped waiver exclusions (`aws:PrincipalOrgPaths`).
+fn requires_aws_org_id(pol: &PolicyDefinition) -> bool {
+    if !pol.clouds.contains(&Cloud::Aws) {
+        return false;
+    }
+    let intent_applies_to_aws = !pol.escape_hatches.contains_key(&Cloud::Aws);
+    let needs_perimeter_rcp = intent_applies_to_aws
+        && matches!(
+            pol.intent,
+            Some(ControlIntent::BlockPublicStorage {
+                require_org_perimeter_rcp: true,
+                ..
+            })
+        );
+    let has_scope_waiver = pol.waivers.iter().any(|w| w.scope.is_some());
+    needs_perimeter_rcp || has_scope_waiver
+}
+
+/// AWS Organizations IDs are `o-` followed by 10–32 lowercase letters or digits.
+fn is_valid_aws_org_id(id: &str) -> bool {
+    id.strip_prefix("o-").is_some_and(|rest| {
+        (10..=32).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
+fn validate_aws_org_id(
+    aws_org_id: Option<&str>,
+    required_by: Option<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match (aws_org_id, required_by) {
+        (Some(id), _) if !is_valid_aws_org_id(id) => diags.push(invalid_spec(
+            required_by,
+            Some(Cloud::Aws),
+            None,
+            None,
+            format!("`org.awsOrgId` `{id}` is not a valid AWS Organizations ID"),
+            "Set `awsOrgId` to your AWS Organizations ID (`o-` + 10-32 lowercase letters/digits, e.g., `o-a1b2c3d4e5`).",
+        )),
+        (None, Some(policy_id)) => diags.push(invalid_spec(
+            Some(policy_id),
+            Some(Cloud::Aws),
+            None,
+            None,
+            format!(
+                "policy `{policy_id}` requires `org.awsOrgId` (AWS org-perimeter RCP or OU-scoped waiver), but none is set"
+            ),
+            "Pass `awsOrgId: \"o-...\"` to `defineOrg({ ... })` so AWS lowering can emit `aws:PrincipalOrgID` / `aws:PrincipalOrgPaths` conditions.",
+        )),
+        _ => {}
     }
 }

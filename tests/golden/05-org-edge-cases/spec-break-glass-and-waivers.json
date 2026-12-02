@@ -1,6 +1,7 @@
 {
   "schemaVersion": "policy-spec.v1",
   "org": {
+    "awsOrgId": "o-org1234567",
     "breakGlass": {
       "awsPrincipalArns": [
         "arn:aws:iam::*:role/OrgBreakGlass*"

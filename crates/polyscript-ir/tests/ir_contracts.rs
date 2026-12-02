@@ -71,6 +71,7 @@ fn sample_spec() -> PolicySpec {
     PolicySpec {
         schema_version: POLICY_SPEC_VERSION.to_owned(),
         org: OrgGraph {
+            aws_org_id: Some("o-org1234567".to_owned()),
             break_glass: BreakGlassConfig {
                 aws_principal_arns: vec!["arn:aws:iam::*:role/OrgBreakGlass*".to_owned()],
                 azure_principal_ids: vec![],
@@ -199,6 +200,35 @@ fn policy_spec_round_trips_deterministically() {
     };
     assert_eq!(spec, parsed);
     assert_eq!(json_a, json_b, "PolicySpec JSON serialization must be byte-deterministic");
+}
+
+#[test]
+fn org_graph_aws_org_id_serializes_as_camel_case_and_is_optional() {
+    let spec = sample_spec();
+    let json = match serde_json::to_value(&spec) {
+        Ok(v) => v,
+        Err(e) => panic!("failed to serialize spec: {e}"),
+    };
+    assert_eq!(json["org"]["awsOrgId"], "o-org1234567");
+
+    let without = r#"{
+        "schemaVersion": "policy-spec.v1",
+        "org": { "breakGlass": {}, "scopes": {} },
+        "policies": []
+    }"#;
+    let parsed: PolicySpec = match serde_json::from_str(without) {
+        Ok(s) => s,
+        Err(e) => panic!("awsOrgId must be optional: {e}"),
+    };
+    assert_eq!(parsed.org.aws_org_id, None);
+    let reserialized = match serde_json::to_string(&parsed) {
+        Ok(s) => s,
+        Err(e) => panic!("failed to re-serialize spec: {e}"),
+    };
+    assert!(
+        !reserialized.contains("awsOrgId"),
+        "absent awsOrgId must not be emitted"
+    );
 }
 
 #[test]

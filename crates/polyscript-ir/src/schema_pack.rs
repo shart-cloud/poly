@@ -157,3 +157,199 @@ pub struct GcpCustomResourceSchema {
     #[serde(default)]
     pub fields: BTreeSet<String>,
 }
+
+// ---------------------------------------------------------------------------
+// Pure, WASM-safe conformance matching helpers shared by `polyscript-core`
+// (Pass 6 schema gate) and `polyscript-schemas` (live drift validation).
+// ---------------------------------------------------------------------------
+
+/// Check if an AWS condition key matches a catalog key (supporting `${...}` template suffixes
+/// such as `aws:RequestTag/${TagKey}` matching `aws:RequestTag/owner`).
+pub fn aws_condition_key_matches(catalog_key: &str, candidate: &str) -> bool {
+    if catalog_key.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let Some((prefix, _)) = catalog_key.split_once("${") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && candidate.len() > prefix.len()
+        && candidate
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+}
+
+fn aws_action_matches_set(actions: &BTreeSet<String>, prefix: &str, raw_op: &str) -> bool {
+    let target = format!("{prefix}:{raw_op}");
+    if let Some(wild_prefix) = target.strip_suffix('*') {
+        let lower_prefix = wild_prefix.to_ascii_lowercase();
+        return actions
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with(&lower_prefix));
+    }
+    actions.iter().any(|a| a.eq_ignore_ascii_case(&target))
+}
+
+impl SchemaPack {
+    /// Validate an AWS IAM action string (exact, `*`-suffixed, or service wildcard like `s3:*`).
+    ///
+    /// `is_rcp` validates against RCP-supported services instead of the full SAR catalog.
+    pub fn validate_aws_action(&self, action: &str, is_rcp: bool) -> Result<(), String> {
+        if action == "*" && !is_rcp {
+            return Ok(());
+        }
+        let Some((raw_prefix, raw_op)) = action.split_once(':') else {
+            return Err(format!(
+                "invalid AWS action `{action}` (expected `service:Action`)"
+            ));
+        };
+        let prefix = raw_prefix.to_ascii_lowercase();
+
+        if is_rcp {
+            let Some(rcp_svc) = self.aws.rcp_supported_services.get(&prefix) else {
+                return Err(format!(
+                    "AWS service `{prefix}` is not supported by AWS RCPs in active SchemaPack"
+                ));
+            };
+            if raw_op == "*" || aws_action_matches_set(&rcp_svc.actions, &prefix, raw_op) {
+                return Ok(());
+            }
+            return Err(format!(
+                "AWS RCP action `{action}` does not exist in active SchemaPack"
+            ));
+        }
+
+        let Some(svc) = self.aws.services.get(&prefix) else {
+            // Known global service wildcards like `route53:*` are valid in `NotAction`.
+            if raw_op == "*" && self.aws.global_service_prefixes.contains(&prefix) {
+                return Ok(());
+            }
+            return Err(format!(
+                "AWS service `{prefix}` (from action `{action}`) is missing from active SchemaPack"
+            ));
+        };
+
+        if raw_op == "*" || aws_action_matches_set(&svc.actions, &prefix, raw_op) {
+            return Ok(());
+        }
+        Err(format!(
+            "AWS action `{action}` does not exist in active SchemaPack for service `{prefix}`"
+        ))
+    }
+
+    /// Validate an AWS condition key against global keys + service-scoped keys (or RCP keys).
+    pub fn validate_aws_condition_key(&self, key: &str, is_rcp: bool) -> Result<(), String> {
+        if is_rcp {
+            let matched = self.aws.rcp_supported_services.values().any(|svc| {
+                svc.condition_keys
+                    .iter()
+                    .any(|k| aws_condition_key_matches(k, key))
+            });
+            return if matched {
+                Ok(())
+            } else {
+                Err(format!(
+                    "AWS RCP condition key `{key}` is not supported in active SchemaPack"
+                ))
+            };
+        }
+
+        let matched = self
+            .aws
+            .global_condition_keys
+            .iter()
+            .any(|k| aws_condition_key_matches(k, key))
+            || self.aws.services.values().any(|svc| {
+                svc.condition_keys
+                    .iter()
+                    .any(|k| aws_condition_key_matches(k, key))
+            });
+        if matched {
+            Ok(())
+        } else {
+            Err(format!(
+                "AWS condition key `{key}` does not exist in active SchemaPack"
+            ))
+        }
+    }
+
+    /// Validate an Azure built-in Policy Definition GUID and every referenced parameter name.
+    pub fn validate_azure_builtin<'a, I>(&self, guid: &str, params: I) -> Result<(), String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let Some(builtin) = self
+            .azure
+            .builtins
+            .values()
+            .find(|b| b.guid.eq_ignore_ascii_case(guid))
+        else {
+            return Err(format!(
+                "Azure built-in Policy GUID `{guid}` not found in active SchemaPack"
+            ));
+        };
+        for param in params {
+            if !builtin.parameters.contains(param) {
+                return Err(format!(
+                    "Azure built-in `{}` ({guid}) does not declare parameter `{param}`",
+                    builtin.display_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an Azure ARM policy `field` alias (supports `tags['...']` dynamic tag syntax).
+    pub fn validate_azure_alias(&self, alias: &str) -> Result<(), String> {
+        let is_tag_alias =
+            alias.starts_with("tags['") && alias.ends_with("']") && alias.len() > "tags['']".len();
+        if is_tag_alias && self.azure.aliases.contains("tags['*']") {
+            return Ok(());
+        }
+        if self
+            .azure
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(alias))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Azure ARM policy alias `{alias}` is missing from active SchemaPack"
+        ))
+    }
+
+    /// Validate a GCP managed Org Policy constraint name.
+    pub fn validate_gcp_managed_constraint(&self, constraint_name: &str) -> Result<(), String> {
+        if self.gcp.managed_constraints.contains_key(constraint_name) {
+            return Ok(());
+        }
+        Err(format!(
+            "GCP managed constraint `{constraint_name}` not found in active SchemaPack"
+        ))
+    }
+
+    /// Validate a GCP Custom Org Policy resource type and every requested method type.
+    pub fn validate_gcp_custom_resource<'a, I>(
+        &self,
+        resource_type: &str,
+        method_types: I,
+    ) -> Result<(), String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let Some(schema) = self.gcp.custom_resources.get(resource_type) else {
+            return Err(format!(
+                "GCP Custom Org Policy resource type `{resource_type}` is not supported in active SchemaPack"
+            ));
+        };
+        for method in method_types {
+            if !schema.supported_methods.contains(method) {
+                return Err(format!(
+                    "GCP resource `{resource_type}` does not support Custom Org Policy method `{method}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}

@@ -270,6 +270,41 @@ describe("@polyscript/dsl", () => {
     });
   });
 
+  it("includes awsOrgId in the OrgGraph only when provided", () => {
+    const scopes = {
+      root: { aws: [{ kind: "root" as const, id: "r-ab12" }] },
+    };
+    const withOrgId = defineOrg({ awsOrgId: "o-org1234567", scopes });
+    expect(withOrgId.graph.awsOrgId).toBe("o-org1234567");
+    expect(withOrgId.toOrgGraph().awsOrgId).toBe("o-org1234567");
+    expect(Object.keys(withOrgId.graph)).toEqual(["awsOrgId", "breakGlass", "scopes"]);
+    expect(
+      definePolicySet({ org: withOrgId, policies: [] }).org.awsOrgId,
+    ).toBe("o-org1234567");
+
+    for (const org of [
+      defineOrg({ scopes }),
+      defineOrg({ awsOrgId: undefined, scopes }),
+      defineOrg({ awsOrgId: null, scopes }),
+    ]) {
+      expect("awsOrgId" in org.graph).toBe(false);
+      expect(JSON.stringify(org.toOrgGraph())).not.toContain("awsOrgId");
+    }
+  });
+
+  it("rejects raw strings passed to .exempt(...) at runtime for untyped callers", () => {
+    const untyped = policy("raw-exempt") as unknown as {
+      exempt(target: unknown, options: unknown): unknown;
+    };
+    expect(() =>
+      untyped.exempt("sandbox", {
+        owner: "sec@example.com",
+        reason: "Should not guess scope vs principal",
+        until: "2026-09-01T00:00:00Z",
+      }),
+    ).toThrow(TypeError);
+  });
+
   it("defaults breakGlass arrays to empty when omitted from defineOrg", () => {
     const org = defineOrg({
       scopes: {
@@ -486,7 +521,7 @@ describe("@polyscript/dsl", () => {
         reason: "Public static demo assets",
         until: "2026-09-01T00:00:00Z",
       })
-      .exempt("arn:aws:iam::123456789012:role/LegacyPublisher", {
+      .exempt({ principal: "arn:aws:iam::123456789012:role/LegacyPublisher" }, {
         owner: "app-owner@example.com",
         reason: "Legacy migration window",
         until: "2026-10-01T00:00:00Z",
@@ -755,7 +790,7 @@ describe("@polyscript/dsl", () => {
 
     // Confirm canonicalizeJson strips nested undefined properties
     const cleaned = canonicalizeJson({ b: 1, a: undefined, c: { y: undefined, x: "ok" } });
-    expect(cleaned).toEqual({ b: 1, c: { x: "ok" } });
+    expect(cleaned as unknown).toEqual({ b: 1, c: { x: "ok" } });
     expect("a" in cleaned).toBe(false);
     expect("y" in cleaned.c).toBe(false);
   });

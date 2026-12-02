@@ -77,6 +77,8 @@ All contracts are defined in `crates/polyscript-ir` and exported to JSON Schema 
 {
   "schemaVersion": "policy-spec.v1",
   "org": {
+    // AWS Organizations ID; required when AWS policies use the org-perimeter RCP or scope waivers.
+    "awsOrgId": "o-a1b2c3d4e5",
     "breakGlass": {
       "awsPrincipalArns": ["arn:aws:iam::*:role/OrgBreakGlass*"],
       "azurePrincipalIds": [],
@@ -161,11 +163,28 @@ v0.1 implements these 5 preventive controls end-to-end across AWS, Azure, and GC
 | 4 | `require_cmk_encryption` | SCP denying unencrypted storage/DB/EBS creation or non-KMS SSE (`s3:x-amz-server-side-encryption != aws:kms`, `ec2:Encrypted != true`) | Built-in/custom Azure Policy requiring customer-managed key encryption properties (`Deny`) | **Custom Org Policy (CEL)** checking `kmsKeyName` / encryption on supported resource types (`storage.googleapis.com/Bucket`, etc.) | Exercises live GCP Custom CEL schema validation & `cel` typechecking |
 | 5 | `protect_audit_logging` | SCP denying `cloudtrail:StopLogging`, `cloudtrail:DeleteTrail`, `cloudtrail:UpdateTrail`, `organizations:LeaveOrganization` (with break-glass exclusion) | Azure Policy denying deletion/modification of Activity Log diagnostic settings | Managed/Custom Org Policy protecting audit log sink / IAM log exclusion changes | Break-glass anti-lockout invariant & cross-cutting org protection |
 
+### 4.1 Canonical Region Table (`restrict_regions`)
+
+`restrict_regions` takes canonical AWS-style region codes. Pass 1 rejects empty lists and unknown codes with `E_INVALID_SPEC`. Each code maps deterministically per cloud (`crates/polyscript-core/src/regions.rs`); GCP uses the region whose name mirrors the AWS code where one exists, otherwise the co-located region. Lowered lists are sorted and de-duplicated.
+
+| Canonical | AWS (`aws:RequestedRegion`) | Azure (`Allowed locations`) | GCP (`gcp.resourceLocations`) |
+|---|---|---|---|
+| `ap-northeast-1` | `ap-northeast-1` | `japaneast` | `in:asia-northeast1-locations` |
+| `ap-southeast-1` | `ap-southeast-1` | `southeastasia` | `in:asia-southeast1-locations` |
+| `ca-central-1` | `ca-central-1` | `canadacentral` | `in:northamerica-northeast1-locations` |
+| `eu-central-1` | `eu-central-1` | `germanywestcentral` | `in:europe-west3-locations` |
+| `eu-west-1` | `eu-west-1` | `westeurope` | `in:europe-west1-locations` |
+| `eu-west-2` | `eu-west-2` | `uksouth` | `in:europe-west2-locations` |
+| `us-east-1` | `us-east-1` | `eastus` | `in:us-east1-locations` |
+| `us-east-2` | `us-east-2` | `eastus2` | `in:us-east5-locations` |
+| `us-west-1` | `us-west-1` | `westus` | `in:us-west1-locations` |
+| `us-west-2` | `us-west-2` | `westus2` | `in:us-west2-locations` |
+
 ---
 
 ## 5. Compiler Passes & Hard Invariants
 
-1. **Pass 1 — Spec & OrgGraph Validation:** Detect duplicate policy IDs, dangling scope references, cycles in `OrgGraph`, malformed RFC3339 waiver timestamps, or empty break-glass config when deny policies target root.
+1. **Pass 1 — Spec & OrgGraph Validation:** Detect duplicate policy IDs, dangling scope references, cycles in `OrgGraph`, malformed RFC3339 waiver timestamps, empty break-glass config when deny policies target root, `(scope, cloud)` pairs a policy targets where the scope binds no targets for that cloud, unknown/empty `restrict_regions` region codes (§4.1), and a missing or malformed `org.awsOrgId` when AWS policies use the org-perimeter RCP or scope waivers.
 2. **Pass 2 — Waiver Clock Evaluation:** Compare every waiver's `expiresAt` against injected `now_utc`. Active waivers generate native exclusions (AWS `ArnNotLike`/OU exclusion, Azure `PolicyExemption`, GCP folder override/condition); expired waivers emit `E_WAIVER_EXPIRED` (or strip exemption per config).
 3. **Pass 3 — Capability & Honesty Pass (ADR 0004):** Evaluate every `(policy, cloud)` against the static capability matrix.
    - `mode = "audit"` is rejected in v0.1 (`E_PREVENTIVE_ONLY`).

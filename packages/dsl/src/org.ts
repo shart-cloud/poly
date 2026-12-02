@@ -75,6 +75,11 @@ export type ScopeInput =
  * Input configuration accepted by {@link defineOrg}.
  */
 export interface OrgInput<TScopes extends Record<string, ScopeInput>> {
+  /**
+   * AWS Organizations ID (e.g., `"o-a1b2c3d4e5"`). Required by the compiler when AWS policies
+   * use the org-perimeter RCP or scope (OU) waivers.
+   */
+  readonly awsOrgId?: string | null | undefined;
   readonly breakGlass?: BreakGlassInput | undefined;
   readonly scopes: TScopes;
 }
@@ -141,10 +146,14 @@ export function defineOrg<TScopes extends Record<string, ScopeInput>>(
     handles[name] = makeScopeHandle(name);
   }
 
-  const graph: OrgGraph = canonicalizeJson({
+  const normalized: OrgGraph = {
     breakGlass: normalizeBreakGlass(input.breakGlass),
     scopes: scopeNodes,
-  });
+  };
+  if (input.awsOrgId != null) {
+    normalized.awsOrgId = input.awsOrgId;
+  }
+  const graph: OrgGraph = canonicalizeJson(normalized);
 
   const frozenHandles = Object.freeze(handles) as Readonly<{ [K in ScopeName]: ScopeHandle<K> }>;
 

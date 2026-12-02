@@ -498,6 +498,13 @@
         "scopes"
       ],
       "properties": {
+        "awsOrgId": {
+          "description": "AWS Organizations ID (e.g., `\"o-a1b2c3d4e5\"`). Required when AWS policies emit an org-perimeter RCP (`aws:PrincipalOrgID`) or OU-scoped waivers (`aws:PrincipalOrgPaths`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "breakGlass": {
           "$ref": "#/definitions/BreakGlassConfig"
         },

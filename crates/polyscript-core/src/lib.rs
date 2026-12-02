@@ -8,6 +8,7 @@
 
 pub mod capability;
 pub mod lowering;
+pub mod regions;
 pub mod schema_gate;
 pub mod time;
 pub mod validate;
@@ -20,6 +21,7 @@ use polyscript_ir::{
 
 pub use capability::{HonestyPlan, LoweringItem, intent_fidelity};
 pub use polyscript_ir::{POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION};
+pub use regions::{RegionMapping, resolve_region, resolve_regions_for_cloud};
 pub use schema_gate::validate_bundle_against_schemas;
 pub use time::UtcTimestamp;
 

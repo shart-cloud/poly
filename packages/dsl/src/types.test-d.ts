@@ -116,7 +116,29 @@ function compileTimeTypeChecks(): void {
     targets: ["syslog"],
   });
 
-  // 8. Missing mandatory waiver fields rejected
+  // 8. Raw strings are rejected by .exempt(...): scopes need a ScopeHandle, principals need { principal }
+  // @ts-expect-error raw scope name string is not a ScopeHandle or PrincipalTarget
+  policy("bad-raw-exempt-scope").exempt("sandbox", {
+    owner: "sec@example.com",
+    reason: "Raw scope string",
+    until: "2026-09-01T00:00:00Z",
+  });
+
+  // @ts-expect-error raw principal ARN string must be wrapped as { principal }
+  policy("bad-raw-exempt-principal").exempt("arn:aws:iam::123456789012:role/Legacy", {
+    owner: "sec@example.com",
+    reason: "Raw principal string",
+    until: "2026-09-01T00:00:00Z",
+  });
+
+  // Positive: explicit principal target and awsOrgId are accepted
+  policy("ok-principal-exempt").exempt(
+    { principal: "arn:aws:iam::123456789012:role/Legacy" },
+    { owner: "sec@example.com", reason: "Principal waiver", until: "2026-09-01T00:00:00Z" },
+  );
+  void defineOrg({ awsOrgId: "o-org1234567", scopes: { root: { aws: [{ kind: "root", id: "r-ab12" }] } } });
+
+  // 9. Missing mandatory waiver fields rejected
   // @ts-expect-error missing required `until`
   policy("bad-waiver-1").exempt(org.scopes.prod, {
     owner: "sec@example.com",

@@ -176,19 +176,18 @@ export class PolicyBuilder<TScope extends string = never> {
   }
 
   /**
-   * Adds a time-bound waiver exempting a typed scope or principal from this policy.
+   * Adds a time-bound waiver exempting a typed scope (`org.scopes.<name>`) or an explicit
+   * principal (`{ principal: "arn:..." }`) from this policy. Raw strings are rejected at
+   * compile time so a scope name can never be silently treated as a principal.
    * Requires mandatory `owner`, `reason`, and RFC 3339 `until` expiry timestamp.
    */
   exempt<S extends string>(
     scope: ScopeHandle<S>,
     options: ExemptionOptions,
   ): PolicyBuilder<TScope | S>;
-  exempt(
-    principal: PrincipalTarget | string,
-    options: ExemptionOptions,
-  ): PolicyBuilder<TScope>;
+  exempt(principal: PrincipalTarget, options: ExemptionOptions): PolicyBuilder<TScope>;
   exempt<S extends string>(
-    scopeOrPrincipal: ScopeHandle<S> | PrincipalTarget | string,
+    scopeOrPrincipal: ScopeHandle<S> | PrincipalTarget,
     options: ExemptionOptions,
   ): PolicyBuilder<TScope | S> {
     const nextWaiver = buildWaiverFromTarget(
