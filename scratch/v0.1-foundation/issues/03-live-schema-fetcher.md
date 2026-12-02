@@ -1,10 +1,10 @@
 # Ticket 03: Live Upstream Schema Fetcher & Conformance Validator
 
-Status: ready
+Status: done
 Wave: 0
 Label: foundation
 Depends on: 02
-Owns: `crates/polyscript-schemas/**`, `schemas/snapshots/**`, `Makefile` (`schemas-live` target)
+Owns: `crates/polyscript-schemas/**`, `schemas/sources.toml`, `schemas/snapshots/**`, `Makefile` (`schemas-live` target)
 
 ## Objective
 
@@ -21,10 +21,10 @@ Implement `crates/polyscript-schemas` per ADR 0003: fetch live upstream cloud sc
 
 ## Acceptance Criteria
 
-- [ ] `cargo test -p polyscript-schemas` verifies parser/normalizer logic offline with mock HTTP fixtures.
-- [ ] `make schemas-live` successfully fetches real AWS SAR + Azure built-in policies and writes `schemas/snapshots/schema-pack.v1.json`.
-- [ ] Validation helpers reject unknown AWS actions/condition keys, unknown Azure GUIDs/aliases, and unknown GCP constraints with structured `E_SCHEMA_DRIFT` errors.
-- [ ] `make verify` remains 100% offline using the checked-in `schemas/snapshots/schema-pack.v1.json`.
+- [x] `cargo test -p polyscript-schemas` verifies parser/normalizer logic offline with mock HTTP fixtures.
+- [x] `make schemas-live` successfully fetches real AWS SAR + Azure built-in policies and writes `schemas/snapshots/schema-pack.v1.json`.
+- [x] Validation helpers reject unknown AWS actions/condition keys, unknown Azure GUIDs/aliases, and unknown GCP constraints with structured `E_SCHEMA_DRIFT` errors.
+- [x] `make verify` remains 100% offline using the checked-in `schemas/snapshots/schema-pack.v1.json`.
 
 ## Verify
 
@@ -33,3 +33,5 @@ cargo test -p polyscript-schemas && make schemas-live && make verify
 ```
 
 ## Comments
+
+- 2026-12-02: Implemented `crates/polyscript-schemas` (`config`, `aws`, `azure`, `gcp`, `fetch`, `validate`, `error`, and `polyscript-schemas` CLI binary). Verified real live fetches via `make schemas-live` against AWS SAR (9 services, 3 RCP services), `Azure/azure-policy` (9 verified built-in definitions + 20 ARM aliases), and GCP live Org Policy docs (5 managed constraints, 4 Custom Org Policy resource schemas), writing SHA-256 pinned `schemas/snapshots/schema-pack.v1.json` and `schemas/snapshots/schemas.lock.json`. Added offline mock-HTTP + `E_SCHEMA_DRIFT` conformance tests in `tests/schemas_offline.rs`.

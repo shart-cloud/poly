@@ -28,6 +28,5 @@ codegen:
 codegen-check:
 	@POLYSCRIPT_CODEGEN_CHECK=1 ./scripts/codegen.sh
 
-# Implemented in ticket 03-live-schema-fetcher
 schemas-live:
-	@echo "live schema drift check hook ready (wired in ticket 03-live-schema-fetcher)"
+	cargo run -p polyscript-schemas --bin polyscript-schemas -- fetch schemas/sources.toml schemas/snapshots

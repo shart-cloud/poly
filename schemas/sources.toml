@@ -30,18 +30,17 @@ default_reserved_scps = 1 # Reserve 1 slot for FullAWSAccess
 description = "Official Microsoft Azure/azure-policy built-in policy definitions catalog"
 repo = "Azure/azure-policy"
 branch = "master"
-# Built-in policy paths pinned for Golden 5 verification:
-paths = [
-  "built-in-policies/policyDefinitions/General/AllowedLocations_ResourceGroup.json",
-  "built-in-policies/policyDefinitions/General/AllowedLocations.json",
-  "built-in-policies/policyDefinitions/Storage/StorageAccount_DisablePublicAccess_Deny.json",
-  "built-in-policies/policyDefinitions/Storage/StorageAccount_CMK_Deny.json",
-  "built-in-policies/policyDefinitions/Tags/RequireTag_ResourceGroup.json",
-]
-
-[azure.aliases]
-description = "Azure Resource Manager policy aliases snapshot (refreshed via az provider show or pinned ARM metadata)"
-refresh_cmd = "az provider show --namespace Microsoft.Storage --expand resourceTypes/aliases"
+# Verified live built-in policy paths mapped by logical catalog key:
+[azure.builtins.entries]
+allowed_locations = "built-in-policies/policyDefinitions/General/AllowedLocations_Deny.json"
+allowed_locations_rg = "built-in-policies/policyDefinitions/General/ResourceGroupAllowedLocations_Deny.json"
+storage_public_network_access_deny = "built-in-policies/policyDefinitions/Storage/StoragePublicNetworkAccess_AuditDeny.json"
+storage_disable_public_blob_modify = "built-in-policies/policyDefinitions/Storage/StorageAccountDisablePublicBlobAccess_Modify.json"
+storage_blob_encryption_deny = "built-in-policies/policyDefinitions/Storage/StorageBlobEncryption_Deny.json"
+storage_cmk_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountCustomerManagedKeyEnabled_Audit.json"
+require_tag_deny = "built-in-policies/policyDefinitions/Tags/RequireTag_Deny.json"
+require_tag_and_value_deny = "built-in-policies/policyDefinitions/Tags/RequireTagAndValue_Deny.json"
+activity_log_administrative_audit = "built-in-policies/policyDefinitions/Monitoring/ActivityLog_AdministrativeOperations_Audit.json"
 
 [gcp.org_policy]
 description = "GCP Organization Policy managed constraints and Custom Org Policy supported resource schemas"
