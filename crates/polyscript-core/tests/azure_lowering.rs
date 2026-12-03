@@ -12,8 +12,8 @@ use polyscript_ir::{
     AzureAssignment, AzurePolicyRef, AzureTarget, AzureTargetKind, BreakGlassConfig, Cloud,
     CloudTargets, CompileOutput, ConformanceSuite, ControlIntent, DiagnosticCode, EncryptionScope,
     EnforcementMode, EscapeHatch, Lockfile, OrgGraph, PartialPolicyBehavior, PolicyBundle,
-    PolicyDefinition, PolicyMetadata, PolicySpec, SchemaPack, ScopeNode, StorageType,
-    TagConstraint, UnsupportedPolicyBehavior, Waiver,
+    PolicyDefinition, PolicyMetadata, PolicySpec, PublicNetworkTarget, SchemaPack, ScopeNode,
+    StorageType, TagConstraint, TlsService, UnsupportedPolicyBehavior, Waiver,
 };
 use polyscript_sim::{evaluate_suite, evaluate_vector};
 use serde::de::DeserializeOwned;
@@ -1050,4 +1050,639 @@ fn azure_policy_escape_hatch_emits_custom_definition_and_assignment() {
             .iter()
             .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT)
     );
+}
+
+// ---------------------------------------------------------------------------
+// v0.2 controls (Wave 2B)
+// ---------------------------------------------------------------------------
+
+fn tls(min: Option<&str>) -> ControlIntent {
+    ControlIntent::RequireTlsInTransit {
+        services: vec![TlsService::ObjectStorage],
+        min_tls_version: min.map(str::to_owned),
+        enforce_rcp: false,
+    }
+}
+
+fn public_network(targets: &[PublicNetworkTarget]) -> ControlIntent {
+    ControlIntent::BlockPublicNetwork {
+        targets: targets.to_vec(),
+    }
+}
+
+fn static_credentials() -> ControlIntent {
+    ControlIntent::RestrictStaticCredentials {
+        block_root_usage: true,
+        block_long_lived_keys: true,
+        block_storage_shared_keys: true,
+    }
+}
+
+fn services(denied: &[&str], allowed: &[&str]) -> ControlIntent {
+    ControlIntent::RestrictServices {
+        denied_services: denied.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_services: allowed.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn perimeter(service_filter: &[&str]) -> ControlIntent {
+    ControlIntent::EnforceDataPerimeter {
+        allowed_org_ids: Vec::new(),
+        allowed_domains: Vec::new(),
+        services: service_filter.iter().map(|s| (*s).to_owned()).collect(),
+        require_secure_transport: true,
+    }
+}
+
+/// Compile `intent` at `prod`, asserting a clean, drift-free bundle with capped names.
+fn compile_clean(label: &str, policies: Vec<PolicyDefinition>) -> (CompileOutput, PolicyBundle) {
+    let out = compile_with(&spec(policies), &schema_pack());
+    assert_no_drift(&out, label);
+    let b = bundle_of(&out, label);
+    assert_assignment_names_capped(&b.azure.assignments);
+    for e in out
+        .coverage
+        .entries
+        .iter()
+        .filter(|e| e.cloud == Cloud::Azure)
+    {
+        assert!(
+            !e.artifact_logical_ids.is_empty(),
+            "{label}: coverage {}@{} unattributed",
+            e.policy_id,
+            e.scope
+        );
+    }
+    (out, b)
+}
+
+/// Run every Azure vector of `conformance/<control>.json` against `bundle`.
+fn assert_azure_suite(bundle: &PolicyBundle, control: &str, expected_vectors: usize) {
+    let suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
+    let mut count = 0usize;
+    for vector in suite.vectors.iter().filter(|v| v.cloud == Cloud::Azure) {
+        assert_vector(bundle, vector);
+        count += 1;
+    }
+    assert_eq!(count, expected_vectors, "{control}: Azure vector count");
+}
+
+fn only_custom_def(b: &PolicyBundle) -> &polyscript_ir::AzureCustomDefinition {
+    assert_eq!(b.azure.custom_definitions.len(), 1, "{:#?}", b.azure);
+    &b.azure.custom_definitions[0]
+}
+
+fn assert_unsupported(label: &str, intent: ControlIntent) {
+    let out = compile_with(&spec(vec![policy("p", &["prod"], intent)]), &schema_pack());
+    assert!(out.bundle.is_none(), "{label}: must fail closed");
+    assert!(
+        out.diagnostics.iter().any(|d| d.is_error()
+            && matches!(
+                d.code,
+                DiagnosticCode::E_UNSUPPORTED_CONTROL | DiagnosticCode::E_INVALID_SPEC
+            )
+            && d.cloud == Some(Cloud::Azure)),
+        "{label}: {:#?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn require_tls_in_transit_lowers_to_custom_deny_and_passes_vectors() {
+    let (_, b) = compile_clean("tls", vec![policy("tls", &["prod"], tls(Some("1.2")))]);
+    let def = only_custom_def(&b);
+    assert_eq!(def.logical_id, "az_def_tls");
+    assert_eq!(def.mode, "Indexed");
+    assert_eq!(def.management_group_id, "mg-root");
+    assert_eq!(
+        def.policy_rule,
+        json!({
+            "if": {"allOf": [
+                {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+                {"anyOf": [
+                    {"field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+                     "notEquals": true},
+                    {"field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
+                     "notIn": ["TLS1_2", "TLS1_3"]}
+                ]}
+            ]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    assert!(
+        def.description
+            .contains("404c3081-a854-4457-ae30-26a93ef643f9")
+    );
+    assert_eq!(b.azure.assignments.len(), 1);
+    assert_eq!(b.azure.assignments[0].scope_id, "mg-prod");
+    assert_azure_suite(&b, "require_tls_in_transit", 3);
+
+    // TLS 1.3 floor: TLS1_2 is now denied.
+    let (_, b13) = compile_clean("tls13", vec![policy("tls", &["prod"], tls(Some("1.3")))]);
+    let prod = ["mg-root", "mg-prod"];
+    let st = "Microsoft.Storage/storageAccounts";
+    for (id, version, expected) in [("t12", "TLS1_2", "deny"), ("t13", "TLS1_3", "allow")] {
+        assert_vector(
+            &b13,
+            &arm_vector(
+                id,
+                &prod,
+                NOW,
+                expected,
+                st,
+                "eastus",
+                json!({"supportsHttpsTrafficOnly": true, "minimumTlsVersion": version}),
+                json!({}),
+            ),
+        );
+    }
+
+    // No floor: only HTTPS-only is checked.
+    let (_, b_none) = compile_clean("tls-none", vec![policy("tls", &["prod"], tls(None))]);
+    assert_eq!(
+        only_custom_def(&b_none).policy_rule["if"]["allOf"][1],
+        json!({"field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+               "notEquals": true})
+    );
+    for (id, props, expected) in [
+        (
+            "old-tls-ok",
+            json!({"supportsHttpsTrafficOnly": true, "minimumTlsVersion": "TLS1_0"}),
+            "allow",
+        ),
+        ("http", json!({"supportsHttpsTrafficOnly": false}), "deny"),
+        ("omitted", json!({}), "deny"),
+    ] {
+        assert_vector(
+            &b_none,
+            &arm_vector(id, &prod, NOW, expected, st, "eastus", props, json!({})),
+        );
+    }
+    // Other resource types are out of scope.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "vm",
+            &prod,
+            NOW,
+            "allow",
+            "Microsoft.Compute/virtualMachines",
+            "eastus",
+            json!({}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn require_tls_without_object_storage_fails_closed() {
+    assert_unsupported(
+        "tls-db-only",
+        ControlIntent::RequireTlsInTransit {
+            services: vec![TlsService::Database],
+            min_tls_version: None,
+            enforce_rcp: false,
+        },
+    );
+}
+
+#[test]
+fn restrict_static_credentials_denies_storage_shared_keys() {
+    let (out, b) = compile_clean(
+        "creds",
+        vec![policy("creds", &["prod"], static_credentials())],
+    );
+    let def = only_custom_def(&b);
+    assert_eq!(def.mode, "Indexed");
+    assert_eq!(
+        def.policy_rule,
+        json!({
+            "if": {"allOf": [
+                {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+                {"field": "Microsoft.Storage/storageAccounts/allowSharedKeyAccess",
+                 "notEquals": false}
+            ]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    // blockRootUsage / blockLongLivedKeys have no Azure equivalent: Partial, with a warning.
+    assert!(
+        out.diagnostics
+            .iter()
+            .all(|d| !d.is_error() || d.cloud != Some(Cloud::Azure))
+    );
+    assert_azure_suite(&b, "restrict_static_credentials", 2);
+    // Omitted `allowSharedKeyAccess` defaults to `true` in ARM: deny.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "omitted",
+            &["mg-root", "mg-prod"],
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn restrict_static_credentials_without_storage_shared_keys_is_not_lowered_on_azure() {
+    let intent = ControlIntent::RestrictStaticCredentials {
+        block_root_usage: true,
+        block_long_lived_keys: true,
+        block_storage_shared_keys: false,
+    };
+    assert_unsupported("creds-no-shared-keys", intent);
+}
+
+#[test]
+fn restrict_services_deny_list_passes_vectors() {
+    let (_, b) = compile_clean(
+        "svc-deny",
+        vec![policy(
+            "svc",
+            &["prod"],
+            services(&["relational_database", "rds"], &[]),
+        )],
+    );
+    let def = only_custom_def(&b);
+    assert_eq!(def.mode, "All");
+    assert_eq!(
+        def.policy_rule,
+        json!({
+            "if": {"field": "type", "in": ["Microsoft.Sql/servers"]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    assert_azure_suite(&b, "restrict_services", 2);
+}
+
+#[test]
+fn restrict_services_allow_list_and_wildcards() {
+    let (_, b) = compile_clean(
+        "svc-allow",
+        vec![policy(
+            "svc",
+            &["prod"],
+            services(
+                &[],
+                &["object_storage", "iam", "Microsoft.Network/virtualNetworks"],
+            ),
+        )],
+    );
+    let def = only_custom_def(&b);
+    assert_eq!(
+        def.policy_rule,
+        json!({
+            "if": {"not": {"anyOf": [
+                {"field": "type", "like": "Microsoft.Authorization/*"},
+                {"field": "type", "equals": "Microsoft.Network/virtualNetworks"},
+                {"field": "type", "equals": "Microsoft.Storage/storageAccounts"}
+            ]}},
+            "then": {"effect": "Deny"}
+        })
+    );
+    let prod = ["mg-root", "mg-prod"];
+    for (id, rt, expected) in [
+        ("storage", "Microsoft.Storage/storageAccounts", "allow"),
+        (
+            "role-assignment",
+            "Microsoft.Authorization/roleAssignments",
+            "allow",
+        ),
+        ("vnet", "Microsoft.Network/virtualNetworks", "allow"),
+        ("sql", "Microsoft.Sql/servers", "deny"),
+        ("vm", "Microsoft.Compute/virtualMachines", "deny"),
+    ] {
+        assert_vector(
+            &b,
+            &arm_vector(id, &prod, NOW, expected, rt, "eastus", json!({}), json!({})),
+        );
+    }
+
+    // Wildcards in deny-list mode.
+    let (_, b) = compile_clean(
+        "svc-deny-wild",
+        vec![policy("svc", &["prod"], services(&["iam"], &[]))],
+    );
+    assert_eq!(
+        only_custom_def(&b).policy_rule["if"],
+        json!({"anyOf": [{"field": "type", "like": "Microsoft.Authorization/*"}]})
+    );
+    for (id, rt, expected) in [
+        (
+            "policy",
+            "Microsoft.Authorization/policyAssignments",
+            "deny",
+        ),
+        ("storage", "Microsoft.Storage/storageAccounts", "allow"),
+    ] {
+        assert_vector(
+            &b,
+            &arm_vector(id, &prod, NOW, expected, rt, "eastus", json!({}), json!({})),
+        );
+    }
+}
+
+#[test]
+fn restrict_services_with_no_azure_resolution_fails_closed() {
+    let out = compile_with(
+        &spec(vec![policy(
+            "svc",
+            &["prod"],
+            services(&["rds", "sqladmin.googleapis.com"], &[]),
+        )]),
+        &schema_pack(),
+    );
+    assert!(out.bundle.is_none());
+    let errs: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.cloud == Some(Cloud::Azure))
+        .collect();
+    assert_eq!(errs.len(), 1, "{:#?}", out.diagnostics);
+    assert_eq!(errs[0].policy_id.as_deref(), Some("svc"));
+}
+
+#[test]
+fn enforce_data_perimeter_denies_public_storage_and_passes_vectors() {
+    let (_, b) = compile_clean("perim", vec![policy("perim", &["prod"], perimeter(&[]))]);
+    let def = only_custom_def(&b);
+    assert_eq!(def.mode, "Indexed");
+    assert_eq!(
+        def.policy_rule,
+        json!({
+            "if": {"allOf": [
+                {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+                {"anyOf": [
+                    {"field": "Microsoft.Storage/storageAccounts/publicNetworkAccess",
+                     "notEquals": "Disabled"},
+                    {"field": "Microsoft.Storage/storageAccounts/allowBlobPublicAccess",
+                     "notEquals": false}
+                ]}
+            ]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    assert_azure_suite(&b, "enforce_data_perimeter", 2);
+    assert_vector(
+        &b,
+        &arm_vector(
+            "public-blob",
+            &["mg-root", "mg-prod"],
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({"publicNetworkAccess": "Disabled", "allowBlobPublicAccess": true}),
+            json!({}),
+        ),
+    );
+
+    // The `services` filter (RCP service prefixes) does not narrow the Azure Storage perimeter.
+    for filter in [&["s3", "kms"][..], &["Microsoft.KeyVault/vaults"][..]] {
+        let (_, b) = compile_clean(
+            "perim-filter",
+            vec![policy("perim", &["prod"], perimeter(filter))],
+        );
+        assert_eq!(only_custom_def(&b).logical_id, "az_def_perim");
+    }
+}
+
+#[test]
+fn block_public_network_resolves_live_builtin_and_bundles_with_exemptions() {
+    let pack = schema_pack();
+    let builtin = &pack.azure.builtins["network_public_ip_nic_deny"];
+    assert_eq!(builtin.guid, "83a86a26-fd1f-447c-b59d-e51f44264114");
+
+    // Alone: a direct assignment of the built-in with no parameters.
+    let (_, b) = compile_clean(
+        "pubnet",
+        vec![policy(
+            "pubnet",
+            &["prod"],
+            public_network(&[PublicNetworkTarget::ComputeVm]),
+        )],
+    );
+    assert!(b.azure.custom_definitions.is_empty());
+    assert!(b.azure.initiatives.is_empty());
+    assert_eq!(b.azure.assignments.len(), 1);
+    let a = &b.azure.assignments[0];
+    assert_eq!(
+        a.policy_ref,
+        AzurePolicyRef::Builtin {
+            definition_id: builtin.definition_id.clone(),
+            guid: builtin.guid.clone(),
+        }
+    );
+    assert!(a.parameter_values.is_empty());
+    // Needs the `polyscript-sim` hook for the NIC built-in GUID.
+    assert_azure_suite(&b, "block_public_network", 2);
+
+    // Combined with other v0.2 controls on one scope + a sandbox waiver: one Initiative,
+    // one assignment, and a member-scoped exemption.
+    let mut waived = policy(
+        "pubnet",
+        &["root"],
+        public_network(&[
+            PublicNetworkTarget::ComputeVm,
+            PublicNetworkTarget::Database,
+        ]),
+    );
+    waived.waivers.push(Waiver {
+        id: "wv-sbx".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: None,
+        owner: "net@example.com".to_owned(),
+        reason: "jump host".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let (out, b) = compile_clean(
+        "pubnet-bundle",
+        vec![
+            waived,
+            policy("tls", &["root"], tls(Some("1.2"))),
+            policy("creds", &["root"], static_credentials()),
+            policy("svc", &["root"], services(&["relational_database"], &[])),
+            policy("perim", &["root"], perimeter(&[])),
+        ],
+    );
+    let az = &b.azure;
+    assert_eq!(az.initiatives.len(), 1);
+    let init = &az.initiatives[0];
+    assert_eq!(
+        init.source_policy_ids,
+        ["creds", "perim", "pubnet", "svc", "tls"]
+    );
+    assert_eq!(init.members.len(), 5);
+    let nic = init
+        .members
+        .iter()
+        .find(|m| m.reference_id == "pubnet")
+        .unwrap_or_else(|| panic!("pubnet member"));
+    assert!(matches!(&nic.policy_ref,
+        AzurePolicyRef::Builtin { guid, .. } if *guid == "83a86a26-fd1f-447c-b59d-e51f44264114"));
+    assert!(nic.parameter_values.is_empty());
+    assert_eq!(az.custom_definitions.len(), 4);
+    assert!(
+        az.custom_definitions
+            .iter()
+            .all(|d| d.management_group_id == "mg-root")
+    );
+
+    assert_eq!(az.assignments.len(), 1);
+    let assign = &az.assignments[0];
+    assert_eq!(assign.scope_id, "mg-root");
+    assert!(assign.name.len() <= 24);
+    assert_eq!(
+        assign.policy_ref,
+        AzurePolicyRef::Initiative {
+            logical_id: init.logical_id.clone()
+        }
+    );
+
+    assert_eq!(az.exemptions.len(), 1);
+    let ex = &az.exemptions[0];
+    assert_eq!(ex.assignment_logical_id, assign.logical_id);
+    assert_eq!(ex.policy_definition_reference_ids, ["pubnet"]);
+    assert_eq!(ex.scope_id, "mg-sandbox");
+    assert_eq!(ex.expires_on, "2027-06-01T00:00:00Z");
+
+    let entry = out
+        .coverage
+        .entries
+        .iter()
+        .find(|e| e.policy_id == "pubnet" && e.cloud == Cloud::Azure)
+        .unwrap_or_else(|| panic!("pubnet coverage"));
+    assert!(entry.artifact_logical_ids.contains(&ex.logical_id));
+
+    // The NIC built-in member is exempted in the sandbox until expiry, enforced in prod.
+    let nic_props = json!({"ipConfigurations": [{"name": "ipconfig1",
+        "publicIpAddress": {"id": "/subscriptions/0/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip"}}]});
+    for (id, path, now, expected) in [
+        ("nic-sbx-waived", ["mg-root", "mg-sandbox"], NOW, "allow"),
+        (
+            "nic-sbx-expired",
+            ["mg-root", "mg-sandbox"],
+            "2027-06-02T00:00:00Z",
+            "deny",
+        ),
+        ("nic-prod", ["mg-root", "mg-prod"], NOW, "deny"),
+    ] {
+        assert_vector(
+            &b,
+            &arm_vector(
+                id,
+                &path,
+                now,
+                expected,
+                "Microsoft.Network/networkInterfaces",
+                "eastus",
+                nic_props.clone(),
+                json!({}),
+            ),
+        );
+    }
+
+    // The sibling custom members stay enforced in the waived sandbox.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "sbx-shared-key",
+            &["mg-root", "mg-sandbox"],
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({"supportsHttpsTrafficOnly": true, "minimumTlsVersion": "TLS1_2",
+                   "allowSharedKeyAccess": true, "publicNetworkAccess": "Disabled",
+                   "allowBlobPublicAccess": false}),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "sbx-good-storage",
+            &["mg-root", "mg-sandbox"],
+            NOW,
+            "allow",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({"supportsHttpsTrafficOnly": true, "minimumTlsVersion": "TLS1_2",
+                   "allowSharedKeyAccess": false, "publicNetworkAccess": "Disabled",
+                   "allowBlobPublicAccess": false}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn block_public_network_without_compute_vm_fails_closed() {
+    assert_unsupported(
+        "pubnet-db",
+        public_network(&[PublicNetworkTarget::Database]),
+    );
+}
+
+#[test]
+fn missing_nic_builtin_is_schema_drift() {
+    let mut pack = schema_pack();
+    pack.azure.builtins.remove("network_public_ip_nic_deny");
+    let out = compile_with(
+        &spec(vec![policy(
+            "p",
+            &["root"],
+            public_network(&[PublicNetworkTarget::ComputeVm]),
+        )]),
+        &pack,
+    );
+    assert!(out.bundle.is_none());
+    let drift: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.cloud == Some(Cloud::Azure))
+        .collect();
+    assert_eq!(drift.len(), 1, "{:#?}", out.diagnostics);
+    assert!(drift[0].message.contains("network_public_ip_nic_deny"));
+}
+
+#[test]
+fn v02_custom_definitions_use_only_live_aliases() {
+    let pack = schema_pack();
+    let (_, b) = compile_clean(
+        "aliases",
+        vec![
+            policy("tls", &["prod"], tls(Some("1.3"))),
+            policy("creds", &["prod"], static_credentials()),
+            policy("svc", &["prod"], services(&[], &["iam", "object_storage"])),
+            policy("perim", &["prod"], perimeter(&[])),
+        ],
+    );
+    fn fields(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(f) = m.get("field").and_then(serde_json::Value::as_str) {
+                    out.insert(f.to_owned());
+                }
+                m.values().for_each(|c| fields(c, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|c| fields(c, out)),
+            _ => {}
+        }
+    }
+    let mut used = BTreeSet::new();
+    for def in &b.azure.custom_definitions {
+        fields(&def.policy_rule, &mut used);
+    }
+    assert_eq!(used.len(), 6, "{used:?}");
+    for alias in &used {
+        assert!(
+            pack.azure.aliases.contains(alias),
+            "alias `{alias}` not in live pack"
+        );
+    }
 }

@@ -21,13 +21,14 @@ use polyscript_ir::{
     AzureAssignment, AzureBundle, AzureCustomDefinition, AzureEnforcementMode, AzureExemption,
     AzureInitiative, AzureInitiativeMember, AzurePolicyRef, AzureTargetKind, Cloud, ControlIntent,
     Diagnostic, DiagnosticCode, DiagnosticSeverity, EscapeHatch, OrgGraph, PolicyDefinition,
-    Waiver,
+    PublicNetworkTarget, TlsService, Waiver,
 };
 use serde_json::{Value, json};
 
 use crate::capability::LoweringItem;
 use crate::lowering::{ArtifactAttribution, CloudLoweringResult, LoweringContext};
 use crate::regions::resolve_regions_for_cloud;
+use crate::services::resolve_services_for_cloud;
 
 /// ARM limit on policy assignment names at management-group scope.
 pub const AZURE_ASSIGNMENT_NAME_MAX: usize = 24;
@@ -42,8 +43,17 @@ pub const BUILTIN_KEY_STORAGE_PUBLIC_NETWORK_DENY: &str = "storage_public_networ
 pub const BUILTIN_KEY_REQUIRE_TAG: &str = "require_tag_deny";
 /// SchemaPack catalog key: `Require a tag and its value on resources`.
 pub const BUILTIN_KEY_REQUIRE_TAG_AND_VALUE: &str = "require_tag_and_value_deny";
+/// SchemaPack catalog key: `Network interfaces should not have public IPs` (Deny, no params).
+pub const BUILTIN_KEY_NETWORK_PUBLIC_IP_NIC_DENY: &str = "network_public_ip_nic_deny";
 /// SchemaPack catalog key of the Audit-only CMK built-in (referenced in custom definition docs).
 const BUILTIN_KEY_STORAGE_CMK_AUDIT: &str = "storage_cmk_audit";
+/// Audit-default built-ins superseded by custom Deny definitions (referenced in descriptions).
+const BUILTIN_KEY_STORAGE_HTTPS_ONLY_AUDIT: &str = "storage_https_only_audit";
+const BUILTIN_KEY_STORAGE_MIN_TLS_AUDIT: &str = "storage_min_tls_audit";
+const BUILTIN_KEY_STORAGE_SHARED_KEY_AUDIT: &str = "storage_allow_shared_key_audit";
+
+/// ARM resource type of Azure Storage Accounts.
+const STORAGE_ACCOUNT_TYPE: &str = "Microsoft.Storage/storageAccounts";
 
 const ENFORCEMENT_MODE: AzureEnforcementMode = AzureEnforcementMode::Default;
 
@@ -347,25 +357,235 @@ fn lower_policy(
                 BTreeMap::new(),
             )]
         }
-        // v0.2 Wave 2A placeholders: Wave 2B implements Azure lowering. Fail closed (ADR 0004)
-        // rather than silently attaching nothing.
-        ControlIntent::RequireTlsInTransit { .. }
-        | ControlIntent::BlockPublicNetwork { .. }
-        | ControlIntent::RestrictStaticCredentials { .. }
-        | ControlIntent::RestrictServices { .. }
-        | ControlIntent::EnforceDataPerimeter { .. } => {
-            cx.diag(
-                DiagnosticCode::E_UNSUPPORTED_CONTROL,
-                format!(
-                    "policy `{}` ({}) has no Azure lowering yet",
-                    policy.id,
-                    intent.slug()
-                ),
-                "Provide an `azure_policy` escape hatch or remove `azure` from `.clouds(...)` until Azure lowering for this control lands.",
+        ControlIntent::RequireTlsInTransit {
+            services,
+            min_tls_version,
+            ..
+        } => {
+            if !services.contains(&TlsService::ObjectStorage) {
+                cx.unsupported(
+                    intent.slug(),
+                    "only the `object_storage` TLS service has verified Azure Policy aliases",
+                );
+                return Vec::new();
+            }
+            let Some(rule) = tls_in_transit_rule(min_tls_version.as_deref()) else {
+                cx.diag(
+                    DiagnosticCode::E_INVALID_SPEC,
+                    format!(
+                        "policy `{}`: unsupported `minTlsVersion` {:?} (expected \"1.2\" or \"1.3\")",
+                        policy.id,
+                        min_tls_version.as_deref().unwrap_or_default()
+                    ),
+                    "Set `minTlsVersion` to \"1.2\" or \"1.3\", or omit it.",
+                );
+                return Vec::new();
+            };
+            let floor = min_tls_version
+                .as_deref()
+                .map_or_else(String::new, |v| format!(" and minimum TLS {v}"));
+            let audit_refs = builtin_refs(
+                ctx,
+                &[
+                    BUILTIN_KEY_STORAGE_HTTPS_ONLY_AUDIT,
+                    BUILTIN_KEY_STORAGE_MIN_TLS_AUDIT,
+                ],
             );
-            Vec::new()
+            vec![cx.custom(
+                None,
+                format!("Require HTTPS-only{floor} on Azure Storage Accounts (Deny)"),
+                format!(
+                    "Custom preventive Deny policy emitted because {audit_refs} are Audit-default."
+                ),
+                "Indexed",
+                rule,
+                BTreeMap::new(),
+            )]
+        }
+        ControlIntent::BlockPublicNetwork { targets } => {
+            if !targets.contains(&PublicNetworkTarget::ComputeVm) {
+                cx.unsupported(
+                    intent.slug(),
+                    "only the `compute_vm` target maps to an Azure Deny built-in (`NetworkPublicIPNic_Deny`)",
+                );
+                return Vec::new();
+            }
+            // `parameters: []` in the live catalog: the built-in is already Deny.
+            cx.builtin(
+                BUILTIN_KEY_NETWORK_PUBLIC_IP_NIC_DENY,
+                None,
+                BTreeMap::new(),
+            )
+            .into_iter()
+            .collect()
+        }
+        ControlIntent::RestrictStaticCredentials {
+            block_storage_shared_keys,
+            ..
+        } => {
+            if !*block_storage_shared_keys {
+                cx.unsupported(
+                    intent.slug(),
+                    "only `blockStorageSharedKeys` is enforceable by Azure Policy",
+                );
+                return Vec::new();
+            }
+            let rule = json!({
+                "if": { "allOf": [
+                    { "field": "type", "equals": STORAGE_ACCOUNT_TYPE },
+                    { "field": "Microsoft.Storage/storageAccounts/allowSharedKeyAccess",
+                      "notEquals": false }
+                ]},
+                "then": { "effect": "Deny" }
+            });
+            let audit_refs = builtin_refs(ctx, &[BUILTIN_KEY_STORAGE_SHARED_KEY_AUDIT]);
+            vec![cx.custom(
+                None,
+                "Deny shared key access on Azure Storage Accounts (Deny)".to_owned(),
+                format!(
+                    "Custom preventive Deny policy emitted because {audit_refs} is Audit-default; an omitted `allowSharedKeyAccess` (platform default `true`) is denied."
+                ),
+                "Indexed",
+                rule,
+                BTreeMap::new(),
+            )]
+        }
+        ControlIntent::RestrictServices {
+            denied_services,
+            allowed_services,
+        } => {
+            let allow_list = denied_services.is_empty();
+            let entries = if allow_list {
+                allowed_services
+            } else {
+                denied_services
+            };
+            let types = resolve_services_for_cloud(entries, Cloud::Azure);
+            if types.is_empty() {
+                cx.diag(
+                    DiagnosticCode::E_INVALID_SPEC,
+                    format!(
+                        "policy `{}`: none of the {} services resolve to an Azure resource type",
+                        policy.id,
+                        if allow_list { "allowed" } else { "denied" }
+                    ),
+                    "List canonical service slugs (e.g. `relational_database`) or ARM resource types (e.g. `Microsoft.Sql/servers`).",
+                );
+                return Vec::new();
+            }
+            let matches = type_match(&types);
+            let condition = if allow_list {
+                json!({ "not": matches })
+            } else {
+                matches
+            };
+            let rule = json!({ "if": condition, "then": { "effect": "Deny" } });
+            let verb = if allow_list { "Allow only" } else { "Deny" };
+            vec![cx.custom(
+                None,
+                format!("{verb} {} Azure resource type(s) (Deny)", types.len()),
+                format!(
+                    "Custom preventive Deny policy ({}): {}.",
+                    if allow_list {
+                        "allow-list"
+                    } else {
+                        "deny-list"
+                    },
+                    types.join(", ")
+                ),
+                "All",
+                rule,
+                BTreeMap::new(),
+            )]
+        }
+        ControlIntent::EnforceDataPerimeter { .. } => {
+            // The `services` filter holds RCP service prefixes (AWS); Azure Policy's only
+            // enforceable perimeter is the Storage network one, which Pass 3 classifies Partial.
+            let rule = json!({
+                "if": { "allOf": [
+                    { "field": "type", "equals": STORAGE_ACCOUNT_TYPE },
+                    { "anyOf": [
+                        { "field": "Microsoft.Storage/storageAccounts/publicNetworkAccess",
+                          "notEquals": "Disabled" },
+                        { "field": "Microsoft.Storage/storageAccounts/allowBlobPublicAccess",
+                          "notEquals": false }
+                    ]}
+                ]},
+                "then": { "effect": "Deny" }
+            });
+            vec![cx.custom(
+                None,
+                "Enforce a private network perimeter on Azure Storage Accounts (Deny)".to_owned(),
+                "Custom preventive Deny policy: Storage Accounts must disable public network access and anonymous blob access. Entra cross-tenant access is outside ARM Policy.".to_owned(),
+                "Indexed",
+                rule,
+                BTreeMap::new(),
+            )]
         }
     }
+}
+
+/// HTTPS-only + optional TLS floor Deny rule for Storage Accounts; `None` for an unknown floor.
+fn tls_in_transit_rule(min_tls_version: Option<&str>) -> Option<Value> {
+    let https = json!({
+        "field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+        "notEquals": true
+    });
+    let violation = match min_tls_version {
+        None => https,
+        Some(version) => {
+            let allowed: &[&str] = match version {
+                "1.2" => &["TLS1_2", "TLS1_3"],
+                "1.3" => &["TLS1_3"],
+                _ => return None,
+            };
+            json!({ "anyOf": [
+                https,
+                { "field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
+                  "notIn": allowed }
+            ]})
+        }
+    };
+    Some(json!({
+        "if": { "allOf": [
+            { "field": "type", "equals": STORAGE_ACCOUNT_TYPE },
+            violation
+        ]},
+        "then": { "effect": "Deny" }
+    }))
+}
+
+/// Condition matching a resource whose `type` is any of `types` (`*` wildcards use `like`).
+fn type_match(types: &[String]) -> Value {
+    assert!(!types.is_empty(), "type_match needs at least one type");
+    if types.iter().all(|t| !t.contains('*')) {
+        return json!({ "field": "type", "in": types });
+    }
+    let alternatives: Vec<Value> = types
+        .iter()
+        .map(|t| {
+            if t.contains('*') {
+                json!({ "field": "type", "like": t })
+            } else {
+                json!({ "field": "type", "equals": t })
+            }
+        })
+        .collect();
+    json!({ "anyOf": alternatives })
+}
+
+/// Human-readable reference to Audit-only built-ins, for custom definition descriptions.
+fn builtin_refs(ctx: &LoweringContext<'_>, keys: &[&str]) -> String {
+    let refs: Vec<String> = keys
+        .iter()
+        .map(|key| {
+            ctx.schemas.azure.builtins.get(*key).map_or_else(
+                || format!("built-in `{key}`"),
+                |b| format!("built-in {}", b.guid),
+            )
+        })
+        .collect();
+    refs.join(" and ")
 }
 
 /// Borrowed context for lowering one policy on one target.
@@ -390,6 +610,19 @@ impl PolicyCx<'_, '_> {
             message,
             remediation: Some(remediation.to_owned()),
         });
+    }
+
+    /// Fail closed (ADR 0004) when Pass 3 admitted an intent with nothing Azure can enforce.
+    fn unsupported(&mut self, slug: &str, why: &str) {
+        let message = format!(
+            "policy `{}` ({slug}) has no enforceable Azure lowering: {why}",
+            self.policy.id
+        );
+        self.diag(
+            DiagnosticCode::E_UNSUPPORTED_CONTROL,
+            message,
+            "Provide an `azure_policy` escape hatch or remove `azure` from `.clouds(...)`.",
+        );
     }
 
     /// Resolve a built-in by SchemaPack catalog key, verifying every parameter is declared.
