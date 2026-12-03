@@ -32,6 +32,10 @@ pub enum DiagnosticCode {
     E_GCP_CONSTRAINT_CONFLICT,
     /// Structural `PolicySpec` validation failure (cycles, dangling scope, duplicate ID, etc.).
     E_INVALID_SPEC,
+    /// An active waiver expires within the configured forecast window (`poly check`).
+    W_WAIVER_EXPIRING_SOON,
+    /// An AWS SCP/RCP slot exceeds the configured byte-budget utilization threshold (`poly check`).
+    W_SCP_BUDGET_HIGH,
 }
 
 /// Severity of a compiler diagnostic.

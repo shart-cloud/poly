@@ -701,6 +701,20 @@
           "enum": [
             "E_INVALID_SPEC"
           ]
+        },
+        {
+          "description": "An active waiver expires within the configured forecast window (`poly check`).",
+          "type": "string",
+          "enum": [
+            "W_WAIVER_EXPIRING_SOON"
+          ]
+        },
+        {
+          "description": "An AWS SCP/RCP slot exceeds the configured byte-budget utilization threshold (`poly check`).",
+          "type": "string",
+          "enum": [
+            "W_SCP_BUDGET_HIGH"
+          ]
         }
       ]
     },

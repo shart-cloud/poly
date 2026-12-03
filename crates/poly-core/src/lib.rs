@@ -7,6 +7,8 @@
 //! for native CLI and `wasm32-unknown-unknown`.
 
 pub mod capability;
+pub mod check;
+pub mod diff;
 pub mod lowering;
 pub mod packing;
 pub mod regions;
