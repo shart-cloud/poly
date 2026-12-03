@@ -2,8 +2,8 @@
 
 use polyscript_ir::{
     Cloud, ControlIntent, CoverageEntry, CoverageStatus, Diagnostic, DiagnosticCode,
-    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, PartialPolicyBehavior, PolicyDefinition,
-    PolicySpec, UnsupportedPolicyBehavior,
+    DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, PartialPolicyBehavior,
+    PolicyDefinition, PolicySpec, PublicNetworkTarget, TlsService, UnsupportedPolicyBehavior,
 };
 
 /// One approved `(policy, cloud, scope)` lowering task emitted by Pass 3.
@@ -84,7 +84,204 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
             Fidelity::PreventivePartial,
             Some("GCP Custom Organization Policy CEL prevents LogSink tampering/deletion on supported logging resources."),
         ),
+
+        (ControlIntent::RequireTlsInTransit { services, .. }, Cloud::Aws) => {
+            if object_storage_only(services) {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "AWS `aws:SecureTransport` / `s3:TlsVersion` deny statements cover S3 (and RCP-supported services); database and generic API TLS settings are enforced only where the service exposes a TLS condition key.",
+                    ),
+                )
+            }
+        }
+        (ControlIntent::RequireTlsInTransit { services, .. }, Cloud::Azure) => {
+            if object_storage_only(services) {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "Azure Policy denies Storage Accounts without HTTPS-only / minimum TLS; database and generic API TLS settings are not yet covered by verified aliases.",
+                    ),
+                )
+            }
+        }
+        (ControlIntent::RequireTlsInTransit { services, .. }, Cloud::Gcp) => {
+            if services.contains(&TlsService::Database) {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "GCP Custom Organization Policy CEL enforces `settings.ipConfiguration.requireSsl` on Cloud SQL only; GCS and Google APIs are TLS-only by platform default and expose no preventive constraint.",
+                    ),
+                )
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "GCP exposes no preventive Organization Policy constraint for object storage or API transport TLS (TLS is platform-enforced); only Cloud SQL `requireSsl` is enforceable.",
+                    ),
+                )
+            }
+        }
+
+        (ControlIntent::BlockPublicNetwork { targets }, Cloud::Aws) => {
+            let has_aws_target = targets.iter().any(|t| {
+                matches!(
+                    t,
+                    PublicNetworkTarget::InternetGateway | PublicNetworkTarget::ComputeVm
+                )
+            });
+            if has_aws_target {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "AWS SCP blocks creating/attaching Internet Gateways and allocating/associating Elastic IPs, but cannot remediate pre-existing public subnets or inspect RDS PubliclyAccessible without a service condition key.",
+                    ),
+                )
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "AWS SCP has no verified IAM condition key to prevent public RDS endpoints; target `internet_gateway` or `compute_vm` or attach an AWS escape hatch.",
+                    ),
+                )
+            }
+        }
+        (ControlIntent::BlockPublicNetwork { targets }, Cloud::Azure) => {
+            let has_vm = targets.contains(&PublicNetworkTarget::ComputeVm);
+            let only_vm = !targets.is_empty()
+                && targets.iter().all(|t| *t == PublicNetworkTarget::ComputeVm);
+            if only_vm {
+                (Fidelity::PreventiveFull, None)
+            } else if has_vm {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "Azure built-in `NetworkPublicIPNic_Deny` blocks public IPs on VM network interfaces; database public endpoints and AWS-style Internet Gateways are not covered by this built-in.",
+                    ),
+                )
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "Azure built-in `NetworkPublicIPNic_Deny` applies to `compute_vm` NIC public IPs only; database-only or internet_gateway-only targets are unsupported.",
+                    ),
+                )
+            }
+        }
+        (ControlIntent::BlockPublicNetwork { targets }, Cloud::Gcp) => {
+            let has_vm_or_db = targets.iter().any(|t| {
+                matches!(
+                    t,
+                    PublicNetworkTarget::ComputeVm | PublicNetworkTarget::Database
+                )
+            });
+            let has_igw = targets.contains(&PublicNetworkTarget::InternetGateway);
+            if has_vm_or_db && !has_igw {
+                (Fidelity::PreventiveFull, None)
+            } else if has_vm_or_db {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "GCP managed constraints `compute.vmExternalIpAccess` and `sql.restrictPublicIp` block VM and Cloud SQL public IPs; GCP has no AWS-style Internet Gateway resource.",
+                    ),
+                )
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "GCP has no AWS-style Internet Gateway resource; target `compute_vm` and/or `database` for `compute.vmExternalIpAccess` and `sql.restrictPublicIp`.",
+                    ),
+                )
+            }
+        }
+
+        (
+            ControlIntent::RestrictStaticCredentials {
+                block_root_usage,
+                block_long_lived_keys,
+                ..
+            },
+            Cloud::Aws,
+        ) => {
+            if *block_root_usage || *block_long_lived_keys {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "AWS has no Azure-style storage account shared key; enable `blockRootUsage` and/or `blockLongLivedKeys` for AWS.",
+                    ),
+                )
+            }
+        }
+        (
+            ControlIntent::RestrictStaticCredentials {
+                block_root_usage,
+                block_long_lived_keys,
+                block_storage_shared_keys,
+            },
+            Cloud::Azure,
+        ) => {
+            if !*block_storage_shared_keys {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "Azure ARM Policy can only enforce `blockStorageSharedKeys` (`allowSharedKeyAccess`); Entra ID credentials live outside ARM Policy.",
+                    ),
+                )
+            } else if !*block_root_usage && !*block_long_lived_keys {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "Azure Policy disables Storage Account shared key access; Entra ID application secrets/certificates live outside ARM Policy and are not covered.",
+                    ),
+                )
+            }
+        }
+        (
+            ControlIntent::RestrictStaticCredentials {
+                block_long_lived_keys,
+                ..
+            },
+            Cloud::Gcp,
+        ) => {
+            if *block_long_lived_keys {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "GCP has no account root user or storage shared keys; enable `blockLongLivedKeys` to enforce `constraints/iam.disableServiceAccountKeyCreation`.",
+                    ),
+                )
+            }
+        }
+
+        (ControlIntent::RestrictServices { .. }, Cloud::Aws | Cloud::Azure | Cloud::Gcp) => {
+            (Fidelity::PreventiveFull, None)
+        }
+
+        (ControlIntent::EnforceDataPerimeter { .. }, Cloud::Aws | Cloud::Gcp) => {
+            (Fidelity::PreventiveFull, None)
+        }
+        (ControlIntent::EnforceDataPerimeter { .. }, Cloud::Azure) => (
+            Fidelity::PreventivePartial,
+            Some(
+                "Azure Policy enforces a Storage network/public-blob perimeter; Entra ID cross-tenant access settings live outside ARM Policy and are not covered.",
+            ),
+        ),
     }
+}
+
+/// `true` when `services` is non-empty and targets only object storage.
+fn object_storage_only(services: &[TlsService]) -> bool {
+    !services.is_empty() && services.iter().all(|s| *s == TlsService::ObjectStorage)
 }
 
 fn evaluate_policy_cloud(pol: &PolicyDefinition, cloud: Cloud) -> (Fidelity, Option<String>) {

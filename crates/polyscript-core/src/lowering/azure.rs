@@ -347,6 +347,24 @@ fn lower_policy(
                 BTreeMap::new(),
             )]
         }
+        // v0.2 Wave 2A placeholders: Wave 2B implements Azure lowering. Fail closed (ADR 0004)
+        // rather than silently attaching nothing.
+        ControlIntent::RequireTlsInTransit { .. }
+        | ControlIntent::BlockPublicNetwork { .. }
+        | ControlIntent::RestrictStaticCredentials { .. }
+        | ControlIntent::RestrictServices { .. }
+        | ControlIntent::EnforceDataPerimeter { .. } => {
+            cx.diag(
+                DiagnosticCode::E_UNSUPPORTED_CONTROL,
+                format!(
+                    "policy `{}` ({}) has no Azure lowering yet",
+                    policy.id,
+                    intent.slug()
+                ),
+                "Provide an `azure_policy` escape hatch or remove `azure` from `.clouds(...)` until Azure lowering for this control lands.",
+            );
+            Vec::new()
+        }
     }
 }
 

@@ -21,7 +21,7 @@ struct GcloudConstraintEntry {
     list_constraint: Option<serde_json::Value>,
 }
 
-/// Baseline Golden 5 managed constraints expected to exist in live GCP Org Policy docs.
+/// Baseline Golden 5 + v0.2 managed constraints expected to exist in live GCP Org Policy docs.
 pub fn required_managed_constraints() -> Vec<(&'static str, GcpConstraintKind)> {
     vec![
         ("constraints/gcp.resourceLocations", GcpConstraintKind::List),
@@ -41,6 +41,12 @@ pub fn required_managed_constraints() -> Vec<(&'static str, GcpConstraintKind)> 
             "constraints/iam.disableServiceAccountKeyCreation",
             GcpConstraintKind::Boolean,
         ),
+        ("constraints/gcp.restrictServiceUsage", GcpConstraintKind::List),
+        (
+            "constraints/iam.allowedPolicyMemberDomains",
+            GcpConstraintKind::List,
+        ),
+        ("constraints/sql.restrictPublicIp", GcpConstraintKind::Boolean),
     ]
 }
 
@@ -84,6 +90,7 @@ pub fn required_custom_resources() -> Vec<GcpCustomResourceSchema> {
                 "resource.region",
                 "resource.diskEncryptionConfiguration.kmsKeyName",
                 "resource.settings.ipConfiguration.ipv4Enabled",
+                "resource.settings.ipConfiguration.requireSsl",
                 "resource.settings.userLabels",
             ]
             .into_iter()

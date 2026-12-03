@@ -169,6 +169,7 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
 
         validate_scope_targets(&spec.org, pol, &mut diags);
         validate_intent_regions(pol, &mut diags);
+        validate_v02_intents(&spec.org, pol, &mut diags);
         if aws_org_id_required_by.is_none() && requires_aws_org_id(pol) {
             aws_org_id_required_by = Some(pol.id.as_str());
         }
@@ -335,6 +336,154 @@ fn validate_intent_regions(pol: &PolicyDefinition, diags: &mut Vec<Diagnostic>) 
             ));
         }
     }
+}
+
+/// Structural validation for the v0.2 preventive controls.
+fn validate_v02_intents(org: &OrgGraph, pol: &PolicyDefinition, diags: &mut Vec<Diagnostic>) {
+    let Some(intent) = &pol.intent else {
+        return;
+    };
+    let span = pol.source_span.as_ref();
+    let mut fail = |cloud: Option<Cloud>, message: String, remediation: &str| {
+        diags.push(invalid_spec(
+            Some(&pol.id),
+            cloud,
+            None,
+            span,
+            message,
+            remediation,
+        ));
+    };
+    let id = pol.id.as_str();
+    match intent {
+        ControlIntent::RequireTlsInTransit {
+            services,
+            min_tls_version,
+            ..
+        } => {
+            if services.is_empty() {
+                fail(
+                    None,
+                    format!("policy `{id}` require_tls_in_transit lists no services"),
+                    "Pass at least one service to `controls.requireTlsInTransit({ services: [...] })`.",
+                );
+            }
+            if let Some(v) = min_tls_version
+                && !matches!(v.as_str(), "1.2" | "1.3")
+            {
+                fail(
+                    None,
+                    format!(
+                        "policy `{id}` require_tls_in_transit has unsupported `minTlsVersion` `{v}`"
+                    ),
+                    "Set `minTlsVersion` to `\"1.2\"` or `\"1.3\"` (or omit it).",
+                );
+            }
+        }
+        ControlIntent::BlockPublicNetwork { targets } => {
+            if targets.is_empty() {
+                fail(
+                    None,
+                    format!("policy `{id}` block_public_network lists no targets"),
+                    "Pass at least one target to `controls.blockPublicNetwork({ targets: [...] })`.",
+                );
+            }
+        }
+        ControlIntent::RestrictStaticCredentials {
+            block_root_usage,
+            block_long_lived_keys,
+            block_storage_shared_keys,
+        } => {
+            if !(*block_root_usage || *block_long_lived_keys || *block_storage_shared_keys) {
+                fail(
+                    None,
+                    format!(
+                        "policy `{id}` restrict_static_credentials disables every credential class and would enforce nothing"
+                    ),
+                    "Enable at least one of `blockRootUsage`, `blockLongLivedKeys`, or `blockStorageSharedKeys`.",
+                );
+            }
+        }
+        ControlIntent::RestrictServices {
+            denied_services,
+            allowed_services,
+        } => match (denied_services.is_empty(), allowed_services.is_empty()) {
+            (true, true) => fail(
+                None,
+                format!(
+                    "policy `{id}` restrict_services lists neither `deniedServices` nor `allowedServices`"
+                ),
+                "Pass either `deniedServices` (deny-list) or `allowedServices` (allow-list) to `controls.restrictServices(...)`.",
+            ),
+            (false, false) => fail(
+                None,
+                format!(
+                    "policy `{id}` restrict_services sets both `deniedServices` and `allowedServices`"
+                ),
+                "Use a deny-list or an allow-list, not both; split into two policies if needed.",
+            ),
+            _ => {
+                if denied_services
+                    .iter()
+                    .chain(allowed_services)
+                    .any(|svc| svc.trim().is_empty())
+                {
+                    fail(
+                        None,
+                        format!("policy `{id}` restrict_services contains an empty service name"),
+                        "Remove empty strings from the service list.",
+                    );
+                }
+            }
+        },
+        ControlIntent::EnforceDataPerimeter {
+            allowed_org_ids,
+            allowed_domains,
+            ..
+        } => {
+            if intent_applies_to(pol, Cloud::Aws) {
+                if allowed_org_ids.is_empty() && org.aws_org_id.is_none() {
+                    fail(
+                        Some(Cloud::Aws),
+                        format!(
+                            "policy `{id}` enforce_data_perimeter targets AWS but lists no `allowedOrgIds` and `org.awsOrgId` is unset"
+                        ),
+                        "Pass `allowedOrgIds: [\"o-...\"]` or set `awsOrgId` in `defineOrg({ ... })`.",
+                    );
+                }
+                for org_id in allowed_org_ids {
+                    if !is_valid_aws_org_id(org_id) {
+                        fail(
+                            Some(Cloud::Aws),
+                            format!(
+                                "policy `{id}` enforce_data_perimeter `allowedOrgIds` entry `{org_id}` is not a valid AWS Organizations ID"
+                            ),
+                            "Use AWS Organizations IDs (`o-` + 10-32 lowercase letters/digits, e.g., `o-a1b2c3d4e5`).",
+                        );
+                    }
+                }
+            }
+            if intent_applies_to(pol, Cloud::Gcp) && allowed_domains.is_empty() {
+                fail(
+                    Some(Cloud::Gcp),
+                    format!(
+                        "policy `{id}` enforce_data_perimeter targets GCP but lists no `allowedDomains`"
+                    ),
+                    "Pass `allowedDomains: [\"C0xxxxxxx\"]` (Cloud Identity customer IDs for `iam.allowedPolicyMemberDomains`).",
+                );
+            }
+        }
+        ControlIntent::RestrictRegions { .. }
+        | ControlIntent::BlockPublicStorage { .. }
+        | ControlIntent::RequireTagsOnCreate { .. }
+        | ControlIntent::RequireCmkEncryption { .. }
+        | ControlIntent::ProtectAuditLogging { .. } => {}
+    }
+}
+
+/// The portable intent (not an escape hatch) is lowered for `cloud`.
+fn intent_applies_to(pol: &PolicyDefinition, cloud: Cloud) -> bool {
+    pol.clouds.contains(&cloud) && !pol.escape_hatches.contains_key(&cloud)
 }
 
 /// AWS lowering needs the Organizations ID for the org-perimeter RCP (`aws:PrincipalOrgID`)

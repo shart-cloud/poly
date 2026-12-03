@@ -11,8 +11,8 @@ use polyscript_ir::{
     EnforcementMode, ExpectedDecision, Fidelity, GcpActionType, GcpBundle, GcpTarget,
     GcpTargetKind, Lockfile, OrgGraph, POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION,
     PartialPolicyBehavior, PolicyBundle, PolicyDefinition, PolicyMetadata, PolicySpec,
-    SCHEMA_PACK_VERSION, SchemaPack, ScopeNode, SimInput, SourceSpan, StorageType, TagConstraint,
-    UnsupportedPolicyBehavior, Waiver,
+    PublicNetworkTarget, SCHEMA_PACK_VERSION, SchemaPack, ScopeNode, SimInput, SourceSpan,
+    StorageType, TagConstraint, TlsService, UnsupportedPolicyBehavior, Waiver,
 };
 use serde_json::json;
 
@@ -179,7 +179,71 @@ fn sample_spec() -> PolicySpec {
                 waivers: vec![],
                 source_span: None,
             },
+            simple_policy(
+                "require-tls",
+                "prod",
+                ControlIntent::RequireTlsInTransit {
+                    services: vec![TlsService::ObjectStorage, TlsService::Database],
+                    min_tls_version: Some("1.2".to_owned()),
+                    enforce_rcp: true,
+                },
+            ),
+            simple_policy(
+                "block-public-network",
+                "prod",
+                ControlIntent::BlockPublicNetwork {
+                    targets: vec![
+                        PublicNetworkTarget::ComputeVm,
+                        PublicNetworkTarget::Database,
+                        PublicNetworkTarget::InternetGateway,
+                    ],
+                },
+            ),
+            simple_policy(
+                "restrict-static-credentials",
+                "root",
+                ControlIntent::RestrictStaticCredentials {
+                    block_root_usage: true,
+                    block_long_lived_keys: true,
+                    block_storage_shared_keys: false,
+                },
+            ),
+            simple_policy(
+                "restrict-services",
+                "prod",
+                ControlIntent::RestrictServices {
+                    denied_services: vec!["rds".to_owned(), "sagemaker".to_owned()],
+                    allowed_services: vec![],
+                },
+            ),
+            simple_policy(
+                "enforce-data-perimeter",
+                "root",
+                ControlIntent::EnforceDataPerimeter {
+                    allowed_org_ids: vec!["o-org1234567".to_owned()],
+                    allowed_domains: vec!["C03abc123".to_owned()],
+                    services: vec!["s3".to_owned(), "kms".to_owned()],
+                    require_secure_transport: true,
+                },
+            ),
         ],
+    }
+}
+
+fn simple_policy(id: &str, scope: &str, intent: ControlIntent) -> PolicyDefinition {
+    PolicyDefinition {
+        id: id.to_owned(),
+        description: String::new(),
+        metadata: PolicyMetadata::default(),
+        scopes: vec![scope.to_owned()],
+        clouds: vec![Cloud::Aws, Cloud::Azure, Cloud::Gcp],
+        mode: EnforcementMode::Enforce,
+        on_partial: PartialPolicyBehavior::AllowWithWarning,
+        on_unsupported: UnsupportedPolicyBehavior::Error,
+        intent: Some(intent),
+        escape_hatches: BTreeMap::new(),
+        waivers: vec![],
+        source_span: None,
     }
 }
 
@@ -404,4 +468,65 @@ fn compile_output_bundle_lockfile_schema_pack_and_conformance_round_trip() {
         Err(e) => panic!("serialize DiagnosticCode failed: {e}"),
     };
     assert_eq!(diag_code, r#""E_PREVENTIVE_ONLY""#);
+}
+
+#[test]
+fn v0_2_control_intents_apply_serde_defaults_and_reject_unknown_fields() {
+    let parsed: ControlIntent = match serde_json::from_value(json!({
+        "kind": "restrict_static_credentials"
+    })) {
+        Ok(i) => i,
+        Err(e) => panic!("restrict_static_credentials defaults must parse: {e}"),
+    };
+    assert_eq!(
+        parsed,
+        ControlIntent::RestrictStaticCredentials {
+            block_root_usage: true,
+            block_long_lived_keys: true,
+            block_storage_shared_keys: true,
+        }
+    );
+
+    let perimeter: ControlIntent = match serde_json::from_value(json!({
+        "kind": "enforce_data_perimeter",
+        "allowedOrgIds": ["o-org1234567"]
+    })) {
+        Ok(i) => i,
+        Err(e) => panic!("enforce_data_perimeter defaults must parse: {e}"),
+    };
+    assert_eq!(
+        perimeter,
+        ControlIntent::EnforceDataPerimeter {
+            allowed_org_ids: vec!["o-org1234567".to_owned()],
+            allowed_domains: vec![],
+            services: vec![],
+            require_secure_transport: true,
+        }
+    );
+
+    let tls: ControlIntent = match serde_json::from_value(json!({
+        "kind": "require_tls_in_transit",
+        "services": ["object_storage"]
+    })) {
+        Ok(i) => i,
+        Err(e) => panic!("require_tls_in_transit defaults must parse: {e}"),
+    };
+    let tls_json = match serde_json::to_value(&tls) {
+        Ok(v) => v,
+        Err(e) => panic!("failed to serialize tls intent: {e}"),
+    };
+    assert_eq!(
+        tls_json,
+        json!({"kind": "require_tls_in_transit", "services": ["object_storage"], "enforceRcp": false})
+    );
+
+    for bad in [
+        json!({"kind": "block_public_network", "targets": ["compute_vm"], "typo": 1}),
+        json!({"kind": "block_public_network", "targets": ["load_balancer"]}),
+        json!({"kind": "restrict_services", "deniedService": ["rds"]}),
+        json!({"kind": "require_tls_in_transit", "services": ["smtp"]}),
+    ] {
+        let res: Result<ControlIntent, _> = serde_json::from_value(bad.clone());
+        assert!(res.is_err(), "expected strict rejection of {bad}");
+    }
 }

@@ -407,6 +407,87 @@ describe("@polyscript/dsl", () => {
     });
   });
 
+  it("builds all 5 v0.2 preventive controls with exact schema fields and defaults", () => {
+    expect(controls.requireTlsInTransit({ services: ["object_storage"] })).toEqual({
+      kind: "require_tls_in_transit",
+      services: ["object_storage"],
+      enforceRcp: false,
+    });
+    const tls = controls.requireTlsInTransit({
+      services: ["object_storage", "database"],
+      minTlsVersion: "1.2",
+      enforceRcp: true,
+    });
+    expect(tls).toEqual({
+      kind: "require_tls_in_transit",
+      services: ["object_storage", "database"],
+      minTlsVersion: "1.2",
+      enforceRcp: true,
+    });
+    expect("minTlsVersion" in controls.requireTlsInTransit({ services: ["api"], minTlsVersion: null })).toBe(
+      false,
+    );
+
+    expect(
+      controls.blockPublicNetwork({ targets: ["compute_vm", "database", "internet_gateway"] }),
+    ).toEqual({
+      kind: "block_public_network",
+      targets: ["compute_vm", "database", "internet_gateway"],
+    });
+
+    expect(controls.restrictStaticCredentials()).toEqual({
+      kind: "restrict_static_credentials",
+      blockRootUsage: true,
+      blockLongLivedKeys: true,
+      blockStorageSharedKeys: true,
+    });
+    expect(controls.restrictStaticCredentials({ blockStorageSharedKeys: false })).toEqual({
+      kind: "restrict_static_credentials",
+      blockRootUsage: true,
+      blockLongLivedKeys: true,
+      blockStorageSharedKeys: false,
+    });
+
+    expect(controls.restrictServices({ deniedServices: ["rds", "sagemaker"] })).toEqual({
+      kind: "restrict_services",
+      deniedServices: ["rds", "sagemaker"],
+      allowedServices: [],
+    });
+    expect(controls.restrictServices({ allowedServices: ["s3", "ec2"] })).toEqual({
+      kind: "restrict_services",
+      deniedServices: [],
+      allowedServices: ["s3", "ec2"],
+    });
+
+    expect(controls.enforceDataPerimeter()).toEqual({
+      kind: "enforce_data_perimeter",
+      allowedOrgIds: [],
+      allowedDomains: [],
+      services: [],
+      requireSecureTransport: true,
+    });
+    expect(
+      controls.enforceDataPerimeter({
+        allowedOrgIds: ["o-org1234567"],
+        allowedDomains: ["C03abc123"],
+        services: ["s3", "kms"],
+        requireSecureTransport: false,
+      }),
+    ).toEqual({
+      kind: "enforce_data_perimeter",
+      allowedOrgIds: ["o-org1234567"],
+      allowedDomains: ["C03abc123"],
+      services: ["s3", "kms"],
+      requireSecureTransport: false,
+    });
+
+    // Builders copy caller arrays rather than aliasing them.
+    const targets: ("compute_vm" | "database")[] = ["compute_vm"];
+    const network = controls.blockPublicNetwork({ targets });
+    targets.push("database");
+    expect(network.targets).toEqual(["compute_vm"]);
+  });
+
   it("builds all 5 provider-native escape hatches cleanly", () => {
     const scp = escapeHatch.awsScp({
       statements: [
@@ -722,6 +803,36 @@ describe("@polyscript/dsl", () => {
             targets: ["cloud_trail", "activity_log", "audit_log_sink", "org_membership"],
           }),
         )
+        .sourceSpan(null),
+
+      policy("require-tls")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.requireTlsInTransit({ services: ["object_storage", "database"], minTlsVersion: "1.2" }))
+        .sourceSpan(null),
+
+      policy("block-public-network")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.blockPublicNetwork({ targets: ["compute_vm", "internet_gateway"] }))
+        .sourceSpan(null),
+
+      policy("restrict-static-credentials")
+        .in(org.scopes.root)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.restrictStaticCredentials({ blockStorageSharedKeys: false }))
+        .sourceSpan(null),
+
+      policy("restrict-services")
+        .in(org.scopes.prod)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.restrictServices({ deniedServices: ["rds"] }))
+        .sourceSpan(null),
+
+      policy("enforce-data-perimeter")
+        .in(org.scopes.root)
+        .clouds("aws", "azure", "gcp")
+        .prevent(controls.enforceDataPerimeter({ allowedOrgIds: ["o-org1234567"], allowedDomains: ["C03abc123"] }))
         .sourceSpan(null),
 
       policy("native-escape-hatches")

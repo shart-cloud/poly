@@ -116,6 +116,54 @@ function compileTimeTypeChecks(): void {
     targets: ["syslog"],
   });
 
+  // 7b. v0.2 controls: invalid enum values, versions, and shapes rejected
+  void controls.requireTlsInTransit({ services: ["object_storage"], minTlsVersion: "1.3", enforceRcp: true });
+  void controls.blockPublicNetwork({ targets: ["compute_vm", "database", "internet_gateway"] });
+  void controls.restrictStaticCredentials();
+  void controls.restrictServices({ deniedServices: ["rds"] });
+  void controls.restrictServices({ allowedServices: ["s3"] });
+  void controls.enforceDataPerimeter({ allowedOrgIds: ["o-org1234567"], allowedDomains: ["C03abc123"] });
+
+  controls.requireTlsInTransit({
+    // @ts-expect-error "smtp" is not a valid TlsService
+    services: ["smtp"],
+  });
+
+  controls.requireTlsInTransit({
+    services: ["object_storage"],
+    // @ts-expect-error "1.0" is not a supported MinTlsVersion
+    minTlsVersion: "1.0",
+  });
+
+  // @ts-expect-error `services` is required
+  controls.requireTlsInTransit({ minTlsVersion: "1.2" });
+
+  controls.blockPublicNetwork({
+    // @ts-expect-error "load_balancer" is not a valid PublicNetworkTarget
+    targets: ["load_balancer"],
+  });
+
+  controls.restrictStaticCredentials({
+    // @ts-expect-error `blockRootUsage` must be a boolean
+    blockRootUsage: "yes",
+  });
+
+  // @ts-expect-error deniedServices and allowedServices are mutually exclusive
+  controls.restrictServices({ deniedServices: ["rds"], allowedServices: ["s3"] });
+
+  // @ts-expect-error one of deniedServices / allowedServices is required
+  controls.restrictServices({});
+
+  controls.enforceDataPerimeter({
+    // @ts-expect-error allowedOrgIds must be a string array
+    allowedOrgIds: "o-org1234567",
+  });
+
+  controls.enforceDataPerimeter({
+    // @ts-expect-error unknown option is rejected
+    allowedTenants: ["contoso"],
+  });
+
   // 8. Raw strings are rejected by .exempt(...): scopes need a ScopeHandle, principals need { principal }
   // @ts-expect-error raw scope name string is not a ScopeHandle or PrincipalTarget
   policy("bad-raw-exempt-scope").exempt("sandbox", {

@@ -11,6 +11,7 @@ pub mod lowering;
 pub mod packing;
 pub mod regions;
 pub mod schema_gate;
+pub mod services;
 pub mod time;
 pub mod validate;
 pub mod waivers;
@@ -24,6 +25,7 @@ pub use capability::{HonestyPlan, LoweringItem, intent_fidelity};
 pub use polyscript_ir::{POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION};
 pub use regions::{RegionMapping, resolve_region, resolve_regions_for_cloud};
 pub use schema_gate::validate_bundle_against_schemas;
+pub use services::{ServiceMapping, resolve_services_for_cloud};
 pub use time::UtcTimestamp;
 
 /// Options controlling deterministic compilation passes.

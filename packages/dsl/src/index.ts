@@ -7,16 +7,27 @@ export type * from "./generated/policy-spec.ts";
 export { canonicalizeJson, serializePolicySet, type SerializeOptions } from "./canonical.ts";
 export {
   controls,
+  type BlockPublicNetworkIntent,
+  type BlockPublicNetworkOptions,
   type BlockPublicStorageIntent,
   type BlockPublicStorageOptions,
+  type EnforceDataPerimeterIntent,
+  type EnforceDataPerimeterOptions,
+  type MinTlsVersion,
   type ProtectAuditLoggingIntent,
   type ProtectAuditLoggingOptions,
   type RequireCmkEncryptionIntent,
   type RequireCmkEncryptionOptions,
   type RequireTagsOnCreateIntent,
   type RequireTagsOnCreateOptions,
+  type RequireTlsInTransitIntent,
+  type RequireTlsInTransitOptions,
   type RestrictRegionsIntent,
   type RestrictRegionsOptions,
+  type RestrictServicesIntent,
+  type RestrictServicesOptions,
+  type RestrictStaticCredentialsIntent,
+  type RestrictStaticCredentialsOptions,
   type TagConstraintInput,
 } from "./controls.ts";
 export {

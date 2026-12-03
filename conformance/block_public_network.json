@@ -1,0 +1,313 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "block_public_network",
+  "vectors": [
+    {
+      "id": "aws-deny-create-internet-gateway",
+      "description": "Deny ec2:CreateInternetGateway in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:CreateInternetGateway",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-attach-internet-gateway",
+      "description": "Deny ec2:AttachInternetGateway in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:AttachInternetGateway",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:internet-gateway/igw-0abc",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-associate-elastic-ip",
+      "description": "Deny ec2:AssociateAddress (public Elastic IP association) in prod",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:AssociateAddress",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:elastic-ip/eipalloc-0abc",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-create-igw",
+      "description": "Allow OrgBreakGlass role to create an Internet Gateway during incident response",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "ec2:CreateInternetGateway",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-describe-instances",
+      "description": "Allow read-only ec2:DescribeInstances (no public exposure)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:DescribeInstances",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow ec2:CreateInternetGateway in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:CreateInternetGateway",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny ec2:CreateInternetGateway in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:CreateInternetGateway",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-deny-nic-with-public-ip",
+      "description": "Deny network interface with an ipConfiguration publicIpAddress.id (built-in NetworkPublicIPNic_Deny)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Network/networkInterfaces",
+        "location": "eastus",
+        "properties": {
+          "ipConfigurations": [
+            {
+              "name": "ipconfig1",
+              "publicIpAddress": {
+                "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/prod/providers/Microsoft.Network/publicIPAddresses/vm-pip"
+              }
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-nic-private-only",
+      "description": "Allow network interface with only a private IP configuration",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Network/networkInterfaces",
+        "location": "eastus",
+        "properties": {
+          "ipConfigurations": [
+            {
+              "name": "ipconfig1",
+              "privateIpAddress": "10.0.0.4"
+            }
+          ]
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-deny-vm-with-external-ip",
+      "description": "Deny Compute Engine VM with an external IP accessConfig (compute.vmExternalIpAccess)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-vm",
+          "networkInterfaces": [
+            {
+              "network": "global/networks/prod",
+              "accessConfigs": [
+                {
+                  "type": "ONE_TO_ONE_NAT",
+                  "name": "External NAT"
+                }
+              ]
+            }
+          ]
+        },
+        "location": "us-east1-b"
+      }
+    },
+    {
+      "id": "gcp-allow-vm-private-only",
+      "description": "Allow Compute Engine VM without external IP accessConfigs",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-vm-private",
+          "networkInterfaces": [
+            {
+              "network": "global/networks/prod",
+              "accessConfigs": []
+            }
+          ]
+        },
+        "location": "us-east1-b"
+      }
+    },
+    {
+      "id": "gcp-deny-cloud-sql-public-ip",
+      "description": "Deny Cloud SQL instance with settings.ipConfiguration.ipv4Enabled=true (sql.restrictPublicIp)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "sqladmin.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-sql-public",
+          "region": "us-east1",
+          "settings": {
+            "ipConfiguration": {
+              "ipv4Enabled": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-cloud-sql-private-ip",
+      "description": "Allow Cloud SQL instance with ipv4Enabled=false (private IP only)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "sqladmin.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-sql-private",
+          "region": "us-east1",
+          "settings": {
+            "ipConfiguration": {
+              "ipv4Enabled": false,
+              "privateNetwork": "projects/prod-net/global/networks/prod"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

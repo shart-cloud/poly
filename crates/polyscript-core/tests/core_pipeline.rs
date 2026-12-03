@@ -14,8 +14,9 @@ use polyscript_ir::{
     DiagnosticSeverity, EncryptionScope, EnforcementMode, Fidelity, GcpActionType, GcpBundle,
     GcpCustomConstraint, GcpOrgPolicy, GcpOrgPolicyRule, GcpTarget, GcpTargetKind, Lockfile,
     OrgGraph, POLICY_BUNDLE_VERSION, POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyBundle,
-    PolicyDefinition, PolicyMetadata, PolicySpec, SCHEMA_PACK_VERSION, SchemaPack, ScopeNode,
-    StorageType, TagConstraint, UnsupportedPolicyBehavior, Waiver,
+    PolicyDefinition, PolicyMetadata, PolicySpec, PublicNetworkTarget, SCHEMA_PACK_VERSION,
+    SchemaPack, ScopeNode, StorageType, TagConstraint, TlsService, UnsupportedPolicyBehavior,
+    Waiver,
 };
 use serde_json::json;
 
@@ -797,4 +798,255 @@ fn compiled_golden_5_bundles_pass_all_62_multi_cloud_conformance_vectors() {
 
     assert_eq!(total, 64);
     assert_eq!(passed, 64);
+}
+
+// ---------------------------------------------------------------------------
+// v0.2 preventive controls: validation + capability matrix (Wave 2A)
+// ---------------------------------------------------------------------------
+
+fn tls(services: Vec<TlsService>, min: Option<&str>) -> ControlIntent {
+    ControlIntent::RequireTlsInTransit {
+        services,
+        min_tls_version: min.map(str::to_owned),
+        enforce_rcp: false,
+    }
+}
+
+fn perimeter(org_ids: &[&str], domains: &[&str]) -> ControlIntent {
+    ControlIntent::EnforceDataPerimeter {
+        allowed_org_ids: org_ids.iter().map(|s| (*s).to_owned()).collect(),
+        allowed_domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+        services: vec![],
+        require_secure_transport: true,
+    }
+}
+
+#[test]
+fn v0_2_controls_reject_structurally_invalid_parameters() {
+    let cases: Vec<(ControlIntent, &str)> = vec![
+        (tls(vec![], None), "lists no services"),
+        (
+            tls(vec![TlsService::ObjectStorage], Some("1.1")),
+            "unsupported `minTlsVersion` `1.1`",
+        ),
+        (
+            ControlIntent::BlockPublicNetwork { targets: vec![] },
+            "block_public_network lists no targets",
+        ),
+        (
+            ControlIntent::RestrictStaticCredentials {
+                block_root_usage: false,
+                block_long_lived_keys: false,
+                block_storage_shared_keys: false,
+            },
+            "would enforce nothing",
+        ),
+        (
+            ControlIntent::RestrictServices {
+                denied_services: vec![],
+                allowed_services: vec![],
+            },
+            "neither `deniedServices` nor `allowedServices`",
+        ),
+        (
+            ControlIntent::RestrictServices {
+                denied_services: vec!["rds".to_owned()],
+                allowed_services: vec!["s3".to_owned()],
+            },
+            "sets both `deniedServices` and `allowedServices`",
+        ),
+        (
+            ControlIntent::RestrictServices {
+                denied_services: vec![" ".to_owned()],
+                allowed_services: vec![],
+            },
+            "empty service name",
+        ),
+        (
+            perimeter(&["org1234567"], &["C03abc123"]),
+            "is not a valid AWS Organizations ID",
+        ),
+        (
+            perimeter(&["o-org1234567"], &[]),
+            "targets GCP but lists no `allowedDomains`",
+        ),
+    ];
+    for (intent, needle) in cases {
+        let out = compile_spec(base_org(), vec![simple_policy("v02", intent.clone())]);
+        assert!(out.bundle.is_none(), "{intent:?} must not compile");
+        assert!(
+            has_invalid_spec(&out, needle),
+            "{intent:?}: expected E_INVALID_SPEC containing `{needle}`, got {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn enforce_data_perimeter_aws_org_id_resolution() {
+    let mut no_org_id = base_org();
+    no_org_id.aws_org_id = None;
+
+    // No allowedOrgIds and no org.awsOrgId -> E_INVALID_SPEC on AWS.
+    let missing = compile_spec(
+        no_org_id.clone(),
+        vec![simple_policy("dp", perimeter(&[], &["C03abc123"]))],
+    );
+    assert!(
+        has_invalid_spec(&missing, "lists no `allowedOrgIds`"),
+        "{:#?}",
+        missing.diagnostics
+    );
+
+    // org.awsOrgId fallback satisfies the AWS requirement.
+    let fallback = compile_spec(
+        base_org(),
+        vec![simple_policy("dp", perimeter(&[], &["C03abc123"]))],
+    );
+    assert!(
+        !has_invalid_spec(&fallback, "allowedOrgIds"),
+        "{:#?}",
+        fallback.diagnostics
+    );
+
+    // Explicit allowedOrgIds satisfy the AWS requirement without org.awsOrgId.
+    let explicit = compile_spec(
+        no_org_id.clone(),
+        vec![simple_policy(
+            "dp",
+            perimeter(&["o-org1234567"], &["C03abc123"]),
+        )],
+    );
+    assert!(
+        !has_invalid_spec(&explicit, "allowedOrgIds"),
+        "{:#?}",
+        explicit.diagnostics
+    );
+
+    // Non-AWS / non-GCP targets skip the cloud-specific requirements.
+    let mut azure_only = simple_policy("dp-az", perimeter(&[], &[]));
+    azure_only.clouds = vec![Cloud::Azure];
+    let az = compile_spec(no_org_id, vec![azure_only]);
+    assert!(
+        !az.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC),
+        "{:#?}",
+        az.diagnostics
+    );
+}
+
+#[test]
+fn v0_2_valid_parameters_pass_structural_validation() {
+    let intents = vec![
+        tls(vec![TlsService::ObjectStorage], Some("1.2")),
+        tls(vec![TlsService::Database], Some("1.3")),
+        ControlIntent::BlockPublicNetwork {
+            targets: vec![PublicNetworkTarget::ComputeVm],
+        },
+        ControlIntent::RestrictStaticCredentials {
+            block_root_usage: false,
+            block_long_lived_keys: true,
+            block_storage_shared_keys: false,
+        },
+        ControlIntent::RestrictServices {
+            denied_services: vec!["rds".to_owned()],
+            allowed_services: vec![],
+        },
+        ControlIntent::RestrictServices {
+            denied_services: vec![],
+            allowed_services: vec!["s3".to_owned()],
+        },
+        perimeter(&["o-org1234567"], &["C03abc123"]),
+    ];
+    for intent in intents {
+        let out = compile_spec(base_org(), vec![simple_policy("v02", intent.clone())]);
+        assert!(
+            !out.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC),
+            "{intent:?}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn v0_2_capability_matrix_classifies_every_cloud() {
+    use Fidelity::{PreventiveFull as Full, PreventivePartial as Partial, Unsupported};
+
+    let obj = tls(vec![TlsService::ObjectStorage], None);
+    let db = tls(vec![TlsService::Database], None);
+    let api = tls(vec![TlsService::Api], None);
+    assert_eq!(intent_fidelity(&obj, Cloud::Aws).0, Full);
+    assert_eq!(intent_fidelity(&db, Cloud::Aws).0, Partial);
+    assert_eq!(intent_fidelity(&obj, Cloud::Azure).0, Full);
+    assert_eq!(intent_fidelity(&api, Cloud::Azure).0, Partial);
+    assert_eq!(intent_fidelity(&db, Cloud::Gcp).0, Partial);
+    assert_eq!(intent_fidelity(&obj, Cloud::Gcp).0, Unsupported);
+    assert_eq!(intent_fidelity(&api, Cloud::Gcp).0, Unsupported);
+
+    let network_all = ControlIntent::BlockPublicNetwork {
+        targets: vec![
+            PublicNetworkTarget::ComputeVm,
+            PublicNetworkTarget::Database,
+            PublicNetworkTarget::InternetGateway,
+        ],
+    };
+    let network_vm = ControlIntent::BlockPublicNetwork {
+        targets: vec![PublicNetworkTarget::ComputeVm],
+    };
+    let network_db = ControlIntent::BlockPublicNetwork {
+        targets: vec![PublicNetworkTarget::Database],
+    };
+    let network_igw = ControlIntent::BlockPublicNetwork {
+        targets: vec![PublicNetworkTarget::InternetGateway],
+    };
+    let creds = ControlIntent::RestrictStaticCredentials {
+        block_root_usage: true,
+        block_long_lived_keys: true,
+        block_storage_shared_keys: true,
+    };
+    let creds_root_only = ControlIntent::RestrictStaticCredentials {
+        block_root_usage: true,
+        block_long_lived_keys: false,
+        block_storage_shared_keys: false,
+    };
+    let creds_shared_only = ControlIntent::RestrictStaticCredentials {
+        block_root_usage: false,
+        block_long_lived_keys: false,
+        block_storage_shared_keys: true,
+    };
+    let services = ControlIntent::RestrictServices {
+        denied_services: vec!["rds".to_owned()],
+        allowed_services: vec![],
+    };
+    let dp = perimeter(&["o-org1234567"], &["C03abc123"]);
+    let expected = [
+        (&network_all, [Partial, Partial, Partial]),
+        (&network_vm, [Partial, Full, Full]),
+        (&network_db, [Unsupported, Unsupported, Full]),
+        (&network_igw, [Partial, Unsupported, Unsupported]),
+        (&creds, [Full, Partial, Full]),
+        (&creds_root_only, [Full, Unsupported, Unsupported]),
+        (&creds_shared_only, [Unsupported, Full, Unsupported]),
+        (&services, [Full, Full, Full]),
+        (&dp, [Full, Partial, Full]),
+    ];
+    for (intent, fidelities) in expected {
+        for (cloud, want) in [Cloud::Aws, Cloud::Azure, Cloud::Gcp]
+            .into_iter()
+            .zip(fidelities)
+        {
+            let (got, rationale) = intent_fidelity(intent, cloud);
+            assert_eq!(got, want, "{} on {}", intent.slug(), cloud.as_str());
+            assert_eq!(
+                rationale.is_some(),
+                want != Full,
+                "{} on {}: non-full fidelity must carry a rationale",
+                intent.slug(),
+                cloud.as_str()
+            );
+        }
+    }
 }

@@ -151,7 +151,7 @@
       "additionalProperties": false
     },
     "ControlIntent": {
-      "description": "Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1).",
+      "description": "Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1, +5 in v0.2).",
       "oneOf": [
         {
           "description": "Restrict cloud resource creation/API calls to approved regions/locations.",
@@ -284,6 +284,166 @@
               "type": "array",
               "items": {
                 "$ref": "#/definitions/AuditTarget"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Require encrypted transport (TLS) for data-plane access to targeted services.",
+          "type": "object",
+          "required": [
+            "kind",
+            "services"
+          ],
+          "properties": {
+            "enforceRcp": {
+              "description": "AWS only: additionally emit an RCP denying non-TLS access on RCP-supported services.",
+              "default": false,
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "require_tls_in_transit"
+              ]
+            },
+            "minTlsVersion": {
+              "description": "Minimum TLS protocol version (`\"1.2\"` or `\"1.3\"`); omitted means provider default floor.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "services": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/TlsService"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Prevent workloads from acquiring public internet-facing network endpoints.",
+          "type": "object",
+          "required": [
+            "kind",
+            "targets"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "block_public_network"
+              ]
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PublicNetworkTarget"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Prevent creation/use of long-lived static credentials (root usage, access keys, shared keys).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "blockLongLivedKeys": {
+              "default": true,
+              "type": "boolean"
+            },
+            "blockRootUsage": {
+              "default": true,
+              "type": "boolean"
+            },
+            "blockStorageSharedKeys": {
+              "default": true,
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "restrict_static_credentials"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Deny-list or allow-list cloud services (mutually exclusive).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "allowedServices": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "deniedServices": {
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "restrict_services"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Enforce an identity/data perimeter: only principals from approved orgs/domains may access data.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "allowedDomains": {
+              "description": "GCP `iam.allowedPolicyMemberDomains` values (Cloud Identity customer IDs, e.g. `C0xxxxxxx`).",
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowedOrgIds": {
+              "description": "AWS Organizations IDs (`o-...`) trusted by the perimeter (defaults to `org.awsOrgId`).",
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "enforce_data_perimeter"
+              ]
+            },
+            "requireSecureTransport": {
+              "default": true,
+              "type": "boolean"
+            },
+            "services": {
+              "description": "Optional service filter (provider service prefixes, e.g. `s3`, `kms`); empty means all supported.",
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             }
           },
@@ -655,6 +815,32 @@
       },
       "additionalProperties": false
     },
+    "PublicNetworkTarget": {
+      "description": "Network exposure targets blocked by `block_public_network`.",
+      "oneOf": [
+        {
+          "description": "Public IPs attached to virtual machines / NICs.",
+          "type": "string",
+          "enum": [
+            "compute_vm"
+          ]
+        },
+        {
+          "description": "Public endpoints on managed databases.",
+          "type": "string",
+          "enum": [
+            "database"
+          ]
+        },
+        {
+          "description": "Internet gateways and elastic/public IP associations.",
+          "type": "string",
+          "enum": [
+            "internet_gateway"
+          ]
+        }
+      ]
+    },
     "ScopeNode": {
       "description": "One node in the logical `OrgGraph` mapped onto concrete cloud targets.",
       "type": "object",
@@ -725,6 +911,32 @@
         }
       },
       "additionalProperties": false
+    },
+    "TlsService": {
+      "description": "Service planes targeted by `require_tls_in_transit`.",
+      "oneOf": [
+        {
+          "description": "Object storage data plane (S3, Azure Storage Accounts, GCS).",
+          "type": "string",
+          "enum": [
+            "object_storage"
+          ]
+        },
+        {
+          "description": "Managed relational databases (RDS, Azure SQL, Cloud SQL).",
+          "type": "string",
+          "enum": [
+            "database"
+          ]
+        },
+        {
+          "description": "Generic control/data-plane API endpoints.",
+          "type": "string",
+          "enum": [
+            "api"
+          ]
+        }
+      ]
     },
     "UnsupportedPolicyBehavior": {
       "description": "How the compiler responds when a cloud cannot enforce a control preventively (`unsupported`).",

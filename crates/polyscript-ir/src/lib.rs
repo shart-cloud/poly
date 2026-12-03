@@ -21,7 +21,7 @@ pub use bundle::{
 };
 pub use common::{
     AuditTarget, Cloud, EncryptionScope, EnforcementMode, GcpActionType, PartialPolicyBehavior,
-    SourceSpan, StorageType, UnsupportedPolicyBehavior,
+    PublicNetworkTarget, SourceSpan, StorageType, TlsService, UnsupportedPolicyBehavior,
 };
 pub use conformance::{
     CONFORMANCE_SUITE_VERSION, ConformanceSuite, ConformanceVector, ExpectedDecision, SimInput,

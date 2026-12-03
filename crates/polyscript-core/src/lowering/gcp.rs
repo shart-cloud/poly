@@ -361,6 +361,15 @@ fn lower_policy(
             }
             lower_templates(ctx, pol, scope, &[&PROTECT_AUDIT_LOG_SINK])
         }
+        // v0.2 Wave 2A placeholders: Wave 2B implements GCP lowering. Fail closed (ADR 0004).
+        ControlIntent::RequireTlsInTransit { .. }
+        | ControlIntent::BlockPublicNetwork { .. }
+        | ControlIntent::RestrictStaticCredentials { .. }
+        | ControlIntent::RestrictServices { .. }
+        | ControlIntent::EnforceDataPerimeter { .. } => Err(unsupported(
+            &pol.id,
+            "GCP lowering for this v0.2 control is not implemented yet; use a `gcp_org_policy` / `gcp_cel` escape hatch",
+        )),
     }
 }
 

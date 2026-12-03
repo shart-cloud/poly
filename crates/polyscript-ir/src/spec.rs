@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::common::{
     AuditTarget, Cloud, EncryptionScope, EnforcementMode, GcpActionType, PartialPolicyBehavior,
-    SourceSpan, StorageType, UnsupportedPolicyBehavior,
+    PublicNetworkTarget, SourceSpan, StorageType, TlsService, UnsupportedPolicyBehavior,
 };
 
 /// Schema version for `PolicySpec`.
@@ -169,7 +169,7 @@ pub struct TagConstraint {
     pub allowed_values: Option<Vec<String>>,
 }
 
-/// Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1).
+/// Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1, +5 in v0.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlIntent {
@@ -203,6 +203,53 @@ pub enum ControlIntent {
     /// Prevent disabling or tampering with org audit logging and governance trails.
     #[serde(rename_all = "camelCase")]
     ProtectAuditLogging { targets: Vec<AuditTarget> },
+    /// Require encrypted transport (TLS) for data-plane access to targeted services.
+    #[serde(rename_all = "camelCase")]
+    RequireTlsInTransit {
+        services: Vec<TlsService>,
+        /// Minimum TLS protocol version (`"1.2"` or `"1.3"`); omitted means provider default floor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_tls_version: Option<String>,
+        /// AWS only: additionally emit an RCP denying non-TLS access on RCP-supported services.
+        #[serde(default)]
+        enforce_rcp: bool,
+    },
+    /// Prevent workloads from acquiring public internet-facing network endpoints.
+    #[serde(rename_all = "camelCase")]
+    BlockPublicNetwork { targets: Vec<PublicNetworkTarget> },
+    /// Prevent creation/use of long-lived static credentials (root usage, access keys, shared keys).
+    #[serde(rename_all = "camelCase")]
+    RestrictStaticCredentials {
+        #[serde(default = "default_true")]
+        block_root_usage: bool,
+        #[serde(default = "default_true")]
+        block_long_lived_keys: bool,
+        #[serde(default = "default_true")]
+        block_storage_shared_keys: bool,
+    },
+    /// Deny-list or allow-list cloud services (mutually exclusive).
+    #[serde(rename_all = "camelCase")]
+    RestrictServices {
+        #[serde(default)]
+        denied_services: Vec<String>,
+        #[serde(default)]
+        allowed_services: Vec<String>,
+    },
+    /// Enforce an identity/data perimeter: only principals from approved orgs/domains may access data.
+    #[serde(rename_all = "camelCase")]
+    EnforceDataPerimeter {
+        /// AWS Organizations IDs (`o-...`) trusted by the perimeter (defaults to `org.awsOrgId`).
+        #[serde(default)]
+        allowed_org_ids: Vec<String>,
+        /// GCP `iam.allowedPolicyMemberDomains` values (Cloud Identity customer IDs, e.g. `C0xxxxxxx`).
+        #[serde(default)]
+        allowed_domains: Vec<String>,
+        /// Optional service filter (provider service prefixes, e.g. `s3`, `kms`); empty means all supported.
+        #[serde(default)]
+        services: Vec<String>,
+        #[serde(default = "default_true")]
+        require_secure_transport: bool,
+    },
 }
 
 const fn default_true() -> bool {
@@ -218,16 +265,26 @@ impl ControlIntent {
             Self::RequireTagsOnCreate { .. } => "require_tags_on_create",
             Self::RequireCmkEncryption { .. } => "require_cmk_encryption",
             Self::ProtectAuditLogging { .. } => "protect_audit_logging",
+            Self::RequireTlsInTransit { .. } => "require_tls_in_transit",
+            Self::BlockPublicNetwork { .. } => "block_public_network",
+            Self::RestrictStaticCredentials { .. } => "restrict_static_credentials",
+            Self::RestrictServices { .. } => "restrict_services",
+            Self::EnforceDataPerimeter { .. } => "enforce_data_perimeter",
         }
     }
 
-    /// All canonical Golden 5 control slugs (used by architecture guardrails).
+    /// All canonical control slugs (Golden 5 + v0.2 preventive controls; used by architecture guardrails).
     pub const ALL_SLUGS: &'static [&'static str] = &[
         "restrict_regions",
         "block_public_storage",
         "require_tags_on_create",
         "require_cmk_encryption",
         "protect_audit_logging",
+        "require_tls_in_transit",
+        "block_public_network",
+        "restrict_static_credentials",
+        "restrict_services",
+        "enforce_data_perimeter",
     ];
 }
 

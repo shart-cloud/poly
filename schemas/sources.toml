@@ -41,6 +41,10 @@ storage_cmk_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountC
 require_tag_deny = "built-in-policies/policyDefinitions/Tags/RequireTag_Deny.json"
 require_tag_and_value_deny = "built-in-policies/policyDefinitions/Tags/RequireTagAndValue_Deny.json"
 activity_log_administrative_audit = "built-in-policies/policyDefinitions/Monitoring/ActivityLog_AdministrativeOperations_Audit.json"
+network_public_ip_nic_deny = "built-in-policies/policyDefinitions/Network/NetworkPublicIPNic_Deny.json"
+storage_allow_shared_key_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountAllowSharedKeyAccess_Audit.json"
+storage_min_tls_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountMinimumTLSVersion_Audit.json"
+storage_https_only_audit = "built-in-policies/policyDefinitions/Storage/Storage_AuditForHTTPSEnabled_Audit.json"
 
 [gcp.org_policy]
 description = "GCP Organization Policy managed constraints and Custom Org Policy supported resource schemas"

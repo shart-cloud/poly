@@ -66,7 +66,7 @@ export interface CloudTargets {
 }
 
 /**
- * Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1).
+ * Strongly typed, cloud-agnostic semantic preventive control primitives (Golden 5 in v0.1, +5 in v0.2).
  */
 export type ControlIntent = ({
   exemptGlobalServices?: boolean | undefined;
@@ -87,6 +87,44 @@ export type ControlIntent = ({
 }) | ({
   kind: "protect_audit_logging";
   targets: Array<AuditTarget>;
+}) | ({
+  /**
+   * AWS only: additionally emit an RCP denying non-TLS access on RCP-supported services.
+   */
+  enforceRcp?: boolean | undefined;
+  kind: "require_tls_in_transit";
+  /**
+   * Minimum TLS protocol version (`"1.2"` or `"1.3"`); omitted means provider default floor.
+   */
+  minTlsVersion?: string | null | undefined;
+  services: Array<TlsService>;
+}) | ({
+  kind: "block_public_network";
+  targets: Array<PublicNetworkTarget>;
+}) | ({
+  blockLongLivedKeys?: boolean | undefined;
+  blockRootUsage?: boolean | undefined;
+  blockStorageSharedKeys?: boolean | undefined;
+  kind: "restrict_static_credentials";
+}) | ({
+  allowedServices?: Array<string> | undefined;
+  deniedServices?: Array<string> | undefined;
+  kind: "restrict_services";
+}) | ({
+  /**
+   * GCP `iam.allowedPolicyMemberDomains` values (Cloud Identity customer IDs, e.g. `C0xxxxxxx`).
+   */
+  allowedDomains?: Array<string> | undefined;
+  /**
+   * AWS Organizations IDs (`o-...`) trusted by the perimeter (defaults to `org.awsOrgId`).
+   */
+  allowedOrgIds?: Array<string> | undefined;
+  kind: "enforce_data_perimeter";
+  requireSecureTransport?: boolean | undefined;
+  /**
+   * Optional service filter (provider service prefixes, e.g. `s3`, `kms`); empty means all supported.
+   */
+  services?: Array<string> | undefined;
 });
 
 /**
@@ -201,6 +239,11 @@ export interface PolicyMetadata {
 }
 
 /**
+ * Network exposure targets blocked by `block_public_network`.
+ */
+export type PublicNetworkTarget = ("compute_vm") | ("database") | ("internet_gateway");
+
+/**
  * One node in the logical `OrgGraph` mapped onto concrete cloud targets.
  */
 export interface ScopeNode {
@@ -231,6 +274,11 @@ export interface TagConstraint {
    */
   allowedValues?: Array<string> | null | undefined;
 }
+
+/**
+ * Service planes targeted by `require_tls_in_transit`.
+ */
+export type TlsService = ("object_storage") | ("database") | ("api");
 
 /**
  * How the compiler responds when a cloud cannot enforce a control preventively (`unsupported`).

@@ -553,6 +553,13 @@ fn lower_policy(
             kms_key_pattern,
         } => lower_require_cmk(policy, scopes, kms_key_pattern.as_deref(), warnings),
         ControlIntent::ProtectAuditLogging { targets } => lower_protect_audit_logging(targets),
+        // v0.2 Wave 2A placeholders: Wave 2B implements AWS lowering. Until then these lower
+        // to no statements and hit the fail-closed `E_UNSUPPORTED_CONTROL` guard below.
+        ControlIntent::RequireTlsInTransit { .. }
+        | ControlIntent::BlockPublicNetwork { .. }
+        | ControlIntent::RestrictStaticCredentials { .. }
+        | ControlIntent::RestrictServices { .. }
+        | ControlIntent::EnforceDataPerimeter { .. } => PolicyStatements::default(),
     };
 
     // Fail closed (ADR 0004): an approved AWS item must never lower to nothing.

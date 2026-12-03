@@ -100,6 +100,34 @@ pub enum AuditTarget {
     OrgMembership,
 }
 
+/// Service planes targeted by `require_tls_in_transit`.
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsService {
+    /// Object storage data plane (S3, Azure Storage Accounts, GCS).
+    ObjectStorage,
+    /// Managed relational databases (RDS, Azure SQL, Cloud SQL).
+    Database,
+    /// Generic control/data-plane API endpoints.
+    Api,
+}
+
+/// Network exposure targets blocked by `block_public_network`.
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicNetworkTarget {
+    /// Public IPs attached to virtual machines / NICs.
+    ComputeVm,
+    /// Public endpoints on managed databases.
+    Database,
+    /// Internet gateways and elastic/public IP associations.
+    InternetGateway,
+}
+
 /// GCP Custom Org Policy enforcement action.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

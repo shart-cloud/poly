@@ -1,0 +1,299 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "require_tls_in_transit",
+  "vectors": [
+    {
+      "id": "aws-deny-s3-get-without-tls",
+      "description": "Deny S3 GetObject over plaintext HTTP (aws:SecureTransport=false)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:SecureTransport": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-s3-get-with-tls",
+      "description": "Allow S3 GetObject over TLS (aws:SecureTransport=true, s3:TlsVersion=1.2)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:SecureTransport": true,
+          "s3:TlsVersion": 1.2,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-s3-put-with-legacy-tls-1-0",
+      "description": "Deny S3 PutObject negotiated with TLS 1.0 (s3:TlsVersion below minTlsVersion 1.2)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:PutObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/upload.json",
+        "context": {
+          "aws:SecureTransport": true,
+          "s3:TlsVersion": 1.0,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-plaintext",
+      "description": "Allow OrgBreakGlass role over plaintext HTTP during incident response",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:SecureTransport": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-rcp-deny-external-plaintext-s3",
+      "description": "Deny plaintext S3 GetObject at the resource side via RCP (enforceRcp)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:SecureTransport": false,
+          "aws:PrincipalOrgID": "o-org1234567",
+          "aws:PrincipalIsAWSService": false
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
+      "id": "aws-rcp-allow-tls-s3",
+      "description": "Allow TLS S3 GetObject at the resource side via RCP (enforceRcp)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::prod-data-bucket/report.json",
+        "context": {
+          "aws:SecureTransport": true,
+          "aws:PrincipalOrgID": "o-org1234567",
+          "aws:PrincipalIsAWSService": false
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow plaintext S3 GetObject in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::sandbox-demo-site/index.html",
+        "context": {
+          "aws:SecureTransport": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny plaintext S3 GetObject in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "s3:GetObject",
+        "resource": "arn:aws:s3:::sandbox-demo-site/index.html",
+        "context": {
+          "aws:SecureTransport": false,
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-deny-storage-account-http-allowed",
+      "description": "Deny Storage Account with supportsHttpsTrafficOnly=false",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "supportsHttpsTrafficOnly": false,
+          "minimumTlsVersion": "TLS1_2"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-storage-account-tls-1-0",
+      "description": "Deny Storage Account with minimumTlsVersion TLS1_0 (below 1.2)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "supportsHttpsTrafficOnly": true,
+          "minimumTlsVersion": "TLS1_0"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-storage-account-https-tls-1-2",
+      "description": "Allow Storage Account with supportsHttpsTrafficOnly=true and minimumTlsVersion TLS1_2",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "supportsHttpsTrafficOnly": true,
+          "minimumTlsVersion": "TLS1_2"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-deny-cloud-sql-without-require-ssl",
+      "description": "Deny Cloud SQL instance with settings.ipConfiguration.requireSsl=false via Custom Org Policy CEL",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "sqladmin.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-sql",
+          "region": "us-east1",
+          "settings": {
+            "ipConfiguration": {
+              "requireSsl": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-cloud-sql-with-require-ssl",
+      "description": "Allow Cloud SQL instance with settings.ipConfiguration.requireSsl=true",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "sqladmin.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-sql-tls",
+          "region": "us-east1",
+          "settings": {
+            "ipConfiguration": {
+              "requireSsl": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}
