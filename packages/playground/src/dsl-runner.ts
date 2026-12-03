@@ -2,9 +2,9 @@
  * In-browser evaluator for the `@poly/dsl` TypeScript fluent DSL.
  *
  * Pipeline: `ts.transpileModule` (syntax-only, CommonJS output + source map) -> evaluate the
- * CommonJS body with a tiny `require` shim that resolves exactly one module,
- * `"@poly/dsl"`, to the real bundled DSL -> read the default export -> canonical
- * `PolicySpec`. Runs identically under `bun test` and in the browser bundle.
+ * CommonJS body with a tiny `require` shim that resolves exactly two modules,
+ * `"@poly/dsl"` and `"@poly/packs"`, to the real bundled packages -> read the default
+ * export -> canonical `PolicySpec`. Runs identically under `bun test` and in the browser bundle.
  *
  * The `require` shim isolates *module resolution* (no `node:fs`, no network modules); it is
  * not a security boundary. Code runs with the page's privileges, like any local playground.
@@ -14,9 +14,11 @@ import ts from "typescript";
 
 import * as dsl from "../../dsl/src/index.ts";
 import type { PolicySpec } from "../../dsl/src/index.ts";
+import * as packs from "../../packs/src/index.ts";
 import { SourceMapLookup } from "./source-map.ts";
 
 export const DSL_MODULE_ID = "@poly/dsl";
+export const PACKS_MODULE_ID = "@poly/packs";
 export const DEFAULT_FILE_NAME = "policies.ts";
 
 export type DslErrorPhase = "syntax" | "runtime" | "export";
@@ -49,13 +51,14 @@ export interface EvaluateOptions {
   readonly fileName?: string | undefined;
 }
 
-/** Thrown by the sandboxed `require` for anything other than `@poly/dsl`. */
+/** Thrown by the sandboxed `require` for anything other than `@poly/dsl` / `@poly/packs`. */
 export class SandboxRequireError extends Error {
   override readonly name = "SandboxRequireError";
 }
 
 const SANDBOX_MODULES: Readonly<Record<string, unknown>> = Object.freeze({
   [DSL_MODULE_ID]: dsl,
+  [PACKS_MODULE_ID]: packs,
 });
 
 function sandboxRequire(id: string): unknown {
@@ -64,8 +67,9 @@ function sandboxRequire(id: string): unknown {
   }
   throw new SandboxRequireError(
     `Cannot import ${JSON.stringify(id)}: the playground sandbox only provides ` +
-      `${JSON.stringify(DSL_MODULE_ID)} (import { defineOrg, definePolicySet, policy, controls, ` +
-      `escapeHatch, waiver } from "${DSL_MODULE_ID}").`,
+      `${JSON.stringify(DSL_MODULE_ID)} and ${JSON.stringify(PACKS_MODULE_ID)} ` +
+      `(import { defineOrg, definePolicySet, policy, controls, escapeHatch, waiver } from "${DSL_MODULE_ID}"; ` +
+      `import { finosCccBaseline, cisFoundationsBaseline, composePacks, withScopeWaiver } from "${PACKS_MODULE_ID}").`,
   );
 }
 

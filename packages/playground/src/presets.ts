@@ -2,8 +2,24 @@
  * Editable TypeScript DSL presets. Presets 01–05 reproduce the Golden 5 fixtures under
  * `tests/golden/*` (verified semantically by `dsl-runner.test.ts`) and pair each with its
  * conformance suite under `conformance/`. Preset 06 is intentionally broken so the compiler's
- * fail-closed diagnostics are visible (and fixable) live.
+ * fail-closed diagnostics are visible (and fixable) live. Presets 07–11 cover the five v0.2
+ * controls (each paired with its conformance suite), and preset 12 composes all ten controls
+ * from the `@poly/packs` FINOS CCC baseline (mirroring `tests/v02-controls/spec-finos-ccc-baseline.json`).
  */
+
+/** Every conformance suite the playground loads (one per control, `conformance/*.json`). */
+export const CONFORMANCE_SUITES = Object.freeze([
+  "restrict_regions.json",
+  "block_public_storage.json",
+  "require_tags_on_create.json",
+  "require_cmk_encryption.json",
+  "protect_audit_logging.json",
+  "require_tls_in_transit.json",
+  "block_public_network.json",
+  "restrict_static_credentials.json",
+  "restrict_services.json",
+  "enforce_data_perimeter.json",
+] as const);
 
 export interface Preset {
   readonly id: string;
@@ -294,6 +310,174 @@ export default definePolicySet({
 });
 `;
 
+/** Shared sandbox waiver block for the v0.2 presets (expires after the reference clock). */
+function sandboxWaiver(id: string, reason: string): string {
+  return [
+    "      .exempt(org.scopes.sandbox, {",
+    `        id: "${id}",`,
+    '        owner: "platform-security",',
+    `        reason: "${reason}",`,
+    '        until: "2027-06-01T00:00:00Z",',
+    "      }),",
+  ].join("\n");
+}
+
+const REQUIRE_TLS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.2 — AWS SCP on aws:SecureTransport / s3:TlsVersion plus an RCP (enforceRcp) so even
+// cross-account plaintext S3 access is denied; Azure Deny on HTTPS-only + minimum TLS for Storage
+// Accounts; GCP Custom Org Policy CEL on Cloud SQL requireSsl. Coverage is honest: database TLS is
+// partial on AWS/Azure (watch the W_PARTIAL_ENFORCEMENT warnings).
+export default definePolicySet({
+  org,
+  policies: [
+    policy("v02-require-tls-in-transit")
+      .description("Require TLS >= 1.2 in transit across object storage and databases.")
+      .metadata({ frameworks: ["FINOS-CCC-NET-01"], owner: "platform-security", tags: { tier: "v0.2" } })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .onPartial("allow_with_warning")
+      .prevent(
+        controls.requireTlsInTransit({
+          services: ["object_storage", "database"],
+          minTlsVersion: "1.2",
+          enforceRcp: true,
+        }),
+      )
+${sandboxWaiver("waive-sandbox-tls", "Legacy sandbox demo site migration")}
+  ],
+});
+`;
+
+const BLOCK_PUBLIC_NETWORK = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.2 — AWS SCP denying Internet Gateway create/attach and Elastic IP association; Azure
+// built-in "Network interfaces should not have public IPs"; GCP managed constraints
+// compute.vmExternalIpAccess + sql.restrictPublicIp. Each cloud covers a different subset of the
+// three targets, so every cloud is reported as partial rather than over-claimed.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("v02-block-public-network")
+      .description("Block public network exposure across VMs, databases, and IGWs.")
+      .metadata({ frameworks: ["FINOS-CCC-NET-02"], owner: "platform-security", tags: { tier: "v0.2" } })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .onPartial("allow_with_warning")
+      .prevent(controls.blockPublicNetwork({ targets: ["compute_vm", "database", "internet_gateway"] }))
+${sandboxWaiver("waive-sandbox-net", "Temporary sandbox egress lab")}
+  ],
+});
+`;
+
+const RESTRICT_STATIC_CREDENTIALS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.2 — AWS SCP denying root-user actions and iam:CreateAccessKey (break-glass excluded);
+// Azure Deny on Storage Account shared-key access; GCP iam.disableServiceAccountKeyCreation.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("v02-restrict-static-creds")
+      .description("Block root usage, long-lived keys, and storage shared keys.")
+      .metadata({ frameworks: ["FINOS-CCC-IAM-01"], owner: "platform-security", tags: { tier: "v0.2" } })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .prevent(
+        controls.restrictStaticCredentials({
+          blockRootUsage: true,
+          blockLongLivedKeys: true,
+          blockStorageSharedKeys: true,
+        }),
+      )
+${sandboxWaiver("waive-sandbox-creds", "Temporary sandbox migration key")}
+  ],
+});
+`;
+
+const RESTRICT_SERVICES = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.2 — one portable service name lowered to an AWS SCP (rds:*), an Azure "Not allowed resource
+// types" assignment (Microsoft.Sql/*, ...), and GCP gcp.restrictServiceUsage (sqladmin, ...).
+// deniedServices and allowedServices are mutually exclusive at the type level: try passing both.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("v02-restrict-services")
+      .description("Deny unapproved relational database services across clouds.")
+      .metadata({ frameworks: ["FINOS-CCC-SRV-01"], owner: "platform-security", tags: { tier: "v0.2" } })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .prevent(controls.restrictServices({ deniedServices: ["relational_database"] }))
+${sandboxWaiver("waive-sandbox-svc", "Sandbox DB prototyping")}
+  ],
+});
+`;
+
+const ENFORCE_DATA_PERIMETER = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.2 — AWS RCP: only principals from the org (aws:PrincipalOrgID, defaulting to awsOrgId above)
+// or AWS services may touch S3/KMS data, over TLS only; Azure Storage network perimeter (partial);
+// GCP iam.allowedPolicyMemberDomains restricted to the Cloud Identity customer ID below.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("v02-enforce-data-perimeter")
+      .description("Enforce organization identity and storage network data perimeter.")
+      .metadata({ frameworks: ["FINOS-CCC-PER-01"], owner: "platform-security", tags: { tier: "v0.2" } })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .onPartial("allow_with_warning")
+      .prevent(
+        controls.enforceDataPerimeter({
+          allowedDomains: ["C03abc123"],
+          requireSecureTransport: true,
+        }),
+      ),
+  ],
+});
+`;
+
+const FINOS_CCC_BASELINE = `import { defineOrg, definePolicySet } from "@poly/dsl";
+import { composePacks, finosCccBaseline, withScopeWaiver } from "@poly/packs";
+
+${orgBlock({ sandbox: true })}
+
+// All ten FINOS Common Cloud Controls as one reusable, typed pack: regions, public storage, tags,
+// CMK, audit logging, TLS, public network, static credentials, data perimeter, and services —
+// lowered to AWS SCPs + RCPs, an Azure Initiative, and GCP org policies + custom CEL constraints.
+// GCP has no create-time tag primitive, so the pack marks it onUnsupported("skip") and the
+// Coverage tab reports it as Skipped instead of silently pretending.
+const baseline = finosCccBaseline({
+  scope: org.scopes.root,
+  allowedDomains: ["C03abc123"], // GCP data perimeter (Cloud Identity customer ID)
+  deniedServices: ["relational_database"], // adds ccc-restrict-services: all 10 controls
+  minTlsVersion: "1.2",
+  owner: "platform-security",
+});
+
+export default definePolicySet({
+  org,
+  policies: composePacks(
+    // One time-bound sandbox waiver applied to every control in the pack.
+    withScopeWaiver(baseline, org.scopes.sandbox, {
+      owner: "platform-sec@example.com",
+      reason: "Sandbox lab environment for baseline exceptions",
+      until: "2027-06-01T00:00:00Z",
+    }),
+  ),
+});
+`;
+
 export const PRESETS: readonly Preset[] = Object.freeze([
   {
     id: "01-restrict-regions",
@@ -348,6 +532,60 @@ export const PRESETS: readonly Preset[] = Object.freeze([
     conformance: null,
     golden: null,
     source: FAIL_CLOSED_DEMO,
+  },
+  {
+    id: "07-require-tls-in-transit",
+    title: "07 · Require TLS in transit",
+    summary: "AWS SCP + RCP (aws:SecureTransport, s3:TlsVersion), Azure HTTPS-only/min TLS, GCP Cloud SQL requireSsl",
+    fileName: "policies/07-require-tls-in-transit.ts",
+    conformance: "require_tls_in_transit.json",
+    golden: null,
+    source: REQUIRE_TLS,
+  },
+  {
+    id: "08-block-public-network",
+    title: "08 · Block public network",
+    summary: "AWS IGW/EIP SCP, Azure NIC public-IP Deny, GCP vmExternalIpAccess + sql.restrictPublicIp",
+    fileName: "policies/08-block-public-network.ts",
+    conformance: "block_public_network.json",
+    golden: null,
+    source: BLOCK_PUBLIC_NETWORK,
+  },
+  {
+    id: "09-restrict-static-credentials",
+    title: "09 · Restrict static credentials",
+    summary: "AWS root + access-key SCP, Azure shared-key Deny, GCP disableServiceAccountKeyCreation",
+    fileName: "policies/09-restrict-static-credentials.ts",
+    conformance: "restrict_static_credentials.json",
+    golden: null,
+    source: RESTRICT_STATIC_CREDENTIALS,
+  },
+  {
+    id: "10-restrict-services",
+    title: "10 · Restrict services",
+    summary: "Portable service deny-list: AWS SCP, Azure not-allowed resource types, GCP restrictServiceUsage",
+    fileName: "policies/10-restrict-services.ts",
+    conformance: "restrict_services.json",
+    golden: null,
+    source: RESTRICT_SERVICES,
+  },
+  {
+    id: "11-enforce-data-perimeter",
+    title: "11 · Enforce data perimeter",
+    summary: "AWS org-identity RCP over TLS, Azure Storage network perimeter, GCP allowedPolicyMemberDomains",
+    fileName: "policies/11-enforce-data-perimeter.ts",
+    conformance: "enforce_data_perimeter.json",
+    golden: null,
+    source: ENFORCE_DATA_PERIMETER,
+  },
+  {
+    id: "12-finos-ccc-baseline",
+    title: "12 · FINOS CCC baseline (@poly/packs)",
+    summary: "All 10 controls from finosCccBaseline(...) + one withScopeWaiver(...) sandbox waiver",
+    fileName: "policies/12-finos-ccc-baseline.ts",
+    conformance: null,
+    golden: "tests/v02-controls/spec-finos-ccc-baseline.json",
+    source: FINOS_CCC_BASELINE,
   },
 ]);
 

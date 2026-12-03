@@ -1,17 +1,21 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import type { PolicySpec } from "../../dsl/src/index.ts";
-import { evaluateDslInBrowser, type DslResult, type DslSuccess } from "./dsl-runner.ts";
+import { DSL_MODULE_ID, evaluateDslInBrowser, PACKS_MODULE_ID, type DslResult, type DslSuccess } from "./dsl-runner.ts";
 import { PolyEngine, type PolyWasmModule } from "./engine.ts";
-import { findPreset, PRESETS, type Preset } from "./presets.ts";
+import { CONFORMANCE_SUITES, findPreset, PRESETS, type Preset } from "./presets.ts";
 import { runSimulation } from "./simulator.ts";
 import type { ConformanceSuite } from "./types.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const REFERENCE_CLOCK = "2026-12-02T00:00:00Z";
 const AFTER_WAIVER_CLOCK = "2027-06-02T00:00:00Z";
+/** Every preset paired with a conformance suite: Golden 5 (01–05) + v0.2 controls (07–11). */
+const CONTROL_PRESETS = PRESETS.filter((p) => p.conformance !== null);
+const V02_PRESETS = PRESETS.filter((p) => /^(07|08|09|10|11)-/.test(p.id));
+const TOTAL_CONFORMANCE_VECTORS = 119;
 
 function repoText(rel: string): string {
   return readFileSync(path.join(REPO_ROOT, rel), "utf8");
@@ -164,7 +168,7 @@ function lineOf(source: string, needle: string): number {
 // ---------------------------------------------------------------------------------------------
 
 describe("presets", () => {
-  it("ships six presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
+  it("ships twelve presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
       "01-restrict-regions",
       "02-block-public-storage",
@@ -172,7 +176,14 @@ describe("presets", () => {
       "04-require-cmk",
       "05-protect-audit",
       "06-fail-closed-demo",
+      "07-require-tls-in-transit",
+      "08-block-public-network",
+      "09-restrict-static-credentials",
+      "10-restrict-services",
+      "11-enforce-data-perimeter",
+      "12-finos-ccc-baseline",
     ]);
+    expect(new Set(PRESETS.map((p) => p.fileName)).size).toBe(PRESETS.length);
     for (const p of PRESETS.slice(0, 5)) {
       expect(p.conformance).not.toBeNull();
       expect(existsSync(path.join(REPO_ROOT, "conformance", p.conformance ?? ""))).toBe(true);
@@ -182,6 +193,61 @@ describe("presets", () => {
     }
     expect(preset("03-require-tags").source).toContain('.onUnsupported("skip")');
     expect(preset("03-require-tags").source).toMatch(/flip "skip" to "error"/);
+  });
+
+  it("pairs all ten controls with a distinct conformance suite, and the UI loads every suite on disk", () => {
+    expect(CONTROL_PRESETS.map((p) => p.id)).toEqual([
+      "01-restrict-regions",
+      "02-block-public-storage",
+      "03-require-tags",
+      "04-require-cmk",
+      "05-protect-audit",
+      "07-require-tls-in-transit",
+      "08-block-public-network",
+      "09-restrict-static-credentials",
+      "10-restrict-services",
+      "11-enforce-data-perimeter",
+    ]);
+    const paired = CONTROL_PRESETS.map((p) => p.conformance ?? "");
+    expect(new Set(paired).size).toBe(10);
+    const onDisk = readdirSync(path.join(REPO_ROOT, "conformance")).filter((f) => f.endsWith(".json")).sort();
+    const loaded: string[] = [...CONFORMANCE_SUITES].sort();
+    expect(loaded).toEqual(onDisk);
+    expect([...paired].sort()).toEqual(onDisk);
+    const vectors = onDisk.reduce((n, f) => n + repoJson<ConformanceSuite>(`conformance/${f}`).vectors.length, 0);
+    expect(vectors).toBe(TOTAL_CONFORMANCE_VECTORS);
+  });
+
+  it("07–11 use the shared org graph the conformance vectors target", () => {
+    for (const p of V02_PRESETS) {
+      for (const needle of [
+        '"o-org1234567"',
+        '"r-ab12"',
+        '"ou-ab12-prod0001"',
+        '"ou-ab12-sand0002"',
+        '"mg-root"',
+        '"mg-prod"',
+        '"mg-sandbox"',
+        '"organizations/123456789"',
+        '"folders/987654321"',
+        "role/OrgBreakGlass*",
+      ]) {
+        expect(p.source).toContain(needle);
+      }
+      expect(p.golden).toBeNull();
+      expect(p.source).toContain('from "@poly/dsl"');
+    }
+    for (const p of V02_PRESETS.slice(0, 4)) {
+      expect(p.source).toContain('until: "2027-06-01T00:00:00Z"');
+    }
+  });
+
+  it("12 imports the FINOS CCC baseline from @poly/packs in ~25 lines of policy code", () => {
+    const p = preset("12-finos-ccc-baseline");
+    expect(p.conformance).toBeNull();
+    expect(p.source).toContain('import { composePacks, finosCccBaseline, withScopeWaiver } from "@poly/packs";');
+    const policyCode = p.source.slice(p.source.indexOf("const baseline"));
+    expect(policyCode.split("\n").length).toBeLessThanOrEqual(25);
   });
 });
 
@@ -211,6 +277,45 @@ describe("evaluateDslInBrowser — Golden 5 presets", () => {
     const a = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
     const b = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
     expect(a.specJson).toBe(b.specJson);
+  });
+});
+
+describe("evaluateDslInBrowser — v0.2 control presets (07–11)", () => {
+  for (const p of V02_PRESETS) {
+    it(`${p.id} produces a schema-valid single-control PolicySpec with editor source spans`, () => {
+      const result = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+      expect(validate(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, result.spec)).toEqual([]);
+      expect(result.spec.policies).toHaveLength(1);
+      const def = result.spec.policies[0];
+      expect(`${def?.intent?.kind}.json`).toBe(p.conformance ?? "");
+      expect(def?.sourceSpan).toEqual({ file: p.fileName, line: lineOf(p.source, `policy("${def?.id}")`), col: 5 });
+    });
+  }
+});
+
+describe("evaluateDslInBrowser — 12 FINOS CCC baseline via @poly/packs", () => {
+  it("evaluates @poly/packs in the sandbox into the committed 10-control fixture, byte-for-byte", () => {
+    const p = preset("12-finos-ccc-baseline");
+    const result = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    expect(validate(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, result.spec)).toEqual([]);
+    expect(result.spec.policies.map((d) => d.id)).toEqual([
+      "ccc-restrict-regions",
+      "ccc-block-public-storage",
+      "ccc-require-tags-on-create",
+      "ccc-require-cmk-encryption",
+      "ccc-protect-audit-logging",
+      "ccc-require-tls-in-transit",
+      "ccc-block-public-network",
+      "ccc-restrict-static-credentials",
+      "ccc-enforce-data-perimeter",
+      "ccc-restrict-services",
+    ]);
+    for (const def of result.spec.policies) {
+      expect(def.waivers?.map((w) => w.scope)).toEqual(["sandbox"]);
+      // Pack policies have no literal policy("...") call in the editor, so they carry no span.
+      expect(def.sourceSpan).toBeUndefined();
+    }
+    expect(`${result.specJson}\n`).toBe(repoText(p.golden ?? ""));
   });
 });
 
@@ -254,9 +359,31 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
     }
     expect(result.phase).toBe("runtime");
     expect(result.message).toContain('Cannot import "node:fs"');
-    expect(result.message).toContain('only provides "@poly/dsl"');
+    expect(result.message).toContain('only provides "@poly/dsl" and "@poly/packs"');
     expect(result.location?.line).toBe(2);
     expect(result.error).toStartWith("policies/evil.ts:2:");
+  });
+
+  it("provides exactly @poly/dsl and @poly/packs — nothing else, not even sub-paths", () => {
+    expect([DSL_MODULE_ID, PACKS_MODULE_ID]).toEqual(["@poly/dsl", "@poly/packs"]);
+    const ok = evaluateDslInBrowser(
+      [
+        'import { defineOrg, definePolicySet } from "@poly/dsl";',
+        'import { cisFoundationsBaseline, composePacks } from "@poly/packs";',
+        "const org = defineOrg({ scopes: { root: { aws: [{ kind: \"root\", id: \"r-ab12\" }] } } });",
+        "export default definePolicySet({ org, policies: composePacks(cisFoundationsBaseline({ scope: org.scopes.root })) });",
+      ].join("\n"),
+    );
+    expect(expectOk(ok).spec.policies).toHaveLength(6);
+    for (const id of ["@poly/packs/src/compose.ts", "@poly/dsl/eval", "fs", "node:child_process", "../../packs/src/index.ts"]) {
+      const result = evaluateDslInBrowser(`import * as m from ${JSON.stringify(id)};\nexport default m;\n`);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.phase).toBe("runtime");
+        expect(result.message).toContain(`Cannot import ${JSON.stringify(id)}`);
+        expect(result.location?.line).toBe(1);
+      }
+    }
   });
 
   it("rejects a direct require(\"node:fs\") call too", () => {
@@ -345,7 +472,7 @@ async function loadEngine(): Promise<PolyEngine> {
 }
 
 describe.skipIf(!HAS_WASM)("presets through poly_wasm (requires `make wasm-build`)", () => {
-  for (const p of PRESETS.slice(0, 5)) {
+  for (const p of CONTROL_PRESETS) {
     it(`${p.id} compiles with no errors, emits Terraform, and passes every ${p.conformance} vector`, async () => {
       const engine = await loadEngine();
       const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
@@ -379,6 +506,57 @@ describe.skipIf(!HAS_WASM)("presets through poly_wasm (requires `make wasm-build
       }
     });
   }
+
+  it(`all 10 control presets pass ${TOTAL_CONFORMANCE_VECTORS}/${TOTAL_CONFORMANCE_VECTORS} paired conformance vectors`, async () => {
+    const engine = await loadEngine();
+    let total = 0;
+    let passed = 0;
+    for (const p of CONTROL_PRESETS) {
+      const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+      const suite = repoJson<ConformanceSuite>(`conformance/${p.conformance}`);
+      const view = runSimulation(engine, { specJson, suite, repack: false, overrideClock: null });
+      if (view.status !== "ok") {
+        throw new Error(`${p.id}: ${view.status}`);
+      }
+      total += view.report.total;
+      passed += view.report.passed;
+    }
+    expect({ total, passed }).toEqual({ total: TOTAL_CONFORMANCE_VECTORS, passed: TOTAL_CONFORMANCE_VECTORS });
+  });
+
+  it("12-finos-ccc-baseline compiles all 10 controls with 0 errors, 0 E_SCHEMA_DRIFT, and valid Terraform", async () => {
+    const engine = await loadEngine();
+    const p = preset("12-finos-ccc-baseline");
+    const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    const compiled = engine.compile({ specJson, nowUtc: REFERENCE_CLOCK, repack: false });
+    if (!compiled.ok) {
+      throw new Error(compiled.error.message);
+    }
+    const { diagnostics, bundle, coverage } = compiled.value;
+    expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(diagnostics.filter((d) => d.code === "E_SCHEMA_DRIFT")).toEqual([]);
+    if (!bundle) {
+      throw new Error("expected a bundle");
+    }
+    expect(new Set(coverage.entries.map((e) => e.policyId)).size).toBe(10);
+    expect(coverage.entries.filter((e) => e.status === "skipped").map((e) => `${e.policyId}/${e.cloud}`)).toEqual([
+      "ccc-require-tags-on-create/gcp",
+    ]);
+
+    const tf = engine.emitTerraform(bundle);
+    if (!tf.ok) {
+      throw new Error(tf.error.message);
+    }
+    for (const text of [tf.value.awsTfJson, tf.value.azureTfJson, tf.value.gcpTfJson]) {
+      expect(text).not.toBeNull();
+      const root = JSON.parse(text ?? "null") as { resource?: Record<string, unknown> };
+      expect(Object.keys(root.resource ?? {}).length).toBeGreaterThan(0);
+    }
+    const aws = JSON.parse(tf.value.awsTfJson ?? "{}") as { resource: Record<string, Record<string, { type?: string }>> };
+    const types = Object.values(aws.resource.aws_organizations_policy ?? {}).map((r) => r.type);
+    expect(types).toContain("SERVICE_CONTROL_POLICY");
+    expect(types).toContain("RESOURCE_CONTROL_POLICY");
+  });
 
   it("overriding vector clocks with the After Waiver clock flips waived vectors to DENY", async () => {
     const engine = await loadEngine();

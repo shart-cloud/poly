@@ -6,7 +6,7 @@
 
 import { evaluateDslInBrowser, type DslLocation } from "./dsl-runner.ts";
 import { loadWasmInBrowser, PolyEngine, type BridgeResult } from "./engine.ts";
-import { DEFAULT_PRESET_ID, findPreset, PRESETS, type Preset } from "./presets.ts";
+import { CONFORMANCE_SUITES, DEFAULT_PRESET_ID, findPreset, PRESETS, type Preset } from "./presets.ts";
 import {
   escapeHtml,
   renderAws,
@@ -20,13 +20,7 @@ import {
 import { runSimulation, type SimulationView } from "./simulator.ts";
 import type { CompileOutput, ConformanceSuite, PolicyBundle, TerraformOutput } from "./types.ts";
 
-const SUITE_FILES = [
-  "restrict_regions.json",
-  "block_public_storage.json",
-  "require_tags_on_create.json",
-  "require_cmk_encryption.json",
-  "protect_audit_logging.json",
-] as const;
+const SUITE_FILES = CONFORMANCE_SUITES;
 
 const AUTO_COMPILE_DELAY_MS = 350;
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
