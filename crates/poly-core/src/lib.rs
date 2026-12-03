@@ -9,6 +9,7 @@
 pub mod capability;
 pub mod check;
 pub mod diff;
+pub mod import;
 pub mod lowering;
 pub mod packing;
 pub mod regions;
