@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline `tofu validate` gate (ticket v0.2-01).
 #
-# Compiles every Golden 5 spec with the `poly` CLI, then runs
+# Compiles every Golden 5 / v0.2 spec with the `poly` CLI, then runs
 # `tofu init -backend=false -plugin-dir=<mirror>` + `tofu validate -json` on every emitted
 # aws/, azure/, and gcp/ Terraform root, requiring 0 errors AND 0 warnings (deprecations
 # included) in each.
@@ -31,6 +31,7 @@ SPECS=(
   tests/golden/04-require-cmk-encryption/spec.json
   tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json
   tests/v02-controls/spec-all-five.json
+  tests/v02-controls/spec-finos-ccc-baseline.json
 )
 
 if ! command -v "$TOFU" >/dev/null 2>&1; then
@@ -66,9 +67,15 @@ echo "==> Building poly CLI"
 cargo build --quiet -p poly-cli --bin poly
 POLY="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/poly"
 
-echo "==> Compiling ${#SPECS[@]} Golden specs (--now $NOW --emit tf)"
+echo "==> Compiling ${#SPECS[@]} specs (--now $NOW --emit tf)"
 for spec in "${SPECS[@]}"; do
+  # One output dir per spec: `<dir>` for `<dir>/spec.json`, else `<dir>--<name>` (several specs
+  # share tests/v02-controls/, and must not overwrite each other's roots).
   golden="$(basename "$(dirname "$spec")")"
+  name="$(basename "$spec" .json)"
+  if [[ "$name" != "spec" ]]; then
+    golden="$golden--$name"
+  fi
   if ! "$POLY" compile "$spec" --now "$NOW" --emit tf --out "$WORK_DIR/out/$golden" \
     >"$WORK_DIR/compile-$golden.log" 2>&1; then
     echo "error: poly compile failed for $spec" >&2

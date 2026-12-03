@@ -22,7 +22,7 @@ make verify
 1. Rust workspace build, clippy lints, and unit/invariant/simulator/golden tests (`cargo test`).
 2. Executable architecture guardrails (`tests/arch_guardrails.rs`).
 3. WASM compilation of `poly-core` and `poly-wasm` (`wasm32-unknown-unknown`).
-4. Bun/TypeScript tests across `packages/dsl`, `packages/pulumi`, and `packages/alchemy`.
+4. Bun/TypeScript tests across `packages/dsl`, `packages/packs`, `packages/playground`, `packages/pulumi`, and `packages/alchemy`.
 5. Rust IR → TypeScript type codegen parity (once ticket `02` lands).
 
 To check against live upstream cloud schemas (AWS SAR, Azure Policy catalog, GCP Org Policy catalog):

@@ -21,6 +21,13 @@
       "name": "@poly/dsl",
       "version": "0.1.0",
     },
+    "packages/packs": {
+      "name": "@poly/packs",
+      "version": "0.1.0",
+      "dependencies": {
+        "@poly/dsl": "workspace:*",
+      },
+    },
     "packages/playground": {
       "name": "@poly/playground",
       "version": "0.1.0",
@@ -90,6 +97,8 @@
     "@poly/alchemy": ["@poly/alchemy@workspace:packages/alchemy"],
 
     "@poly/dsl": ["@poly/dsl@workspace:packages/dsl"],
+
+    "@poly/packs": ["@poly/packs@workspace:packages/packs"],
 
     "@poly/playground": ["@poly/playground@workspace:packages/playground"],
 

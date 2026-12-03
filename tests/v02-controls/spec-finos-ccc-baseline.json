@@ -1,0 +1,528 @@
+{
+  "org": {
+    "awsOrgId": "o-org1234567",
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [
+        "11111111-2222-3333-4444-555555555555"
+      ],
+      "gcpPrincipals": [
+        "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"
+      ]
+    },
+    "scopes": {
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "id": "ou-ab12-prod0001",
+              "kind": "ou"
+            }
+          ],
+          "azure": [
+            {
+              "id": "mg-prod",
+              "kind": "management_group"
+            }
+          ],
+          "gcp": [
+            {
+              "id": "folders/987654321",
+              "kind": "folder"
+            }
+          ]
+        }
+      },
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [
+            {
+              "id": "r-ab12",
+              "kind": "root"
+            }
+          ],
+          "azure": [
+            {
+              "id": "mg-root",
+              "kind": "management_group"
+            }
+          ],
+          "gcp": [
+            {
+              "id": "organizations/123456789",
+              "kind": "organization"
+            }
+          ]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [
+            {
+              "id": "ou-ab12-sand0002",
+              "kind": "ou"
+            }
+          ],
+          "azure": [
+            {
+              "id": "mg-sandbox",
+              "kind": "management_group"
+            }
+          ],
+          "gcp": [
+            {
+              "id": "folders/111222333",
+              "kind": "folder"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Restrict resource deployment and API usage to approved regions (data residency)",
+      "escapeHatches": {},
+      "id": "ccc-restrict-regions",
+      "intent": {
+        "exemptGlobalServices": true,
+        "kind": "restrict_regions",
+        "regions": [
+          "us-east-1",
+          "us-west-2",
+          "eu-west-1"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-GEO-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-restrict-regions-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Block public access to object storage and confine S3 access to the organization perimeter (RCP)",
+      "escapeHatches": {},
+      "id": "ccc-block-public-storage",
+      "intent": {
+        "kind": "block_public_storage",
+        "requireOrgPerimeterRcp": true,
+        "storageTypes": [
+          "object"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-OBJ-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-block-public-storage-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Require ownership and cost-allocation tags at resource creation; GCP has no preventive create-time tag primitive and is reported as Skipped",
+      "escapeHatches": {},
+      "id": "ccc-require-tags-on-create",
+      "intent": {
+        "kind": "require_tags_on_create",
+        "requiredTags": {
+          "CostCenter": {},
+          "Environment": {
+            "allowedValues": [
+              "prod",
+              "staging",
+              "dev"
+            ]
+          },
+          "Owner": {}
+        },
+        "resourceTypes": [
+          "ec2_instance",
+          "storage_bucket",
+          "rds_instance"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-GOV-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "skip",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-require-tags-on-create-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Require customer-managed encryption keys for object storage and databases at rest",
+      "escapeHatches": {},
+      "id": "ccc-require-cmk-encryption",
+      "intent": {
+        "kind": "require_cmk_encryption",
+        "scopes": [
+          "object_storage",
+          "database"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-ENC-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-require-cmk-encryption-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Prevent disabling or tampering with organization audit trails and log sinks",
+      "escapeHatches": {},
+      "id": "ccc-protect-audit-logging",
+      "intent": {
+        "kind": "protect_audit_logging",
+        "targets": [
+          "cloud_trail",
+          "audit_log_sink"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-LOG-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-protect-audit-logging-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Require TLS >= 1.2 in transit for object storage and databases",
+      "escapeHatches": {},
+      "id": "ccc-require-tls-in-transit",
+      "intent": {
+        "enforceRcp": true,
+        "kind": "require_tls_in_transit",
+        "minTlsVersion": "1.2",
+        "services": [
+          "object_storage",
+          "database"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-NET-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-require-tls-in-transit-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Block public IPs on VMs and databases and the creation of internet gateways",
+      "escapeHatches": {},
+      "id": "ccc-block-public-network",
+      "intent": {
+        "kind": "block_public_network",
+        "targets": [
+          "compute_vm",
+          "database",
+          "internet_gateway"
+        ]
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-NET-02"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-block-public-network-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Block root-user usage, long-lived access keys, and storage shared-key access",
+      "escapeHatches": {},
+      "id": "ccc-restrict-static-credentials",
+      "intent": {
+        "blockLongLivedKeys": true,
+        "blockRootUsage": true,
+        "blockStorageSharedKeys": true,
+        "kind": "restrict_static_credentials"
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-IAM-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "foundational"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-restrict-static-credentials-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Only principals from approved organizations/domains may access data, over secure transport only",
+      "escapeHatches": {},
+      "id": "ccc-enforce-data-perimeter",
+      "intent": {
+        "allowedDomains": [
+          "C03abc123"
+        ],
+        "allowedOrgIds": [],
+        "kind": "enforce_data_perimeter",
+        "requireSecureTransport": true,
+        "services": []
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-PER-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "extended"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-enforce-data-perimeter-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    },
+    {
+      "clouds": [
+        "aws",
+        "azure",
+        "gcp"
+      ],
+      "description": "Deny unapproved cloud services: relational_database",
+      "escapeHatches": {},
+      "id": "ccc-restrict-services",
+      "intent": {
+        "allowedServices": [],
+        "deniedServices": [
+          "relational_database"
+        ],
+        "kind": "restrict_services"
+      },
+      "metadata": {
+        "frameworks": [
+          "FINOS-CCC-SRV-01"
+        ],
+        "owner": "platform-security",
+        "tags": {
+          "pack": "finos-ccc",
+          "tier": "extended"
+        }
+      },
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "scopes": [
+        "root"
+      ],
+      "waivers": [
+        {
+          "expiresAt": "2027-06-01T00:00:00Z",
+          "id": "wv-ccc-restrict-services-sandbox-1",
+          "owner": "platform-sec@example.com",
+          "reason": "Sandbox lab environment for baseline exceptions",
+          "scope": "sandbox"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": "policy-spec.v1"
+}
