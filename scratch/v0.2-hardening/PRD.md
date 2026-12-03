@@ -1,6 +1,6 @@
 # PRD: Polyscript v0.2 Track 1 — Production Hardening, Real-Provider Validation & Drift CI
 
-Status: **Active**
+Status: **Done**
 Milestone: `v0.2-hardening`
 
 ## Goal

@@ -8,7 +8,9 @@ use crate::json::{
 };
 
 pub(crate) const DEFINITION: &str = "azurerm_policy_definition";
-pub(crate) const SET_DEFINITION: &str = "azurerm_policy_set_definition";
+/// azurerm v4 Management-Group-scoped Initiative resource (replaces the deprecated
+/// `azurerm_policy_set_definition.management_group_id`).
+pub(crate) const SET_DEFINITION: &str = "azurerm_management_group_policy_set_definition";
 pub(crate) const ASSIGNMENT: &str = "azurerm_management_group_policy_assignment";
 pub(crate) const EXEMPTION: &str = "azurerm_management_group_policy_exemption";
 
@@ -194,6 +196,18 @@ fn exemptions(azure: &AzureBundle) -> Obj {
             "description".into(),
             Value::from(exempt.description.as_str()),
         );
+        if !exempt.policy_definition_reference_ids.is_empty() {
+            body.insert(
+                "policy_definition_reference_ids".into(),
+                Value::Array(
+                    exempt
+                        .policy_definition_reference_ids
+                        .iter()
+                        .map(|r| Value::from(r.as_str()))
+                        .collect(),
+                ),
+            );
+        }
         out.insert(exempt.logical_id.clone(), object(body));
     }
     out

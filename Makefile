@@ -1,4 +1,4 @@
-.PHONY: verify test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt \
+.PHONY: verify verify-tf test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt \
 	wasm-build playground-build playground
 
 PLAYGROUND_WASM := packages/playground/public/wasm/polyscript_wasm_bg.wasm
@@ -6,6 +6,11 @@ PLAYGROUND_WASM := packages/playground/public/wasm/polyscript_wasm_bg.wasm
 # Single <10s offline verification gate for agents and humans.
 verify:
 	@./scripts/verify.sh
+
+# Offline `tofu validate` of every compiled Golden 5 Terraform root (0 errors, 0 warnings).
+# First run hydrates the provider mirror in .cache/tf-plugins (network); later runs are offline.
+verify-tf:
+	@./scripts/verify-tf.sh
 
 test-rust:
 	cargo test --workspace

@@ -199,7 +199,7 @@ fn resource_addresses_match_stable_logical_ids_one_to_one() {
             ),
             (
                 &az,
-                "azurerm_policy_set_definition",
+                "azurerm_management_group_policy_set_definition",
                 ids(b.azure.initiatives.iter().map(|i| &i.logical_id)),
             ),
             (
@@ -329,6 +329,51 @@ fn azure_builtin_assignment_and_exemption() {
     );
     assert_eq!(e["exemption_category"], "Waiver");
     assert_eq!(e["expires_on"], "2027-06-01T00:00:00Z");
+    assert!(
+        e.get("policy_definition_reference_ids").is_none(),
+        "whole-assignment exemptions omit policy_definition_reference_ids"
+    );
+}
+
+#[test]
+fn azure_member_scoped_exemption_emits_policy_definition_reference_ids() {
+    let mut bundle = load("03-require-tags-on-create");
+    let init = &bundle.azure.initiatives[0];
+    let member = init.members[0].reference_id.clone();
+    let assign = bundle
+        .azure
+        .assignments
+        .iter()
+        .find(|a| {
+            a.policy_ref
+                == AzurePolicyRef::Initiative {
+                    logical_id: init.logical_id.clone(),
+                }
+        })
+        .unwrap()
+        .logical_id
+        .clone();
+    bundle.azure.exemptions.push(polyscript_ir::AzureExemption {
+        logical_id: "az_exempt_member".into(),
+        name: "ps-exempt-member".into(),
+        scope_id: "mg-prod".into(),
+        assignment_logical_id: assign.clone(),
+        category: "Waiver".into(),
+        expires_on: "2027-06-01T00:00:00Z".into(),
+        description: "member waiver".into(),
+        waiver_id: "wv-member".into(),
+        policy_definition_reference_ids: vec![member.clone()],
+    });
+    let doc = parse(emit_terraform(&bundle).azure_tf_json.as_deref().unwrap());
+    let e = &doc["resource"]["azurerm_management_group_policy_exemption"]["az_exempt_member"];
+    assert_eq!(
+        e["policy_assignment_id"],
+        format!("${{azurerm_management_group_policy_assignment.{assign}.id}}")
+    );
+    assert_eq!(
+        e["policy_definition_reference_ids"],
+        serde_json::json!([member])
+    );
 }
 
 #[test]
@@ -359,7 +404,7 @@ fn azure_custom_definition_and_assignment() {
 fn azure_initiative_members_and_assignment() {
     let bundle = load("03-require-tags-on-create");
     let doc = parse(emit_terraform(&bundle).azure_tf_json.as_deref().unwrap());
-    let s = &doc["resource"]["azurerm_policy_set_definition"]["az_init_mg_prod_default"];
+    let s = &doc["resource"]["azurerm_management_group_policy_set_definition"]["az_init_mg_prod_default"];
     assert_eq!(s["policy_type"], "Custom");
     assert_eq!(
         s["management_group_id"],
@@ -384,7 +429,7 @@ fn azure_initiative_members_and_assignment() {
     let a = &doc["resource"]["azurerm_management_group_policy_assignment"]["az_assign_mg_prod_init_default"];
     assert_eq!(
         a["policy_definition_id"],
-        "${azurerm_policy_set_definition.az_init_mg_prod_default.id}"
+        "${azurerm_management_group_policy_set_definition.az_init_mg_prod_default.id}"
     );
 }
 
