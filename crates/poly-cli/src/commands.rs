@@ -9,6 +9,7 @@ use std::process::Command as Process;
 use poly_core::CompileOptions;
 use poly_core::check::{CheckOptions, CheckReport};
 use poly_core::diff::BehaviorFlip;
+use poly_core::import::{AwsImportInput, ImportOptions, ImportReport};
 use poly_ir::{
     COVERAGE_REPORT_VERSION, ConformanceSuite, CoverageReport, Lockfile, POLICY_BUNDLE_VERSION,
     PolicyBundle, PolicySpec, SchemaPack,
@@ -20,7 +21,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::cli::{
-    CheckArgs, CompileArgs, CoverageArgs, DiffArgs, OutputFormat, SchemasFetchArgs, SimulateArgs,
+    CheckArgs, CompileArgs, CoverageArgs, DiffArgs, ImportArgs, OutputFormat, SchemasFetchArgs,
+    SimulateArgs,
 };
 use crate::format;
 
@@ -347,12 +349,10 @@ pub fn compile(args: &CompileArgs) -> Result<Outcome, CliError> {
 // simulate
 // ---------------------------------------------------------------------------
 
-fn suite_files(path: &Path) -> Result<Vec<PathBuf>, CliError> {
-    if !path.is_dir() {
-        return Ok(vec![path.to_path_buf()]);
-    }
-    let entries = fs::read_dir(path)
-        .map_err(|e| CliError::new("io", format!("failed to list {}: {e}", path.display())))?;
+/// Every `*.json` file directly inside `dir`, sorted by path; errors when there are none.
+fn json_files_in(dir: &Path, what: &str) -> Result<Vec<PathBuf>, CliError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| CliError::new("io", format!("failed to list {}: {e}", dir.display())))?;
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -362,10 +362,17 @@ fn suite_files(path: &Path) -> Result<Vec<PathBuf>, CliError> {
     if files.is_empty() {
         return Err(CliError::new(
             "io",
-            format!("no *.json conformance suites found in {}", path.display()),
+            format!("no *.json {what} found in {}", dir.display()),
         ));
     }
     Ok(files)
+}
+
+fn suite_files(path: &Path) -> Result<Vec<PathBuf>, CliError> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    json_files_in(path, "conformance suites")
 }
 
 pub fn simulate(args: &SimulateArgs) -> Result<Outcome, CliError> {
@@ -605,6 +612,93 @@ pub fn check(args: &CheckArgs) -> Result<Outcome, CliError> {
         &report,
         poly_core::check::format_check_text,
         poly_core::check::format_check_markdown,
+    )?;
+    Ok(
+        if report.has_errors || (args.strict && report.has_warnings) {
+            Outcome::Failure
+        } else {
+            Outcome::Success
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// import
+// ---------------------------------------------------------------------------
+
+/// Expand each positional into legacy AWS policy documents (directories: sorted `*.json`).
+fn load_import_inputs(args: &ImportArgs) -> Result<Vec<AwsImportInput>, CliError> {
+    let mut inputs = Vec::new();
+    for path in &args.inputs {
+        let files = if path.is_dir() {
+            json_files_in(path, "AWS policy documents")?
+        } else {
+            vec![path.clone()]
+        };
+        for file in files {
+            let name = file.file_name().map_or_else(
+                || file.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            inputs.push(AwsImportInput {
+                name,
+                document_json: read_text(&file)?,
+                is_rcp: args.rcp,
+            });
+        }
+    }
+    assert!(!inputs.is_empty(), "the parser requires at least one input");
+    Ok(inputs)
+}
+
+fn import_options(args: &ImportArgs) -> ImportOptions {
+    let mut opts = ImportOptions::default();
+    if let Some(scope) = &args.scope {
+        opts.target_scope.clone_from(scope);
+    }
+    if let Some(target_id) = &args.target_id {
+        opts.target_id.clone_from(target_id);
+    }
+    opts.aws_org_id.clone_from(&args.org_id);
+    if !args.break_glass.is_empty() {
+        opts.break_glass_arns.clone_from(&args.break_glass);
+    }
+    opts
+}
+
+/// `--out` is skipped only when nothing could be imported at all (e.g. every document is
+/// broken JSON). Audit errors on the legacy input (lockout risk, budget overflow) still write
+/// the migrated file: it configures `org.breakGlass`, which is the remediation.
+const fn should_write_generated(report: &ImportReport) -> bool {
+    !report.policies.is_empty() || !report.has_errors
+}
+
+pub fn import(args: &ImportArgs) -> Result<Outcome, CliError> {
+    let inputs = load_import_inputs(args)?;
+    let schemas = if args.no_schemas {
+        None
+    } else {
+        Some(load_cached_schema_pack(args.schemas.as_deref())?)
+    };
+    let report =
+        poly_core::import::import_aws_policies(&inputs, schemas.as_ref(), &import_options(args));
+
+    if let Some(out) = &args.out {
+        if should_write_generated(&report) {
+            write_text(out, &report.generated_ts)?;
+            eprintln!("poly import: wrote {}", out.display());
+        } else {
+            eprintln!(
+                "poly import: not writing {}: no policies could be imported",
+                out.display()
+            );
+        }
+    }
+    print_rendered(
+        args.format,
+        &report,
+        poly_core::import::format_import_text,
+        poly_core::import::format_import_markdown,
     )?;
     Ok(
         if report.has_errors || (args.strict && report.has_warnings) {

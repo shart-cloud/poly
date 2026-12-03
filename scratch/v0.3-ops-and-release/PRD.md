@@ -1,6 +1,6 @@
 # PRD: Poly v0.3 — Day-2 Governance Ops & Public Release
 
-Status: **Done**
+Status: **Done** (all 4 tickets shipped: `v0.3-01`..`04`)
 Milestone: `v0.3-ops-and-release`
 
 ## Goal
@@ -14,3 +14,4 @@ Make Poly ready for day-to-day PR workflows and public open-source adoption:
 - [x] `v0.3-01`: Pure `poly-core::diff` + `poly diff` CLI (`text`/`markdown`/`json` + `--suite` behavioral flip detection)
 - [x] `v0.3-02`: Pure `poly-core::check` + `poly check` CLI (`--warn-expiring-days`, `--warn-budget-pct`, `--strict`)
 - [x] `v0.3-03`: Apache-2.0 `LICENSE`, `@poly/*` packaging/READMEs, root `README.md` badges/link, `.github/workflows/release.yml`
+- [x] `v0.3-04`: `poly import` legacy AWS SCP/RCP auditor & `@poly/dsl` scaffolder (pure `poly-core::import` + CLI + compile round-trip E2E test)

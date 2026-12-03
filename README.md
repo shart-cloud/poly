@@ -84,7 +84,7 @@ const baseline = withScopeWaiver(
 export default definePolicySet({ org, policies: baseline.policies });
 ```
 
-Compile, simulate, diff, check, and emit Terraform via the `poly` CLI (prebuilt Linux x86_64 and macOS arm64 binaries are attached to each [GitHub Release](https://github.com/shart-cloud/poly/releases); `cargo run -p poly-cli --` works from source):
+Compile, simulate, diff, check, import legacy SCPs, and emit Terraform via the `poly` CLI (prebuilt Linux x86_64 and macOS arm64 binaries are attached to each [GitHub Release](https://github.com/shart-cloud/poly/releases); `cargo run -p poly-cli --` works from source):
 
 ```bash
 # Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON
@@ -100,6 +100,9 @@ poly diff old/policy-bundle.v1.json new/policy-bundle.v1.json --suite conformanc
 # Day-2 health check: waivers expiring within 30 days + AWS SCP/RCP byte-budget headroom (--strict to fail CI)
 poly check policies.ts --now 2026-12-02T00:00:00Z --warn-expiring-days 30
 
+# Audit legacy AWS SCP/RCP JSON (byte budgets, break-glass, SAR drift) and scaffold @poly/dsl TypeScript
+poly import legacy-scps/ --out migrated.ts --format markdown
+
 # Launch the interactive browser WASM playground (12 presets, 119 live conformance vectors)
 make playground
 ```
@@ -114,7 +117,7 @@ make playground
 | `crates/poly-sim` | Pure Sans-IO offline AWS IAM/SCP/RCP, Azure Policy, GCP Org Policy, and CEL conformance simulator |
 | `crates/poly-emit-tf` | Deterministic Terraform / OpenTofu JSON (`*.tf.json`) emitter consuming `PolicyBundle` only |
 | `crates/poly-wasm` | `wasm-bindgen` browser bridge for `@poly/playground` |
-| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `coverage`, `schemas fetch`) + executable architecture guardrails |
+| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `import`, `coverage`, `schemas fetch`) + executable architecture guardrails |
 | `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>` and call-site `sourceSpan` |
 | `packages/packs` | `@poly/packs` — composable FINOS CCC & CIS Cloud Foundations preventive baselines |
 | `packages/pulumi` | `@poly/pulumi` — Pulumi `PolyGuardrails` `ComponentResource` adapter |

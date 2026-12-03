@@ -24,6 +24,7 @@ Commands:
   diff <old-bundle.json> <new-bundle.json>
                                  Semantic diff of two PolicyBundles (+ simulated behavior flips)
   check <input.ts|spec.json>     Day-2 health check: waiver expiry forecast & SCP byte budgets
+  import <file-or-dir>...        Audit legacy AWS SCP/RCP JSON and scaffold @poly/dsl TypeScript
 
 Global options:
   -h, --help       Print help (also `<command> --help`)
@@ -91,6 +92,30 @@ Options:
   --strict                     Exit 1 on warnings as well as errors
   --format <text|markdown|json>
                                Output format (default: text)
+";
+
+pub const IMPORT_USAGE: &str = "\
+Usage: poly import <file-or-dir>... [options]
+
+Inspect legacy AWS SCP/RCP JSON documents for byte budgets, missing break-glass
+exclusions, and live AWS SAR drift, lifting recognized guardrails into @poly/dsl.
+Directories contribute every *.json file they contain, sorted by filename.
+
+Options:
+  --out <file.ts>                Write generated @poly/dsl TypeScript to <file.ts>
+  --rcp                          Treat input documents as AWS Resource Control Policies (RCPs)
+  --scope <name>                 Target logical scope in generated OrgGraph (default: root)
+  --target-id <id>               AWS root, OU, or account ID for the scope (default: r-0000)
+  --org-id <o-...>               AWS Organizations ID for generated OrgGraph
+  --break-glass <arn>            Break-glass principal ARN pattern (repeatable; replaces default)
+  --schemas <file>               SchemaPack snapshot for AWS SAR audit (default: schemas/snapshots/schema-pack.v1.json)
+  --no-schemas                   Skip AWS SAR schema audit
+  --format <text|markdown|json>  Audit report format on stdout (default: text)
+  --strict                       Exit 1 if any audit warnings are found (errors always exit 1)
+
+Exit status is 1 when the audit finds errors (e.g. a legacy wildcard Deny with no
+break-glass exclusion), but --out is still written whenever at least one policy was
+imported: the generated file configures org.breakGlass, so compiling it fixes the risk.
 ";
 
 /// Malformed command-line invocation.
@@ -186,6 +211,21 @@ pub struct CheckArgs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportArgs {
+    pub inputs: Vec<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub rcp: bool,
+    pub scope: Option<String>,
+    pub target_id: Option<String>,
+    pub org_id: Option<String>,
+    pub break_glass: Vec<String>,
+    pub schemas: Option<PathBuf>,
+    pub no_schemas: bool,
+    pub format: OutputFormat,
+    pub strict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help(&'static str),
     Version,
@@ -195,6 +235,7 @@ pub enum Command {
     Coverage(CoverageArgs),
     Diff(DiffArgs),
     Check(CheckArgs),
+    Import(ImportArgs),
 }
 
 /// Parse `argv` (excluding the program name).
@@ -211,6 +252,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         "coverage" => parse_coverage(rest),
         "diff" => parse_diff(rest),
         "check" => parse_check(rest),
+        "import" => parse_import(rest),
         other => Err(usage(format!("unknown command `{other}`"), USAGE)),
     }
 }
@@ -238,6 +280,14 @@ impl Parsed {
             .rev()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    fn all_values(&self, name: &str) -> Vec<String> {
+        self.values
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     fn switch(&self, name: &str) -> bool {
@@ -542,6 +592,54 @@ fn parse_check(args: &[String]) -> Result<Command, UsageError> {
     }))
 }
 
+fn parse_import(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &[
+            "--out",
+            "--scope",
+            "--target-id",
+            "--org-id",
+            "--break-glass",
+            "--schemas",
+            "--format",
+        ],
+        &["--rcp", "--no-schemas", "--strict"],
+        IMPORT_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(IMPORT_USAGE));
+    }
+    if parsed.positionals.is_empty() {
+        return Err(usage(
+            "missing required argument <file-or-dir>",
+            IMPORT_USAGE,
+        ));
+    }
+    for flag in ["--scope", "--target-id", "--org-id", "--break-glass"] {
+        if parsed.all_values(flag).iter().any(|v| v.trim().is_empty()) {
+            return Err(usage(
+                format!("option `{flag}` must not be empty"),
+                IMPORT_USAGE,
+            ));
+        }
+    }
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, IMPORT_USAGE)?;
+    Ok(Command::Import(ImportArgs {
+        inputs: parsed.positionals.iter().map(PathBuf::from).collect(),
+        out: parsed.value("--out").map(PathBuf::from),
+        rcp: parsed.switch("--rcp"),
+        scope: parsed.value("--scope").map(str::to_owned),
+        target_id: parsed.value("--target-id").map(str::to_owned),
+        org_id: parsed.value("--org-id").map(str::to_owned),
+        break_glass: parsed.all_values("--break-glass"),
+        schemas: parsed.value("--schemas").map(PathBuf::from),
+        no_schemas: parsed.switch("--no-schemas"),
+        format,
+        strict: parsed.switch("--strict"),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +782,104 @@ mod tests {
     }
 
     #[test]
+    fn parses_import_defaults() {
+        let cmd = parse(&argv(&["import", "legacy.json"]));
+        let Ok(Command::Import(i)) = cmd else {
+            panic!("expected import command, got {cmd:?}");
+        };
+        assert_eq!(i.inputs, vec![PathBuf::from("legacy.json")]);
+        assert_eq!(i.out, None);
+        assert!(!i.rcp && !i.no_schemas && !i.strict);
+        assert_eq!((i.scope, i.target_id, i.org_id), (None, None, None));
+        assert!(i.break_glass.is_empty());
+        assert_eq!(i.schemas, None);
+        assert_eq!(i.format, OutputFormat::Text);
+    }
+
+    #[test]
+    fn parses_import_with_all_options() {
+        let cmd = parse(&argv(&[
+            "import",
+            "legacy-scps/",
+            "extra.json",
+            "more/",
+            "--out",
+            "migrated.ts",
+            "--rcp",
+            "--scope=prod",
+            "--target-id",
+            "ou-ab12-prod0001",
+            "--org-id",
+            "o-org1234567",
+            "--break-glass",
+            "arn:aws:iam::*:role/BreakGlassA",
+            "--break-glass=arn:aws:iam::*:role/BreakGlassB",
+            "--schemas",
+            "pack.json",
+            "--no-schemas",
+            "--strict",
+            "--format",
+            "markdown",
+        ]));
+        let Ok(Command::Import(i)) = cmd else {
+            panic!("expected import command, got {cmd:?}");
+        };
+        assert_eq!(
+            i.inputs,
+            vec![
+                PathBuf::from("legacy-scps/"),
+                PathBuf::from("extra.json"),
+                PathBuf::from("more/")
+            ]
+        );
+        assert_eq!(i.out, Some(PathBuf::from("migrated.ts")));
+        assert!(i.rcp && i.no_schemas && i.strict);
+        assert_eq!(i.scope.as_deref(), Some("prod"));
+        assert_eq!(i.target_id.as_deref(), Some("ou-ab12-prod0001"));
+        assert_eq!(i.org_id.as_deref(), Some("o-org1234567"));
+        assert_eq!(
+            i.break_glass,
+            vec![
+                "arn:aws:iam::*:role/BreakGlassA".to_owned(),
+                "arn:aws:iam::*:role/BreakGlassB".to_owned()
+            ]
+        );
+        assert_eq!(i.schemas, Some(PathBuf::from("pack.json")));
+        assert_eq!(i.format, OutputFormat::Markdown);
+
+        let cmd = parse(&argv(&["import", "a.json", "--format=json"]));
+        let Ok(Command::Import(i)) = cmd else {
+            panic!("expected import command, got {cmd:?}");
+        };
+        assert_eq!(i.format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn rejects_bad_import_invocations() {
+        let bad: &[&[&str]] = &[
+            &["import"],
+            &["import", "--rcp"],
+            &["import", "a.json", "--bogus"],
+            &["import", "a.json", "--out"],
+            &["import", "a.json", "--format", "yaml"],
+            &["import", "a.json", "--strict=yes"],
+            &["import", "a.json", "--no-schemas=1"],
+            &["import", "a.json", "--break-glass", ""],
+            &["import", "a.json", "--scope="],
+        ];
+        for args in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, IMPORT_USAGE, "{args:?}");
+        }
+        let Err(err) = parse(&argv(&["import"])) else {
+            panic!("missing inputs must be rejected");
+        };
+        assert!(err.message.contains("<file-or-dir>"), "{}", err.message);
+    }
+
+    #[test]
     fn help_and_version() {
         assert_eq!(parse(&[]), Ok(Command::Help(USAGE)));
         assert_eq!(parse(&argv(&["--version"])), Ok(Command::Version));
@@ -699,6 +895,11 @@ mod tests {
             parse(&argv(&["check", "-h"])),
             Ok(Command::Help(CHECK_USAGE))
         );
+        assert_eq!(
+            parse(&argv(&["import", "--help"])),
+            Ok(Command::Help(IMPORT_USAGE))
+        );
+        assert!(USAGE.contains("import <file-or-dir>..."));
         assert!(USAGE.contains("Usage: poly <command>"));
         assert_eq!(BIN, "poly");
     }

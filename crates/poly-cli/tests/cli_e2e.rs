@@ -1,7 +1,8 @@
 //! End-to-end tests driving the compiled `poly` binary:
 //! `.ts` DSL -> Bun -> `PolicySpec` -> core -> `PolicyBundle` / `coverage.json` / Terraform,
 //! fail-closed diagnostics, simulation of the Golden 5 conformance suites, coverage tables,
-//! semantic bundle diffs with behavior flips (`poly diff`), and Day-2 health checks (`poly check`).
+//! semantic bundle diffs with behavior flips (`poly diff`), Day-2 health checks (`poly check`),
+//! and legacy AWS SCP/RCP import -> generated `@poly/dsl` -> compile round trips (`poly import`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -852,4 +853,499 @@ fn check_surfaces_expired_waivers_and_compile_errors() {
     let stdout = text(&out.stdout);
     assert!(stdout.contains("E_AWS_SCP_BUDGET_EXCEEDED"), "{stdout}");
     assert!(stdout.contains("FAIL: "), "{stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// poly import
+// ---------------------------------------------------------------------------
+
+const BREAK_GLASS: &str = "arn:aws:iam::*:role/OrgBreakGlass*";
+
+/// Write one legacy AWS Organizations policy document (`Version` + `Statement`) to `dir/name`.
+fn write_policy_doc(dir: &Path, name: &str, statements: serde_json::Value) -> PathBuf {
+    let doc = serde_json::json!({ "Version": "2012-10-17", "Statement": statements });
+    let path = dir.join(name);
+    let raw = serde_json::to_string_pretty(&doc).unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    fs::write(&path, raw).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    path
+}
+
+fn import_json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "import JSON report: {e}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        )
+    })
+}
+
+fn finding_kinds(report: &serde_json::Value) -> Vec<String> {
+    report["findings"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|f| f["kind"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sum_documents(report: &serde_json::Value, field: &str) -> u64 {
+    report["documents"]
+        .as_array()
+        .map(|docs| docs.iter().filter_map(|d| d[field].as_u64()).sum())
+        .unwrap_or_default()
+}
+
+/// True when an IAM statement's `Condition` excludes `principal` via `aws:PrincipalArn`.
+fn excludes_principal(stmt: &serde_json::Value, principal: &str) -> bool {
+    let Some(ops) = stmt["Condition"].as_object() else {
+        return false;
+    };
+    ops.values().any(|keys| match &keys["aws:PrincipalArn"] {
+        serde_json::Value::String(s) => s == principal,
+        serde_json::Value::Array(items) => items.iter().any(|v| v == principal),
+        _ => false,
+    })
+}
+
+#[test]
+fn import_legacy_scps_and_compile_generated_ts_end_to_end() {
+    let project = fresh_dir("import-roundtrip");
+    link_dsl_package(&project);
+    let legacy = project.join("legacy-scps");
+    fs::create_dir_all(&legacy).unwrap_or_else(|e| panic!("create legacy dir: {e}"));
+    write_policy_doc(
+        &legacy,
+        "01-regions.json",
+        serde_json::json!([{
+            "Sid": "DenyOutsideApprovedRegions",
+            "Effect": "Deny",
+            "NotAction": ["iam:*", "organizations:*", "route53:*", "sts:*", "support:*"],
+            "Resource": "*",
+            "Condition": {
+                "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "us-west-2"] },
+                "ArnNotLike": { "aws:PrincipalArn": [BREAK_GLASS] }
+            }
+        }]),
+    );
+    write_policy_doc(
+        &legacy,
+        "02-audit-and-custom.json",
+        serde_json::json!([
+            { "Sid": "FullAWSAccess", "Effect": "Allow", "Action": "*", "Resource": "*" },
+            {
+                "Sid": "ProtectCloudTrail",
+                "Effect": "Deny",
+                "Action": ["cloudtrail:StopLogging", "cloudtrail:DeleteTrail"],
+                "Resource": "*",
+                "Condition": { "ArnNotLike": { "aws:PrincipalArn": BREAK_GLASS } }
+            },
+            {
+                "Sid": "DenyLargeInstances",
+                "Effect": "Deny",
+                "Action": "ec2:RunInstances",
+                "Resource": "arn:aws:ec2:*:*:instance/*",
+                "Condition": {
+                    "StringNotEquals": { "ec2:InstanceType": ["t3.micro", "t3.small"] },
+                    "ArnNotLike": { "aws:PrincipalArn": BREAK_GLASS }
+                }
+            }
+        ]),
+    );
+    // Non-JSON files in the directory are ignored.
+    fs::write(legacy.join("README.md"), "legacy SCP export\n")
+        .unwrap_or_else(|e| panic!("write README.md: {e}"));
+
+    let migrated = project.join("migrated.ts");
+    let out = run(
+        &[
+            "import",
+            "legacy-scps",
+            "--out",
+            &path_str(&migrated),
+            "--target-id",
+            "r-ab12",
+            "--org-id",
+            "o-org1234567",
+            "--format",
+            "json",
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "import legacy-scps");
+    let report = import_json(&out);
+    assert_eq!(report["hasErrors"], false);
+    assert_eq!(report["hasWarnings"], false);
+    let names: Vec<&str> = report["documents"]
+        .as_array()
+        .map(|docs| docs.iter().filter_map(|d| d["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["01-regions.json", "02-audit-and-custom.json"]);
+    assert!(sum_documents(&report, "liftedControls") >= 2, "{report:#}");
+    assert!(sum_documents(&report, "escapeHatches") >= 1, "{report:#}");
+    assert_eq!(finding_kinds(&report), ["full_aws_access_allow"]);
+
+    let ts = fs::read_to_string(&migrated).unwrap_or_else(|e| panic!("read migrated.ts: {e}"));
+    assert_eq!(report["generatedTs"].as_str(), Some(ts.as_str()));
+    assert!(ts.contains("awsOrgId: \"o-org1234567\""), "{ts}");
+    assert!(
+        ts.contains("aws: [{ kind: \"root\", id: \"r-ab12\" }]"),
+        "{ts}"
+    );
+    assert!(ts.contains("controls.restrictRegions("), "{ts}");
+    assert!(ts.contains("controls.protectAuditLogging("), "{ts}");
+    assert!(ts.contains("escapeHatch.awsScp("), "{ts}");
+
+    // The generated file is a real @poly/dsl module: compile it through Bun.
+    let dist = project.join("dist");
+    let out = run(
+        &[
+            "compile",
+            &path_str(&migrated),
+            "--now",
+            NOW,
+            "--emit",
+            "all",
+            "--out",
+            &path_str(&dist),
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "compile migrated.ts");
+    let bundle: PolicyBundle = read_json(&dist.join("policy-bundle.v1.json"));
+    let tf_main = dist.join("tf/aws/main.tf.json");
+    assert!(tf_main.is_file(), "missing {}", tf_main.display());
+    let tf = fs::read_to_string(&tf_main).unwrap_or_else(|e| panic!("read main.tf.json: {e}"));
+    assert!(tf.contains("OrgBreakGlass*"), "{tf}");
+
+    assert!(!bundle.aws.scps.is_empty(), "no SCPs compiled");
+    let mut denies = 0usize;
+    for scp in &bundle.aws.scps {
+        let doc: serde_json::Value = serde_json::from_str(&scp.document_json)
+            .unwrap_or_else(|e| panic!("SCP document JSON: {e}"));
+        let statements = doc["Statement"].as_array().cloned().unwrap_or_default();
+        for stmt in statements.iter().filter(|s| s["Effect"] == "Deny") {
+            denies += 1;
+            assert!(
+                excludes_principal(stmt, BREAK_GLASS),
+                "SCP Deny statement lacks break-glass exclusion: {stmt:#}"
+            );
+        }
+    }
+    assert!(
+        denies >= 3,
+        "expected >= 3 compiled Deny statements, got {denies}"
+    );
+    assert!(
+        bundle
+            .aws
+            .scps
+            .iter()
+            .any(|scp| scp.document_json.contains("DenyLargeInstances")),
+        "escape-hatch Sid survives compilation"
+    );
+}
+
+#[test]
+fn import_missing_break_glass_warns_and_strict_fails() {
+    let dir = fresh_dir("import-warn");
+    let doc = write_policy_doc(
+        &dir,
+        "trail.json",
+        serde_json::json!([{
+            "Sid": "ProtectTrail",
+            "Effect": "Deny",
+            "Action": ["cloudtrail:StopLogging", "cloudtrail:DeleteTrail"],
+            "Resource": "*"
+        }]),
+    );
+    let doc = path_str(&doc);
+
+    let out = run(&["import", &doc], &dir);
+    assert_exit(&out, 0, "import missing break-glass (text)");
+    let stdout = text(&out.stdout);
+    assert!(stdout.starts_with("poly import: 1 document(s)"), "{stdout}");
+    assert!(
+        stdout.contains("[warning] missing_break_glass trail.json#ProtectTrail"),
+        "{stdout}"
+    );
+
+    let out = run(&["import", &doc, "--format", "markdown"], &dir);
+    assert_exit(&out, 0, "import missing break-glass (markdown)");
+    let md = text(&out.stdout);
+    assert!(md.starts_with("# Poly AWS import report\n"), "{md}");
+    assert!(md.contains("| warning | `missing_break_glass` |"), "{md}");
+
+    let out = run(&["import", &doc, "--strict"], &dir);
+    assert_exit(&out, 1, "import missing break-glass --strict");
+
+    // A custom break-glass principal replaces the default in the generated org.
+    let migrated = dir.join("custom-bg.ts");
+    let out = run(
+        &[
+            "import",
+            &doc,
+            "--break-glass",
+            "arn:aws:iam::*:role/EmergencyA",
+            "--break-glass",
+            "arn:aws:iam::*:role/EmergencyB",
+            "--scope",
+            "security",
+            "--out",
+            &path_str(&migrated),
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "import --break-glass --scope");
+    let ts = fs::read_to_string(&migrated).unwrap_or_else(|e| panic!("read custom-bg.ts: {e}"));
+    assert!(
+        ts.contains("\"arn:aws:iam::*:role/EmergencyA\", \"arn:aws:iam::*:role/EmergencyB\""),
+        "{ts}"
+    );
+    assert!(!ts.contains("OrgBreakGlass"), "{ts}");
+    assert!(ts.contains(".in(org.scopes.security)"), "{ts}");
+}
+
+#[test]
+fn import_lockout_risk_exits_1_but_still_writes_migrated_ts() {
+    let dir = fresh_dir("import-lockout");
+    link_dsl_package(&dir);
+    let doc = write_policy_doc(
+        &dir,
+        "lockout.json",
+        serde_json::json!([{
+            "Sid": "DenyOutsideEu",
+            "Effect": "Deny",
+            "Action": "*",
+            "Resource": "*",
+            "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["eu-west-1"] } }
+        }]),
+    );
+    let migrated = dir.join("out/nested/migrated.ts");
+    let out = run(
+        &[
+            "import",
+            &path_str(&doc),
+            "--out",
+            &path_str(&migrated),
+            "--format",
+            "json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 1, "import lockout risk");
+    let report = import_json(&out);
+    assert_eq!(report["hasErrors"], true);
+    assert!(
+        finding_kinds(&report).iter().any(|k| k == "lockout_risk"),
+        "{report:#}"
+    );
+    let ts = fs::read_to_string(&migrated)
+        .unwrap_or_else(|e| panic!("--out must still be written on lockout risk: {e}"));
+    assert!(
+        ts.contains(&format!("awsPrincipalArns: [\"{BREAK_GLASS}\"]")),
+        "migrated file configures break-glass:\n{ts}"
+    );
+    assert!(ts.contains("controls.restrictRegions("), "{ts}");
+
+    // Compiling the migrated file remediates the legacy lockout: every Deny gains break-glass.
+    let dist = dir.join("dist");
+    let out = run(
+        &[
+            "compile",
+            &path_str(&migrated),
+            "--now",
+            NOW,
+            "--emit",
+            "bundle",
+            "--out",
+            &path_str(&dist),
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "compile migrated lockout.ts");
+    let bundle: PolicyBundle = read_json(&dist.join("policy-bundle.v1.json"));
+    let denies: Vec<serde_json::Value> = bundle
+        .aws
+        .scps
+        .iter()
+        .filter_map(|scp| serde_json::from_str::<serde_json::Value>(&scp.document_json).ok())
+        .flat_map(|doc| doc["Statement"].as_array().cloned().unwrap_or_default())
+        .filter(|stmt| stmt["Effect"] == "Deny")
+        .collect();
+    assert!(!denies.is_empty(), "no compiled Deny statements");
+    assert!(
+        denies
+            .iter()
+            .all(|stmt| excludes_principal(stmt, BREAK_GLASS)),
+        "{denies:#?}"
+    );
+}
+
+#[test]
+fn import_schema_drift_is_reported_unless_no_schemas() {
+    let dir = fresh_dir("import-drift");
+    let doc = write_policy_doc(
+        &dir,
+        "coffee.json",
+        serde_json::json!([{
+            "Sid": "DenyCoffee",
+            "Effect": "Deny",
+            "Action": "s3:MakeCoffee",
+            "Resource": "*",
+            "Condition": { "ArnNotLike": { "aws:PrincipalArn": BREAK_GLASS } }
+        }]),
+    );
+    let doc = path_str(&doc);
+
+    let out = run(&["import", &doc, "--format", "json"], &dir);
+    assert_exit(&out, 0, "import schema drift");
+    let report = import_json(&out);
+    assert_eq!(report["hasWarnings"], true);
+    assert!(
+        finding_kinds(&report).iter().any(|k| k == "schema_drift"),
+        "{report:#}"
+    );
+    let drift = report["findings"]
+        .as_array()
+        .and_then(|items| items.iter().find(|f| f["kind"] == "schema_drift"))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        drift["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("s3:MakeCoffee")),
+        "{drift:#}"
+    );
+    assert_exit(
+        &run(&["import", &doc, "--strict"], &dir),
+        1,
+        "import schema drift --strict",
+    );
+
+    let out = run(&["import", &doc, "--no-schemas", "--format", "json"], &dir);
+    assert_exit(&out, 0, "import --no-schemas");
+    let report = import_json(&out);
+    assert!(
+        !finding_kinds(&report).iter().any(|k| k == "schema_drift"),
+        "{report:#}"
+    );
+    assert_exit(
+        &run(&["import", &doc, "--no-schemas", "--strict"], &dir),
+        0,
+        "import --no-schemas --strict",
+    );
+
+    // An explicit --schemas path that does not exist is an operating error.
+    assert_exit(
+        &run(&["import", &doc, "--schemas", "missing-pack.json"], &dir),
+        1,
+        "import --schemas missing",
+    );
+}
+
+#[test]
+fn import_rcp_lifts_enforce_data_perimeter() {
+    let dir = fresh_dir("import-rcp");
+    let doc = write_policy_doc(
+        &dir,
+        "perimeter.json",
+        serde_json::json!([{
+            "Sid": "EnforceOrgIdentities",
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": ["s3:*", "kms:*"],
+            "Resource": "*",
+            "Condition": {
+                "StringNotEqualsIfExists": { "aws:PrincipalOrgID": "o-a1b2c3d4e5" },
+                "BoolIfExists": { "aws:PrincipalIsAWSService": "false" }
+            }
+        }]),
+    );
+    let migrated = dir.join("perimeter.ts");
+    let out = run(
+        &[
+            "import",
+            &path_str(&doc),
+            "--rcp",
+            "--out",
+            &path_str(&migrated),
+            "--format",
+            "json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "import --rcp");
+    let report = import_json(&out);
+    assert_eq!(report["documents"][0]["isRcp"], true);
+    assert_eq!(
+        report["policies"][0]["mapping"],
+        serde_json::json!({ "type": "portable_control", "slug": "enforce_data_perimeter" })
+    );
+    let ts = fs::read_to_string(&migrated).unwrap_or_else(|e| panic!("read perimeter.ts: {e}"));
+    assert!(ts.contains("awsOrgId: \"o-a1b2c3d4e5\""), "{ts}");
+    assert!(ts.contains("controls.enforceDataPerimeter("), "{ts}");
+}
+
+#[test]
+fn import_malformed_json_and_bad_paths_fail_clearly() {
+    let dir = fresh_dir("import-bad");
+    fs::write(dir.join("broken.json"), "{ \"Version\": \"2012-10-17\", ")
+        .unwrap_or_else(|e| panic!("write broken.json: {e}"));
+    let migrated = dir.join("never.ts");
+    let out = run(
+        &["import", "broken.json", "--out", &path_str(&migrated)],
+        &dir,
+    );
+    assert_exit(&out, 1, "import malformed JSON");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("[error] invalid_document broken.json"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("is not valid JSON"), "{stdout}");
+    assert!(
+        !migrated.exists(),
+        "--out is skipped when nothing could be imported"
+    );
+    assert!(
+        text(&out.stderr).contains("not writing"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap_or_else(|e| panic!("create empty dir: {e}"));
+    let out = run(&["import", "empty", "--format", "json"], &dir);
+    assert_exit(&out, 1, "import empty dir");
+    let envelope = import_json(&out);
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["kind"], "io");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no *.json")),
+        "{envelope:#}"
+    );
+
+    let out = run(&["import", "does-not-exist.json"], &dir);
+    assert_exit(&out, 1, "import missing file");
+    assert!(
+        text(&out.stderr).contains("error[io]"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    assert_exit(&run(&["import"], &dir), 2, "import without inputs");
+    assert_exit(
+        &run(&["import", "broken.json", "--bogus"], &dir),
+        2,
+        "import unknown flag",
+    );
+    let help = run(&["import", "--help"], &dir);
+    assert_exit(&help, 0, "import --help");
+    assert!(text(&help.stdout).contains("Usage: poly import <file-or-dir>..."));
 }
