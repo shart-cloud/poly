@@ -585,7 +585,7 @@ fn gcp_custom_constraint_skips_unlisted_methods() {
 #[test]
 fn gcp_unknown_managed_constraint_and_cel_errors_fail_closed() {
     let mut bundle = golden("02-block-public-storage");
-    bundle.gcp.org_policies[1].constraint_name = "constraints/compute.vmExternalIpAccess".into();
+    bundle.gcp.org_policies[1].constraint_name = "constraints/compute.requireOsLogin".into();
     let v = gcp_vector(
         &["organizations/123456789"],
         "storage.googleapis.com/Bucket",

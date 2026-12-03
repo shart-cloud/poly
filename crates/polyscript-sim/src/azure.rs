@@ -14,8 +14,8 @@
 //!   `containsKey`, `notContainsKey`, `exists`, `less`, `lessOrEquals`, `greater`,
 //!   `greaterOrEquals`. String comparisons are case-insensitive, as in ARM.
 //! - `[*]` aliases evaluate the condition for every array element and AND the results.
-//! - Verified built-ins referenced by the Golden 5 are simulated by their published rules.
-//!   Any other built-in GUID is reported as unsimulated (fail-closed).
+//! - Verified built-ins referenced by the Golden 5 and the v0.2 controls are simulated by their
+//!   published rules. Any other built-in GUID is reported as unsimulated (fail-closed).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +37,16 @@ pub const BUILTIN_STORAGE_DISABLE_PUBLIC_NETWORK: &str = "b2982f36-99f2-4db5-8ef
 pub const BUILTIN_REQUIRE_TAG: &str = "871b6d14-10aa-478d-b590-94f262ecfa99";
 /// `Require a tag and its value on resources`.
 pub const BUILTIN_REQUIRE_TAG_AND_VALUE: &str = "1e30110a-5ceb-460c-a204-c1c3969c6d62";
+/// `Network interfaces should not have public IPs` (always `deny`).
+pub const BUILTIN_NETWORK_PUBLIC_IP_NIC_DENY: &str = "83a86a26-fd1f-447c-b59d-e51f44264114";
+/// `Storage accounts should prevent shared key access` (`effect` defaults to `Audit`).
+pub const BUILTIN_STORAGE_ALLOW_SHARED_KEY_AUDIT: &str = "8c6a50c6-9ffd-4ae7-986f-5fa6111f9a54";
+/// `Secure transfer to storage accounts should be enabled` (`effect` defaults to `Audit`).
+pub const BUILTIN_STORAGE_HTTPS_ONLY_AUDIT: &str = "404c3081-a854-4457-ae30-26a93ef643f9";
+/// `Storage accounts should have the specified minimum TLS version` (`effect` defaults to
+/// `Audit`, `minimumTlsVersion` to `TLS1_2`).
+pub const BUILTIN_STORAGE_MIN_TLS_AUDIT: &str = "fe83a0eb-a853-422d-aac2-1bffd182c5d0";
+const STORAGE_ACCOUNTS: &str = "Microsoft.Storage/storageAccounts";
 
 /// Simulated ARM resource payload.
 #[derive(Debug)]
@@ -313,7 +323,7 @@ fn resolve_definition(
     }
 }
 
-/// Published `policyRule`s of the verified built-ins exercised by the Golden 5.
+/// Published `policyRule`s of the verified built-ins exercised by the conformance suites.
 fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Value, String> {
     let guid = guid.to_ascii_lowercase();
     let tag_name = |params: &BTreeMap<String, Value>| -> Result<String, String> {
@@ -325,9 +335,7 @@ fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Valu
     };
     let rule = match guid.as_str() {
         BUILTIN_ALLOWED_LOCATIONS => {
-            params
-                .entry("effect".to_owned())
-                .or_insert_with(|| json!("Deny"));
+            default_param(params, "effect", json!("Deny"));
             json!({
                 "if": {"allOf": [
                     {"field": "location", "notIn": "[parameters('listOfAllowedLocations')]"},
@@ -338,12 +346,10 @@ fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Valu
             })
         }
         BUILTIN_STORAGE_DISABLE_PUBLIC_NETWORK => {
-            params
-                .entry("effect".to_owned())
-                .or_insert_with(|| json!("Audit"));
+            default_param(params, "effect", json!("Audit"));
             json!({
                 "if": {"allOf": [
-                    {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+                    {"field": "type", "equals": STORAGE_ACCOUNTS},
                     {"field": "Microsoft.Storage/storageAccounts/publicNetworkAccess",
                      "notEquals": "Disabled"}
                 ]},
@@ -359,6 +365,62 @@ fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Valu
                    "notEquals": "[parameters('tagValue')]"},
             "then": {"effect": "deny"}
         }),
+        // `[*]` ANDs per element, so `not(all elements lack a public IP)` denies a NIC with ANY
+        // public IP configuration, and allows private-only or empty `ipConfigurations`.
+        BUILTIN_NETWORK_PUBLIC_IP_NIC_DENY => json!({
+            "if": {"allOf": [
+                {"field": "type", "equals": "Microsoft.Network/networkInterfaces"},
+                {"not": {
+                    "field": "Microsoft.Network/networkInterfaces/ipconfigurations[*].publicIpAddress.id",
+                    "notLike": "*"
+                }}
+            ]},
+            "then": {"effect": "deny"}
+        }),
+        // `excludedManagedByResourceProviders` only exempts resources with a `managedBy`
+        // provider; simulated ARM payloads carry none, so the exclusion never applies.
+        BUILTIN_STORAGE_ALLOW_SHARED_KEY_AUDIT => {
+            default_param(params, "effect", json!("Audit"));
+            default_param(params, "excludedManagedByResourceProviders", json!([]));
+            json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": STORAGE_ACCOUNTS},
+                    {"field": "Microsoft.Storage/storageAccounts/allowSharedKeyAccess",
+                     "notEquals": false}
+                ]},
+                "then": {"effect": "[parameters('effect')]"}
+            })
+        }
+        // An absent property is treated as non-compliant (the published rule's pre-2019-04-01
+        // API-version branch): the request payload alone cannot prove the secure default.
+        BUILTIN_STORAGE_HTTPS_ONLY_AUDIT => {
+            default_param(params, "effect", json!("Audit"));
+            json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": STORAGE_ACCOUNTS},
+                    {"field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+                     "notEquals": true}
+                ]},
+                "then": {"effect": "[parameters('effect')]"}
+            })
+        }
+        // `TLS1_0` < `TLS1_1` < `TLS1_2` < `TLS1_3` orders correctly as strings.
+        BUILTIN_STORAGE_MIN_TLS_AUDIT => {
+            default_param(params, "effect", json!("Audit"));
+            default_param(params, "minimumTlsVersion", json!("TLS1_2"));
+            json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": STORAGE_ACCOUNTS},
+                    {"anyOf": [
+                        {"field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
+                         "exists": "false"},
+                        {"field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
+                         "less": "[parameters('minimumTlsVersion')]"}
+                    ]}
+                ]},
+                "then": {"effect": "[parameters('effect')]"}
+            })
+        }
         other => {
             return Err(format!(
                 "no simulation hook for built-in policy GUID `{other}`"
@@ -366,6 +428,11 @@ fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Valu
         }
     };
     Ok(rule)
+}
+
+/// Apply a built-in definition's `defaultValue` when the assignment leaves `name` unset.
+fn default_param(params: &mut BTreeMap<String, Value>, name: &str, value: Value) {
+    params.entry(name.to_owned()).or_insert(value);
 }
 
 /// Strip the ARM `{ "value": X }` wrapper from parameter values.
@@ -783,5 +850,174 @@ mod tests {
         );
         assert!(resolve_parameters(&json!("[concat('a','b')]"), &params).is_err());
         assert!(resolve_parameters(&json!("[parameters('missing')]"), &params).is_err());
+    }
+
+    fn builtin_effect(
+        guid: &str,
+        assigned: &[(&str, Value)],
+        resource: &ArmResource<'_>,
+    ) -> Option<String> {
+        let mut params: BTreeMap<String, Value> = assigned
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect();
+        let rule = builtin_rule(guid, &mut params).unwrap_or_else(|e| panic!("{e}"));
+        evaluate_rule(&rule, &params, resource).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn nic<'a>(properties: &'a Value, tags: &'a BTreeMap<String, String>) -> ArmResource<'a> {
+        ArmResource {
+            resource_type: "Microsoft.Network/networkInterfaces",
+            location: "eastus",
+            properties,
+            tags,
+        }
+    }
+
+    #[test]
+    fn nic_public_ip_builtin_denies_any_public_ip_configuration() {
+        let tags = BTreeMap::new();
+        let public = json!({"name": "pub", "publicIpAddress": {"id": "/subscriptions/s/pip"}});
+        let private = json!({"name": "priv", "privateIpAddress": "10.0.0.4"});
+        let deny = Some("deny".to_owned());
+        let cases = [
+            (json!({"ipConfigurations": [public.clone()]}), deny.clone()),
+            (json!({"ipConfigurations": [private.clone()]}), None),
+            (
+                json!({"ipConfigurations": [private.clone(), public.clone()]}),
+                deny.clone(),
+            ),
+            (
+                json!({"ipConfigurations": [public.clone(), private.clone()]}),
+                deny.clone(),
+            ),
+            (
+                json!({"ipConfigurations": [private.clone(), private.clone()]}),
+                None,
+            ),
+            (json!({"ipConfigurations": []}), None),
+            (json!({}), None),
+            (
+                json!({"ipConfigurations": [{"publicIpAddress": null}]}),
+                None,
+            ),
+            (
+                json!({"ipConfigurations": [{"publicIpAddress": {"id": null}}]}),
+                None,
+            ),
+        ];
+        for (props, expected) in cases {
+            let effect =
+                builtin_effect(BUILTIN_NETWORK_PUBLIC_IP_NIC_DENY, &[], &nic(&props, &tags));
+            assert_eq!(effect, expected, "{props}");
+        }
+        // The alias belongs to NICs only; other resource types are compliant.
+        let props = json!({"ipConfigurations": [public]});
+        assert_eq!(
+            builtin_effect(
+                BUILTIN_NETWORK_PUBLIC_IP_NIC_DENY,
+                &[],
+                &storage(&props, &tags)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn storage_shared_key_builtin_defaults_to_audit() {
+        let tags = BTreeMap::new();
+        let check = |props: Value, assigned: &[(&str, Value)]| {
+            builtin_effect(
+                BUILTIN_STORAGE_ALLOW_SHARED_KEY_AUDIT,
+                assigned,
+                &storage(&props, &tags),
+            )
+        };
+        let audit = Some("Audit".to_owned());
+        assert_eq!(check(json!({"allowSharedKeyAccess": true}), &[]), audit);
+        assert_eq!(check(json!({}), &[]), audit);
+        assert_eq!(check(json!({"allowSharedKeyAccess": false}), &[]), None);
+        assert_eq!(check(json!({"allowSharedKeyAccess": "False"}), &[]), None);
+        assert_eq!(
+            check(
+                json!({"allowSharedKeyAccess": true}),
+                &[("effect", json!("Deny"))]
+            ),
+            Some("Deny".to_owned())
+        );
+        let props = json!({"allowSharedKeyAccess": true});
+        assert_eq!(
+            builtin_effect(
+                BUILTIN_STORAGE_ALLOW_SHARED_KEY_AUDIT,
+                &[],
+                &nic(&props, &tags)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn storage_https_only_builtin_defaults_to_audit() {
+        let tags = BTreeMap::new();
+        let check = |props: Value, assigned: &[(&str, Value)]| {
+            builtin_effect(
+                BUILTIN_STORAGE_HTTPS_ONLY_AUDIT,
+                assigned,
+                &storage(&props, &tags),
+            )
+        };
+        let audit = Some("Audit".to_owned());
+        assert_eq!(
+            check(json!({"supportsHttpsTrafficOnly": false}), &[]),
+            audit
+        );
+        assert_eq!(check(json!({}), &[]), audit);
+        assert_eq!(check(json!({"supportsHttpsTrafficOnly": true}), &[]), None);
+        assert_eq!(
+            check(
+                json!({"supportsHttpsTrafficOnly": false}),
+                &[("effect", json!("Deny"))]
+            ),
+            Some("Deny".to_owned())
+        );
+        assert_eq!(
+            check(
+                json!({"supportsHttpsTrafficOnly": false}),
+                &[("effect", json!("Disabled"))]
+            ),
+            Some("Disabled".to_owned())
+        );
+    }
+
+    #[test]
+    fn storage_min_tls_builtin_orders_versions() {
+        let tags = BTreeMap::new();
+        let check = |version: Option<&str>, assigned: &[(&str, Value)]| {
+            let props = match version {
+                Some(v) => json!({"minimumTlsVersion": v}),
+                None => json!({}),
+            };
+            builtin_effect(
+                BUILTIN_STORAGE_MIN_TLS_AUDIT,
+                assigned,
+                &storage(&props, &tags),
+            )
+        };
+        let audit = Some("Audit".to_owned());
+        assert_eq!(check(Some("TLS1_0"), &[]), audit);
+        assert_eq!(check(Some("TLS1_1"), &[]), audit);
+        assert_eq!(check(Some("tls1_0"), &[]), audit);
+        assert_eq!(check(None, &[]), audit);
+        assert_eq!(check(Some("TLS1_2"), &[]), None);
+        assert_eq!(check(Some("TLS1_3"), &[]), None);
+        let tls13 = [("minimumTlsVersion", json!("TLS1_3"))];
+        assert_eq!(check(Some("TLS1_2"), &tls13), audit);
+        assert_eq!(check(Some("TLS1_3"), &tls13), None);
+        let deny = [
+            ("effect", json!("Deny")),
+            ("minimumTlsVersion", json!("TLS1_2")),
+        ];
+        assert_eq!(check(Some("TLS1_0"), &deny), Some("Deny".to_owned()));
+        assert_eq!(check(Some("TLS1_2"), &deny), None);
     }
 }
