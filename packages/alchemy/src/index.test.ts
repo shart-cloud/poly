@@ -324,8 +324,61 @@ describe("error propagation", () => {
       (b) => ({ ...b, gcp: { ...b.gcp, customConstraints: [] } }),
       "gcp_orgpol_folders_111222333_custom_protect_audit_log_sink",
     ],
+    [
+      "policyDefinitionReferenceIds on a non-initiative assignment",
+      (b) => ({
+        ...b,
+        azure: {
+          ...b.azure,
+          exemptions: (b.azure.exemptions ?? []).map((e) => ({ ...e, policyDefinitionReferenceIds: ["member_a"] })),
+        },
+      }),
+      "az_exempt_wv_sandbox_audit_test",
+    ],
     ["unsupported schemaVersion", (b) => ({ ...b, schemaVersion: "policy-bundle.v999" }), ""],
   ];
+
+  describe("member-scoped Azure exemptions (policyDefinitionReferenceIds)", () => {
+    const tags = loadGolden("03-require-tags-on-create");
+    const initiative = tags.azure.initiatives![0]!;
+    const withExemption = (referenceIds: Array<string>): PolicyBundle => ({
+      ...tags,
+      azure: {
+        ...tags.azure,
+        exemptions: [
+          {
+            logicalId: "az_exempt_member",
+            name: "ps-exempt-member",
+            scopeId: "mg-prod",
+            assignmentLogicalId: tags.azure.assignments![0]!.logicalId,
+            category: "Waiver",
+            expiresOn: "2027-06-01T00:00:00Z",
+            description: "member waiver",
+            waiverId: "wv-member",
+            policyDefinitionReferenceIds: referenceIds,
+          },
+        ],
+      },
+    });
+
+    it("preserves policyDefinitionReferenceIds verbatim in the exemption payload", async () => {
+      const member = initiative.members[0]!.referenceId;
+      const recording = makeRecordingGovernanceLayer();
+      await run(PolyscriptGuardrails(withExemption([member])).pipe(Effect.provide(recording.layer)));
+      const op = recording.operations().find((o) => o.kind === "azure.exemption");
+      expect(op?.payload).toMatchObject({ policyDefinitionReferenceIds: [member] });
+    });
+
+    it("fails closed when a referenceId is not a member of the assigned initiative", async () => {
+      const recording = makeRecordingGovernanceLayer();
+      const error = await run(
+        Effect.flip(PolyscriptGuardrails(withExemption(["no_such_member"])).pipe(Effect.provide(recording.layer))),
+      );
+      expect(error).toBeInstanceOf(PolicyBundleIntegrityError);
+      expect(error.logicalId).toBe("az_exempt_member");
+      expect(recording.operations()).toHaveLength(0);
+    });
+  });
 
   for (const [label, mutate, logicalId] of integrityCases) {
     it(`fails closed with PolicyBundleIntegrityError before any driver call: ${label}`, async () => {

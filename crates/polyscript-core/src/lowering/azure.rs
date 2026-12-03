@@ -10,9 +10,9 @@
 //! - Policies that target the same `(scope_id, enforcement_mode)` are bundled into one
 //!   deterministic Initiative (`PolicySetDefinition`) when there is more than one member, so
 //!   Azure's per-scope assignment limit is respected.
-//! - Policies with an active scope `Waiver` that lands on this assignment are kept out of the
-//!   shared Initiative: an `AzureExemption` exempts a whole assignment, and bundling would
-//!   silently widen the waiver to unrelated policies.
+//! - Waivered policies share that Initiative too: their `AzureExemption`s carry the waived
+//!   policy's member `policyDefinitionReferenceIds`, so sibling members stay enforced. Exemptions
+//!   on a direct (single-definition) assignment leave the reference IDs empty.
 //! - Assignment names are capped at ARM's 24-character limit with a stable hash suffix.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -471,32 +471,28 @@ impl PolicyCx<'_, '_> {
 // ---------------------------------------------------------------------------
 
 fn plan_assignments(plans: Vec<Plan>, state: &mut State) {
-    let mut shared: BTreeMap<String, Vec<Plan>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<Plan>> = BTreeMap::new();
     for plan in plans {
-        if plan.exemptions.is_empty() {
-            shared.entry(plan.scope_id.clone()).or_default().push(plan);
-        } else {
-            standalone(plan, state);
-        }
+        groups.entry(plan.scope_id.clone()).or_default().push(plan);
     }
 
-    for (scope_id, group) in shared {
+    for (scope_id, group) in groups {
         let member_count: usize = group.iter().map(|p| p.members.len()).sum();
         if member_count == 1 {
             for plan in group {
-                standalone(plan, state);
+                direct(plan, state);
             }
             continue;
         }
         assert!(
             member_count > 1,
-            "shared groups only hold plans with members"
+            "scope groups only hold plans with members"
         );
         let mode = enforcement_mode_slug(ENFORCEMENT_MODE);
         let init_id = format!("az_init_{}_{mode}", ident(&scope_id));
         let assign_id = format!("az_assign_{}_init_{mode}", ident(&scope_id));
         let display = format!("Polyscript Preventive Guardrails ({scope_id})");
-        let initiative = build_initiative(
+        let (initiative, reference_ids) = build_initiative(
             &init_id,
             &format!("ps-init-{scope_id}-{mode}"),
             display.clone(),
@@ -519,102 +515,122 @@ fn plan_assignments(plans: Vec<Plan>, state: &mut State) {
             source_policy_ids,
         );
         state.assignments.push(assignment);
-        for plan in &group {
+        assert!(
+            reference_ids.len() == group.len(),
+            "every bundled plan maps to its Initiative member reference IDs"
+        );
+        for (plan, refs) in group.iter().zip(reference_ids) {
+            assert!(
+                refs.len() == plan.members.len(),
+                "each plan member has exactly one Initiative reference ID"
+            );
             let mut ids = custom_ids(plan);
             ids.push(init_id.clone());
             ids.push(assign_id.clone());
+            // Member-scoped exemptions: the waiver covers only this policy's members, so
+            // sibling policies in the same Initiative stay enforced.
+            ids.extend(emit_exemptions(state, plan, &assign_id, refs));
             attribute(state, plan, ids);
         }
     }
 }
 
-/// Emit a dedicated assignment (direct, or per-policy Initiative for multi-member policies).
-fn standalone(plan: Plan, state: &mut State) {
+/// Emit a direct assignment of a plan's single built-in or custom definition.
+fn direct(plan: Plan, state: &mut State) {
     assert!(
-        !plan.members.is_empty(),
-        "standalone plans hold at least one member"
+        plan.members.len() == 1,
+        "direct assignments hold exactly one member"
     );
-    let scope = ident(&plan.scope_id);
-    let policy = ident(&plan.policy_id);
-    let assign_id = format!("az_assign_{scope}_{policy}");
-    let name_seed = format!("ps-{}-{}", plan.policy_id, plan.scope_id);
-    let mut ids = custom_ids(&plan);
-
-    let (policy_ref, params, display) = if let [member] = plan.members.as_slice() {
-        (
-            member.policy_ref.clone(),
-            member.parameter_values.clone(),
-            format!("{} ({})", member.display_name, plan.scope_id),
-        )
-    } else {
-        let init_id = format!("az_init_{scope}_{policy}");
-        let display = format!("Polyscript {} ({})", plan.policy_id, plan.scope_id);
-        let initiative = build_initiative(
-            &init_id,
-            &name_seed,
-            display.clone(),
-            format!(
-                "Azure Policy Initiative for `{}` on {} (kept separate so waiver exemptions stay scoped to this policy)",
-                plan.policy_id, plan.scope_id
-            ),
-            &plan.scope_id,
-            std::slice::from_ref(&plan),
-        );
-        state.initiatives.push(initiative);
-        ids.push(init_id.clone());
-        (
-            AzurePolicyRef::Initiative {
-                logical_id: init_id,
-            },
-            BTreeMap::new(),
-            display,
-        )
+    let Some(member) = plan.members.first() else {
+        return;
     };
-
+    let assign_id = format!(
+        "az_assign_{}_{}",
+        ident(&plan.scope_id),
+        ident(&plan.policy_id)
+    );
     let assignment = new_assignment(
         state,
         assign_id.clone(),
-        &name_seed,
-        display,
+        &format!("ps-{}-{}", plan.policy_id, plan.scope_id),
+        format!("{} ({})", member.display_name, plan.scope_id),
         &plan.scope_id,
-        policy_ref,
-        params,
+        member.policy_ref.clone(),
+        member.parameter_values.clone(),
         vec![plan.policy_id.clone()],
     );
     state.assignments.push(assignment);
+    let mut ids = custom_ids(&plan);
     ids.push(assign_id.clone());
-
-    for (waiver, exempt_scope_id) in &plan.exemptions {
-        let exempt_id = format!(
-            "az_exempt_{}_{}_{}_{}",
-            policy,
-            ident(&waiver.id),
-            ident(exempt_scope_id),
-            scope
-        );
-        let name = unique_name(
-            &mut state.exemption_names,
-            exempt_scope_id,
-            &format!("ps-exempt-{}-{}", waiver.id, plan.policy_id),
-            AZURE_RESOURCE_NAME_MAX,
-            &exempt_id,
-        );
-        state.exemptions.push(AzureExemption {
-            logical_id: exempt_id.clone(),
-            name,
-            scope_id: exempt_scope_id.clone(),
-            assignment_logical_id: assign_id.clone(),
-            category: "Waiver".to_owned(),
-            expires_on: waiver.expires_at.clone(),
-            description: format!("{} (owner: {})", waiver.reason, waiver.owner),
-            waiver_id: waiver.id.clone(),
-        });
-        ids.push(exempt_id);
-    }
-
+    // A direct assignment holds only this policy, so its exemptions cover the whole assignment.
+    ids.extend(emit_exemptions(state, &plan, &assign_id, Vec::new()));
     attribute(state, &plan, ids);
 }
 
+/// Emit one time-bound `AzureExemption` per active waiver landing on `assign_id`, scoped to
+/// `reference_ids` (empty when the assignment targets a single definition). Returns their IDs.
+fn emit_exemptions(
+    state: &mut State,
+    plan: &Plan,
+    assign_id: &str,
+    mut reference_ids: Vec<String>,
+) -> Vec<String> {
+    reference_ids.sort();
+    reference_ids.dedup();
+    let mut ids = Vec::with_capacity(plan.exemptions.len());
+    for (waiver, exempt_scope_id) in &plan.exemptions {
+        let exempt_id = format!(
+            "az_exempt_{}_{}_{}_{}",
+            ident(&plan.policy_id),
+            ident(&waiver.id),
+            ident(exempt_scope_id),
+            ident(&plan.scope_id)
+        );
+        if let Some(existing) = state
+            .exemptions
+            .iter_mut()
+            .find(|e| e.logical_id == exempt_id)
+        {
+            // The same policy reached this assignment via several logical scopes: widen the
+            // existing exemption to all of its members rather than emitting a duplicate.
+            assert!(
+                existing.assignment_logical_id == assign_id,
+                "an exemption logical ID always targets one assignment"
+            );
+            existing
+                .policy_definition_reference_ids
+                .extend(reference_ids.iter().cloned());
+            existing.policy_definition_reference_ids.sort();
+            existing.policy_definition_reference_ids.dedup();
+        } else {
+            let name = unique_name(
+                &mut state.exemption_names,
+                exempt_scope_id,
+                &format!("ps-exempt-{}-{}", waiver.id, plan.policy_id),
+                AZURE_RESOURCE_NAME_MAX,
+                &exempt_id,
+            );
+            state.exemptions.push(AzureExemption {
+                logical_id: exempt_id.clone(),
+                name,
+                scope_id: exempt_scope_id.clone(),
+                assignment_logical_id: assign_id.to_owned(),
+                category: "Waiver".to_owned(),
+                expires_on: waiver.expires_at.clone(),
+                description: format!("{} (owner: {})", waiver.reason, waiver.owner),
+                waiver_id: waiver.id.clone(),
+                policy_definition_reference_ids: reference_ids.clone(),
+            });
+        }
+        if !ids.contains(&exempt_id) {
+            ids.push(exempt_id);
+        }
+    }
+    ids
+}
+
+/// Build an Initiative over `plans`, returning it with each plan's member `reference_id`s
+/// (same order as `plans`).
 fn build_initiative(
     logical_id: &str,
     name_seed: &str,
@@ -622,12 +638,14 @@ fn build_initiative(
     description: String,
     scope_id: &str,
     plans: &[Plan],
-) -> AzureInitiative {
+) -> (AzureInitiative, Vec<Vec<String>>) {
     let mut seen = BTreeSet::new();
     let mut members = Vec::new();
     let mut sources = BTreeSet::new();
+    let mut per_plan = Vec::with_capacity(plans.len());
     for plan in plans {
         sources.insert(plan.policy_id.clone());
+        let mut plan_refs = Vec::with_capacity(plan.members.len());
         for member in &plan.members {
             let base = match &member.suffix {
                 Some(s) => ident(&format!("{}_{s}", plan.policy_id)),
@@ -639,12 +657,14 @@ fn build_initiative(
                 reference_id = format!("{base}_{n}");
                 n += 1;
             }
+            plan_refs.push(reference_id.clone());
             members.push(AzureInitiativeMember {
                 reference_id,
                 policy_ref: member.policy_ref.clone(),
                 parameter_values: member.parameter_values.clone(),
             });
         }
+        per_plan.push(plan_refs);
     }
     assert!(
         !members.is_empty(),
@@ -656,7 +676,7 @@ fn build_initiative(
             .all(|m| !matches!(m.policy_ref, AzurePolicyRef::Initiative { .. })),
         "Initiatives never nest other Initiatives"
     );
-    AzureInitiative {
+    let initiative = AzureInitiative {
         logical_id: logical_id.to_owned(),
         name: capped_name(&slug(name_seed), AZURE_RESOURCE_NAME_MAX, logical_id),
         display_name,
@@ -664,7 +684,8 @@ fn build_initiative(
         management_group_id: scope_id.to_owned(),
         members,
         source_policy_ids: sources.into_iter().collect(),
-    }
+    };
+    (initiative, per_plan)
 }
 
 #[allow(clippy::too_many_arguments)]

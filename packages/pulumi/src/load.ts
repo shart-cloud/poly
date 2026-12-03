@@ -246,6 +246,7 @@ function checkAzure(c: Checker, azure: Obj): void {
   for (const [ex, path] of c.items(azure, "exemptions", "$.azure")) {
     c.logicalId(ex, path);
     c.strs(ex, ["name", "scopeId", "category", "description", "waiverId"], path);
+    c.strArray(ex, "policyDefinitionReferenceIds", path, true);
     const expires = c.str(ex, "expiresOn", path);
     if (expires !== undefined && Number.isNaN(Date.parse(expires))) {
       c.fail(`${path}.expiresOn`, "expected an ISO 8601 timestamp");

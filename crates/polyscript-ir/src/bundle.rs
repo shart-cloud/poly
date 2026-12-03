@@ -203,6 +203,10 @@ pub struct AzureExemption {
     pub expires_on: String,
     pub description: String,
     pub waiver_id: String,
+    /// Optional member `referenceId`s inside an Initiative assignment exempted by this waiver.
+    /// Empty means the entire assignment is exempted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_definition_reference_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

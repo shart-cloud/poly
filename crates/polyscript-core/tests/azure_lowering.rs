@@ -584,7 +584,7 @@ fn custom_definitions_deduplicate_across_scopes() {
 }
 
 #[test]
-fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
+fn waivered_policy_shares_initiative_with_member_scoped_exemption() {
     let pack = schema_pack();
     let mut waived = policy("public-storage", &["root"], public_storage());
     waived.waivers.push(Waiver {
@@ -613,23 +613,24 @@ fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
     let b = bundle_of(&out, "waiver");
     let az = &b.azure;
 
-    // The waivered policy is NOT folded into the shared Initiative (exemptions are per assignment).
+    // The waivered policy shares the scope's single Initiative + assignment with its siblings.
     assert_eq!(az.initiatives.len(), 1);
-    assert_eq!(az.initiatives[0].source_policy_ids, ["cmk", "regions"]);
-    assert_eq!(az.assignments.len(), 2);
-    let storage_assign = az
-        .assignments
-        .iter()
-        .find(|a| a.source_policy_ids == ["public-storage"])
-        .unwrap_or_else(|| panic!("dedicated storage assignment"));
-    assert!(matches!(
+    let init = &az.initiatives[0];
+    assert_eq!(init.source_policy_ids, ["cmk", "public-storage", "regions"]);
+    assert_eq!(az.assignments.len(), 1);
+    let storage_assign = &az.assignments[0];
+    assert_eq!(
         storage_assign.policy_ref,
-        AzurePolicyRef::Builtin { .. }
-    ));
+        AzurePolicyRef::Initiative {
+            logical_id: init.logical_id.clone()
+        }
+    );
 
+    // The exemption is scoped to the waived policy's Initiative member only.
     assert_eq!(az.exemptions.len(), 1);
     let ex = &az.exemptions[0];
     assert_eq!(ex.assignment_logical_id, storage_assign.logical_id);
+    assert_eq!(ex.policy_definition_reference_ids, ["public_storage"]);
     assert_eq!(ex.scope_id, "mg-sandbox");
     assert_eq!(ex.expires_on, "2027-06-01T00:00:00Z");
     assert_eq!(ex.category, "Waiver");
@@ -644,7 +645,11 @@ fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
         .unwrap_or_else(|| panic!("coverage"));
     assert_eq!(
         entry.artifact_logical_ids,
-        [storage_assign.logical_id.clone(), ex.logical_id.clone()]
+        [
+            init.logical_id.clone(),
+            storage_assign.logical_id.clone(),
+            ex.logical_id.clone()
+        ]
     );
 
     let public = json!({"publicNetworkAccess": "Enabled",
@@ -688,11 +693,11 @@ fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
             "deny",
             st,
             "eastus",
-            public,
+            public.clone(),
             json!({}),
         ),
     );
-    // The waiver does not leak to the other bundled policies in the sandbox.
+    // The waiver does not leak to sibling members of the SAME Initiative in the sandbox.
     assert_vector(
         &b,
         &arm_vector(
@@ -706,10 +711,124 @@ fn waivered_policy_gets_dedicated_assignment_and_time_bound_exemption() {
             json!({}),
         ),
     );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "regions-still-enforced",
+            &sandbox,
+            NOW,
+            "deny",
+            st,
+            "japaneast",
+            public,
+            json!({}),
+        ),
+    );
 }
 
 #[test]
-fn waivered_multi_tag_policy_gets_per_policy_initiative() {
+fn waivered_and_unwaivered_siblings_bundle_into_one_initiative_and_assignment() {
+    let pack = schema_pack();
+    let mut waived = policy("cmk", &["root"], cmk());
+    waived.waivers.push(Waiver {
+        id: "wv-cmk".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: None,
+        owner: "sec@example.com".to_owned(),
+        reason: "migration".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let s = spec(vec![
+        waived,
+        policy("public-storage", &["root"], public_storage()),
+    ]);
+    let out = compile_with(&s, &pack);
+    assert_no_drift(&out, "siblings");
+    let b = bundle_of(&out, "siblings");
+    let az = &b.azure;
+
+    assert_eq!(az.initiatives.len(), 1, "{az:#?}");
+    assert_eq!(az.assignments.len(), 1, "{az:#?}");
+    let init = &az.initiatives[0];
+    let refs: Vec<&str> = init
+        .members
+        .iter()
+        .map(|m| m.reference_id.as_str())
+        .collect();
+    assert_eq!(refs, ["cmk", "public_storage"]);
+    assert_eq!(az.exemptions.len(), 1);
+    let ex = &az.exemptions[0];
+    assert_eq!(ex.assignment_logical_id, az.assignments[0].logical_id);
+    assert_eq!(ex.scope_id, "mg-sandbox");
+    assert_eq!(
+        ex.policy_definition_reference_ids,
+        ["cmk"],
+        "only the waived policy's member is exempted"
+    );
+
+    let st = "Microsoft.Storage/storageAccounts";
+    let sandbox = ["mg-root", "mg-sandbox"];
+    let platform_keys_private = json!({"publicNetworkAccess": "Disabled", "encryption": {"keySource": "Microsoft.Storage"}});
+    let cmk_public = json!({"publicNetworkAccess": "Enabled", "encryption": {"keySource": "Microsoft.Keyvault"}});
+    // Waived member (CMK) is exempted in the sandbox before expiry...
+    assert_vector(
+        &b,
+        &arm_vector(
+            "cmk-waived",
+            &sandbox,
+            NOW,
+            "allow",
+            st,
+            "eastus",
+            platform_keys_private.clone(),
+            json!({}),
+        ),
+    );
+    // ...but the unwaived sibling in the SAME Initiative still denies there.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "sibling-denies",
+            &sandbox,
+            NOW,
+            "deny",
+            st,
+            "eastus",
+            cmk_public,
+            json!({}),
+        ),
+    );
+    // Outside the waiver scope, and after expiry, the waived member denies again.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "cmk-prod",
+            &["mg-root", "mg-prod"],
+            NOW,
+            "deny",
+            st,
+            "eastus",
+            platform_keys_private.clone(),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "cmk-expired",
+            &sandbox,
+            "2027-06-02T00:00:00Z",
+            "deny",
+            st,
+            "eastus",
+            platform_keys_private,
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn waivered_multi_tag_policy_exempts_all_its_initiative_members() {
     let pack = schema_pack();
     let mut p = policy(
         "tags",
@@ -726,12 +845,16 @@ fn waivered_multi_tag_policy_gets_per_policy_initiative() {
     });
     let b = bundle_of(&compile_with(&spec(vec![p]), &pack), "tags-waiver");
     assert_eq!(b.azure.initiatives.len(), 1);
-    assert_eq!(b.azure.initiatives[0].logical_id, "az_init_mg_root_tags");
+    assert_eq!(b.azure.initiatives[0].logical_id, "az_init_mg_root_default");
     assert_eq!(b.azure.assignments.len(), 1);
     assert_eq!(b.azure.exemptions.len(), 1);
     assert_eq!(
         b.azure.exemptions[0].assignment_logical_id,
         b.azure.assignments[0].logical_id
+    );
+    assert_eq!(
+        b.azure.exemptions[0].policy_definition_reference_ids,
+        ["tags_env", "tags_owner"]
     );
 }
 
@@ -821,7 +944,9 @@ fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
     let out = compile_with(&s, &pack);
     assert_no_drift(&out, "long");
     let b = bundle_of(&out, "long");
-    assert_eq!(b.azure.assignments.len(), 4);
+    // Both policies share one Initiative assignment per subscription.
+    assert_eq!(b.azure.assignments.len(), 2);
+    assert_eq!(b.azure.initiatives.len(), 2);
     assert_assignment_names_capped(&b.azure.assignments);
     let names: BTreeSet<(&str, &str)> = b
         .azure
@@ -829,12 +954,15 @@ fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
         .iter()
         .map(|a| (a.scope_id.as_str(), a.name.as_str()))
         .collect();
-    assert_eq!(names.len(), 4, "names are unique per scope");
+    assert_eq!(names.len(), 2, "names are unique per scope");
     // Deterministic across compiles.
     let again = bundle_of(&compile_with(&s, &pack), "long-again");
     assert_eq!(again.azure, b.azure);
-    // Each subscription exempts itself from its own assignment only.
+    // Each subscription exempts itself from its own assignment, for the waived member only.
     assert_eq!(b.azure.exemptions.len(), 2);
+    assert!(b.azure.exemptions.iter().all(
+        |e| e.policy_definition_reference_ids == ["a_very_long_policy_identifier_for_regions"]
+    ));
 }
 
 #[test]

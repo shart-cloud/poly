@@ -140,6 +140,10 @@ export class AzureGuardrails extends pulumi.ComponentResource {
           expiresOn: ex.expiresOn,
           description: ex.description,
           metadata: { polyscriptWaiverId: ex.waiverId },
+          // Member-scoped waiver: only these Initiative members are exempted.
+          ...(ex.policyDefinitionReferenceIds?.length
+            ? { policyDefinitionReferenceIds: ex.policyDefinitionReferenceIds }
+            : {}),
         },
         parent,
       );

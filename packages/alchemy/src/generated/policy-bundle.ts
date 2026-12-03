@@ -109,6 +109,10 @@ export interface AzureExemption {
   expiresOn: string;
   logicalId: string;
   name: string;
+  /**
+   * Optional member `referenceId`s inside an Initiative assignment exempted by this waiver. Empty means the entire assignment is exempted.
+   */
+  policyDefinitionReferenceIds?: Array<string> | undefined;
   scopeId: string;
   waiverId: string;
 }

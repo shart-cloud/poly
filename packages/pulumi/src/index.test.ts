@@ -235,6 +235,9 @@ function expectedRegistrations(bundle: PolicyBundle): Registration[] {
         expiresOn: ex.expiresOn,
         description: ex.description,
         metadata: { polyscriptWaiverId: ex.waiverId },
+        ...(ex.policyDefinitionReferenceIds?.length
+          ? { policyDefinitionReferenceIds: ex.policyDefinitionReferenceIds }
+          : {}),
       },
     });
   }
@@ -391,6 +394,35 @@ describe("PolyscriptGuardrails golden parity (pulumi.runtime.setMocks)", () => {
     });
   }
 
+  it("passes member-scoped policyDefinitionReferenceIds through to PolicyExemption", async () => {
+    const b = clone(GOLDENS.find((g) => g.name === "03-require-tags-on-create")!.bundle);
+    const assignment = b.azure.assignments![0]!;
+    const member = b.azure.initiatives![0]!.members[0]!.referenceId;
+    b.azure.exemptions = [
+      {
+        logicalId: "az_exempt_member",
+        name: "ps-exempt-member",
+        scopeId: "mg-prod",
+        assignmentLogicalId: assignment.logicalId,
+        category: "Waiver",
+        expiresOn: "2027-06-01T00:00:00Z",
+        description: "member waiver",
+        waiverId: "wv-member",
+        policyDefinitionReferenceIds: [member],
+      },
+    ];
+    await deploy(loadPolicyBundle(b));
+    const actual = cloudResources().sort(byName);
+    expect(actual).toEqual(expectedRegistrations(b).sort(byName));
+    const exemption = actual.find((r) => r.type === T.azExemption);
+    expect(exemption?.inputs["policyDefinitionReferenceIds"]).toEqual([member]);
+    // Whole-assignment exemptions (golden 05) never send an empty list.
+    registrations = [];
+    await deploy(clone(GOLDENS.find((g) => g.name === "05-org-edge-cases")!.bundle));
+    const whole = cloudResources().find((r) => r.type === T.azExemption);
+    expect(whole?.inputs).not.toHaveProperty("policyDefinitionReferenceIds");
+  });
+
   it("wires dependsOn from org policies to bundle custom constraints (04, 05)", async () => {
     for (const golden of GOLDENS) {
       const custom = golden.bundle.gcp.customConstraints ?? [];
@@ -498,6 +530,14 @@ describe("loadPolicyBundle", () => {
       "$.azure.assignments[0].enforcementMode: expected one of Default | DoNotEnforce",
     ]);
     expect(issuesOf(g)).toEqual(["$.gcp.orgPolicies[0].rules[0].enforce: expected boolean | null"]);
+  });
+
+  it("validates optional policyDefinitionReferenceIds as string[]", () => {
+    const b = clone(base);
+    b.azure.exemptions![0]!.policyDefinitionReferenceIds = ["member_a"];
+    expect(loadPolicyBundle(b)).toBe(b);
+    (b.azure.exemptions![0] as { policyDefinitionReferenceIds: unknown }).policyDefinitionReferenceIds = [1];
+    expect(issuesOf(b)).toEqual(["$.azure.exemptions[0].policyDefinitionReferenceIds: expected string[]"]);
   });
 
   it("PolyscriptGuardrails fails closed on an invalid bundle before declaring resources", () => {

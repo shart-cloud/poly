@@ -4,7 +4,9 @@
 //! - Assignments whose `scopeId` is any scope on `vector.target_path` apply, unless
 //!   `enforcementMode` is `DoNotEnforce`.
 //! - An `AzureExemption` on any scope of the path for that assignment exempts the request only
-//!   while `nowUtc < expiresOn` (expired exemptions grant nothing).
+//!   while `nowUtc < expiresOn` (expired exemptions grant nothing). An exemption with empty
+//!   `policyDefinitionReferenceIds` exempts the whole assignment; a non-empty list exempts only
+//!   the Initiative members with those `referenceId`s, so sibling members stay enforced.
 //! - Initiatives are expanded to their members; `[parameters('x')]` references resolve against
 //!   the assignment's parameter values (then the definition's `defaultValue`).
 //! - Custom `policyRule` trees: `allOf`, `anyOf`, `not`, `field` / `value` conditions with
@@ -15,7 +17,7 @@
 //! - Verified built-ins referenced by the Golden 5 are simulated by their published rules.
 //!   Any other built-in GUID is reported as unsimulated (fail-closed).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -48,6 +50,8 @@ pub(crate) struct ArmResource<'a> {
 /// One concrete policy definition to evaluate, with its resolved parameter values.
 #[derive(Debug)]
 struct ResolvedPolicy {
+    /// Initiative member `referenceId`; `None` for a direct single-definition assignment.
+    reference_id: Option<String>,
     label: String,
     rule: Value,
     params: BTreeMap<String, Value>,
@@ -91,19 +95,19 @@ pub(crate) fn evaluate(
             eval.trace(format!("{where_}: enforcementMode DoNotEnforce, skipped"));
             continue;
         }
-        match exemption_for(bundle, assignment, &vector.target_path, now, eval) {
-            Ok(Some(exemption)) => {
+        let exempted = match exemption_for(bundle, assignment, &vector.target_path, now, eval) {
+            Ok(Exempted::Assignment(exemption)) => {
                 eval.trace(format!(
                     "{where_}: exempted by active exemption {exemption}"
                 ));
                 continue;
             }
-            Ok(None) => {}
+            Ok(Exempted::Members(members)) => members,
             Err(e) => {
                 eval.unsimulated(format!("{where_}: {e}"));
                 continue;
             }
-        }
+        };
         let policies = match expand_assignment(bundle, assignment) {
             Ok(p) => p,
             Err(e) => {
@@ -111,7 +115,19 @@ pub(crate) fn evaluate(
                 continue;
             }
         };
+        if let Err(e) = check_member_exemptions(&exempted, &policies) {
+            eval.unsimulated(format!("{where_}: {e}"));
+            continue;
+        }
         for policy in policies {
+            let member_exemption = policy.reference_id.as_ref().and_then(|r| exempted.get(r));
+            if let Some(exemption) = member_exemption {
+                eval.trace(format!(
+                    "{where_} / {}: member exempted by active exemption {exemption}",
+                    policy.label
+                ));
+                continue;
+            }
             apply_policy(&where_, assignment, &policy, &resource, eval);
         }
     }
@@ -138,14 +154,24 @@ fn apply_policy(
     }
 }
 
-/// Returns the logical ID of an active exemption covering `assignment` on the path, if any.
+/// Active exemptions covering one assignment on the request's scope path.
+#[derive(Debug)]
+enum Exempted {
+    /// An exemption without `policyDefinitionReferenceIds` covers the whole assignment.
+    Assignment(String),
+    /// Initiative member `referenceId` -> description of the active exemption covering it.
+    Members(BTreeMap<String, String>),
+}
+
+/// Collects active exemptions covering `assignment` on the path (whole-assignment wins).
 fn exemption_for(
     bundle: &AzureBundle,
     assignment: &AzureAssignment,
     target_path: &[String],
     now: Instant,
     eval: &mut Evaluation,
-) -> Result<Option<String>, String> {
+) -> Result<Exempted, String> {
+    let mut members = BTreeMap::new();
     for exemption in &bundle.exemptions {
         if exemption.assignment_logical_id != assignment.logical_id
             || !target_path.contains(&exemption.scope_id)
@@ -154,18 +180,50 @@ fn exemption_for(
         }
         let expires = parse_rfc3339(&exemption.expires_on)
             .map_err(|e| format!("exemption `{}` expiresOn: {e}", exemption.logical_id))?;
-        if now < expires {
-            return Ok(Some(format!(
-                "{} (scope {}, expires {expires})",
+        if now >= expires {
+            eval.trace(format!(
+                "exemption {} @ {} EXPIRED at {expires} (now {now}); grants nothing",
                 exemption.logical_id, exemption.scope_id
-            )));
+            ));
+            continue;
         }
-        eval.trace(format!(
-            "exemption {} @ {} EXPIRED at {expires} (now {now}); grants nothing",
+        let description = format!(
+            "{} (scope {}, expires {expires})",
             exemption.logical_id, exemption.scope_id
-        ));
+        );
+        if exemption.policy_definition_reference_ids.is_empty() {
+            return Ok(Exempted::Assignment(description));
+        }
+        if !matches!(assignment.policy_ref, AzurePolicyRef::Initiative { .. }) {
+            return Err(format!(
+                "exemption `{}` lists policyDefinitionReferenceIds but assignment `{}` does not target an Initiative",
+                exemption.logical_id, assignment.logical_id
+            ));
+        }
+        for reference_id in &exemption.policy_definition_reference_ids {
+            members
+                .entry(reference_id.clone())
+                .or_insert_with(|| description.clone());
+        }
     }
-    Ok(None)
+    Ok(Exempted::Members(members))
+}
+
+/// ARM rejects exemptions naming `referenceId`s absent from the assigned Initiative.
+fn check_member_exemptions(
+    exempted: &BTreeMap<String, String>,
+    policies: &[ResolvedPolicy],
+) -> Result<(), String> {
+    let known: BTreeSet<&str> = policies
+        .iter()
+        .filter_map(|p| p.reference_id.as_deref())
+        .collect();
+    match exempted.keys().find(|r| !known.contains(r.as_str())) {
+        Some(unknown) => Err(format!(
+            "exemption references unknown Initiative member `{unknown}`"
+        )),
+        None => Ok(()),
+    }
 }
 
 fn expand_assignment(
@@ -187,12 +245,9 @@ fn expand_assignment(
                     params.insert(name, resolve_parameters(&value, &assignment_params)?);
                 }
                 let label = format!("{}:{}", initiative.logical_id, member.reference_id);
-                out.push(resolve_definition(
-                    bundle,
-                    &member.policy_ref,
-                    label,
-                    params,
-                )?);
+                let mut policy = resolve_definition(bundle, &member.policy_ref, label, params)?;
+                policy.reference_id = Some(member.reference_id.clone());
+                out.push(policy);
             }
             Ok(out)
         }
@@ -226,6 +281,7 @@ fn resolve_definition(
         AzurePolicyRef::Builtin { guid, .. } => {
             let rule = builtin_rule(guid, &mut params)?;
             Ok(ResolvedPolicy {
+                reference_id: None,
                 label,
                 rule,
                 params,
@@ -245,6 +301,7 @@ fn resolve_definition(
                 }
             }
             Ok(ResolvedPolicy {
+                reference_id: None,
                 label,
                 rule: definition.policy_rule.clone(),
                 params,

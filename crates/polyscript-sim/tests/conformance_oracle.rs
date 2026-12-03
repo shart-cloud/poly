@@ -354,6 +354,93 @@ fn azure_initiative_members_are_expanded_with_parameters() {
     );
 }
 
+fn member_exemption(reference_ids: &[&str]) -> polyscript_ir::AzureExemption {
+    polyscript_ir::AzureExemption {
+        logical_id: "az_exempt_member".into(),
+        name: "ps-exempt-member".into(),
+        scope_id: "mg-prod".into(),
+        assignment_logical_id: "az_assign_mg_prod_init_default".into(),
+        category: "Waiver".into(),
+        expires_on: "2027-06-01T00:00:00Z".into(),
+        description: "member waiver".into(),
+        waiver_id: "wv-member".into(),
+        policy_definition_reference_ids: reference_ids.iter().map(|r| (*r).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn azure_member_scoped_exemption_exempts_only_listed_initiative_members() {
+    let path = ["mg-root", "mg-prod"];
+    let untagged = || {
+        azure_vector(
+            &path,
+            "Microsoft.Compute/virtualMachines",
+            json!({}),
+            "2026-12-02T00:00:00Z",
+        )
+    };
+
+    // Member A (`env`) exempted: sibling member B (`owner`) in the SAME Initiative still denies.
+    let mut bundle = golden("03-require-tags-on-create");
+    bundle
+        .azure
+        .exemptions
+        .push(member_exemption(&["require_tags_on_create_env"]));
+    let result = evaluate_vector(&bundle, &untagged());
+    assert!(result.passed, "{}", result.failure_report());
+    assert_eq!(result.decision, ExpectedDecision::Deny);
+    assert_eq!(result.matched_artifacts.len(), 1, "{:#?}", result.trace);
+    assert!(
+        result.matched_artifacts[0]
+            .ends_with("az_init_mg_prod_default:require_tags_on_create_owner")
+    );
+    assert!(trace_contains(
+        &result,
+        "require_tags_on_create_env: member exempted by active exemption az_exempt_member"
+    ));
+
+    // After expiry the member exemption grants nothing: both members deny again.
+    let mut expired = untagged();
+    expired.now_utc = "2027-06-01T00:00:00Z".into();
+    let result = evaluate_vector(&bundle, &expired);
+    assert_eq!(result.matched_artifacts.len(), 2, "{:#?}", result.trace);
+
+    // Exempting every member allows; an empty list exempts the whole assignment.
+    for refs in [
+        &["require_tags_on_create_env", "require_tags_on_create_owner"][..],
+        &[][..],
+    ] {
+        let mut bundle = golden("03-require-tags-on-create");
+        bundle.azure.exemptions.push(member_exemption(refs));
+        let result = evaluate_vector(&bundle, &untagged());
+        assert_eq!(result.decision, ExpectedDecision::Allow, "{refs:?}");
+        assert!(result.unsimulated.is_empty(), "{:#?}", result.unsimulated);
+    }
+
+    // A referenceId absent from the Initiative is invalid ARM: fail closed (unsimulated).
+    let mut bundle = golden("03-require-tags-on-create");
+    bundle
+        .azure
+        .exemptions
+        .push(member_exemption(&["no_such_member"]));
+    let result = evaluate_vector(&bundle, &untagged());
+    assert!(!result.passed);
+    assert!(result.unsimulated[0].contains("unknown Initiative member `no_such_member`"));
+
+    // referenceIds on a direct (non-Initiative) assignment are invalid ARM too.
+    let mut bundle = golden("02-block-public-storage");
+    bundle.azure.exemptions[0].policy_definition_reference_ids = vec!["x".into()];
+    let v = azure_vector(
+        &["mg-root", "mg-sandbox"],
+        "Microsoft.Storage/storageAccounts",
+        json!({"publicNetworkAccess": "Enabled"}),
+        "2026-12-02T00:00:00Z",
+    );
+    let result = evaluate_vector(&bundle, &v);
+    assert!(!result.passed);
+    assert!(result.unsimulated[0].contains("does not target an Initiative"));
+}
+
 #[test]
 fn azure_do_not_enforce_assignments_are_skipped() {
     let mut bundle = golden("01-restrict-regions");

@@ -141,6 +141,8 @@ export const planAzure = (azure: AzureBundle): Effect.Effect<GuardrailPlan, Poli
   Effect.gen(function* () {
     const plan: Array<PlannedGuardrailResource> = [];
     const kinds = new Map<string, GovernanceResourceKind>();
+    const initiativeMembers = new Map<string, ReadonlySet<string>>();
+    const assignmentInitiative = new Map<string, string | undefined>();
     const expect = (from: string, ref: string, want: GovernanceResourceKind) =>
       kinds.get(ref) === want
         ? Effect.void
@@ -162,6 +164,7 @@ export const planAzure = (azure: AzureBundle): Effect.Effect<GuardrailPlan, Poli
         }
       }
       kinds.set(initiative.logicalId, "azure.initiative");
+      initiativeMembers.set(initiative.logicalId, new Set(initiative.members.map((m) => m.referenceId)));
       plan.push(planned("azure.initiative", initiative.logicalId, deps, initiative));
     }
     for (const assignment of azure.assignments ?? []) {
@@ -170,10 +173,31 @@ export const planAzure = (azure: AzureBundle): Effect.Effect<GuardrailPlan, Poli
         yield* expect(assignment.logicalId, ref.logicalId, ref.kind === "custom" ? "azure.customDefinition" : "azure.initiative");
       }
       kinds.set(assignment.logicalId, "azure.assignment");
+      assignmentInitiative.set(assignment.logicalId, ref.kind === "initiative" ? ref.logicalId : undefined);
       plan.push(planned("azure.assignment", assignment.logicalId, refDependency(ref), assignment));
     }
     for (const exemption of azure.exemptions ?? []) {
       yield* expect(exemption.logicalId, exemption.assignmentLogicalId, "azure.assignment");
+      // Member-scoped exemptions (`policyDefinitionReferenceIds`) must name members of the
+      // Initiative their assignment targets; ARM rejects anything else.
+      const referenceIds = exemption.policyDefinitionReferenceIds ?? [];
+      if (referenceIds.length > 0) {
+        const initiative = assignmentInitiative.get(exemption.assignmentLogicalId);
+        const members = initiative === undefined ? undefined : initiativeMembers.get(initiative);
+        if (members === undefined) {
+          return yield* integrity(
+            exemption.logicalId,
+            `${exemption.logicalId} lists policyDefinitionReferenceIds but ${exemption.assignmentLogicalId} does not assign an initiative`,
+          );
+        }
+        const unknown = referenceIds.find((r) => !members.has(r));
+        if (unknown !== undefined) {
+          return yield* integrity(
+            exemption.logicalId,
+            `${exemption.logicalId} exempts ${unknown}, which is not a member of initiative ${initiative}`,
+          );
+        }
+      }
       plan.push(planned("azure.exemption", exemption.logicalId, [exemption.assignmentLogicalId], exemption));
     }
     return yield* checkPlan(plan);
