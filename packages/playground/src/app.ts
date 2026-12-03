@@ -515,9 +515,9 @@ async function boot(): Promise<void> {
 
   try {
     const [wasm, schemaPack, ...suites] = await Promise.all([
-      loadWasmInBrowser("/wasm/"),
-      fetchText("/data/schema-pack.v1.json"),
-      ...SUITE_FILES.map((f) => fetchText(`/data/conformance/${f}`)),
+      loadWasmInBrowser("./wasm/"),
+      fetchText("./data/schema-pack.v1.json"),
+      ...SUITE_FILES.map((f) => fetchText(`./data/conformance/${f}`)),
     ]);
     SUITE_FILES.forEach((file, i) => {
       const raw = suites[i];
