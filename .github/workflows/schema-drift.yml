@@ -1,0 +1,128 @@
+# Layer 5 weekly Live-Schema Drift Watchdog (ticket v0.2-05, ADR 0003).
+# Fetches live upstream schemas (AWS SAR, Azure Policy, GCP Org Policy), re-runs the full
+# offline gate, fails loudly on E_SCHEMA_DRIFT, and opens/updates a sync PR when the
+# refreshed snapshots pass cleanly.
+name: Schema Drift Watchdog
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: schema-drift
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  drift:
+    name: schemas-live + verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (clippy, wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: verify
+          save-if: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile
+
+      - name: make schemas-live
+        run: make schemas-live
+
+      - name: make verify (fails loudly on E_SCHEMA_DRIFT)
+        run: |
+          set -o pipefail
+          if ! make verify 2>&1 | tee verify.log; then
+            if grep -q 'E_SCHEMA_DRIFT' verify.log; then
+              grep -n 'E_SCHEMA_DRIFT' verify.log | head -50 | while IFS= read -r line; do
+                echo "::error title=E_SCHEMA_DRIFT::${line}"
+              done
+              echo "::error title=Live schema drift::Upstream cloud schemas drifted from emitted primitives. Fix the policies/lowering before syncing snapshots."
+            fi
+            exit 1
+          fi
+
+      - name: Detect snapshot changes
+        id: snapshots
+        run: |
+          lock=schemas/snapshots/schemas.lock.json
+          if git diff --quiet -- schemas/snapshots/; then
+            echo "Snapshots unchanged."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          old_digest="$(git show "HEAD:${lock}" | jq -r '.digestSha256')"
+          new_digest="$(jq -r '.digestSha256' "${lock}")"
+          if [[ "${old_digest}" == "${new_digest}" ]]; then
+            # Only fetch timestamps / ETags moved; content digest is identical.
+            echo "Snapshot content digest unchanged (${new_digest}); discarding timestamp-only diff."
+            git checkout -- schemas/snapshots/
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "changed=true"
+            echo "old_digest=${old_digest}"
+            echo "new_digest=${new_digest}"
+            echo "fetched_at=$(jq -r '.fetchedAtUtc' "${lock}")"
+            echo "summary<<POLYSCRIPT_EOF"
+            echo "| Source | sha256 (old) | sha256 (new) |"
+            echo "| --- | --- | --- |"
+            jq -r --slurpfile old <(git show "HEAD:${lock}") '
+              .sources | to_entries[]
+              | . as $e
+              | ($old[0].sources[$e.key].sha256 // "—") as $prev
+              | select($prev != $e.value.sha256)
+              | "| `\($e.key)` | `\($prev[0:12])` | `\($e.value.sha256[0:12])` |"
+            ' "${lock}"
+            echo "POLYSCRIPT_EOF"
+          } >> "$GITHUB_OUTPUT"
+          git diff --stat -- schemas/snapshots/
+
+      - name: Open / update live-schema sync PR
+        if: steps.snapshots.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/live-schema-sync
+          delete-branch: true
+          add-paths: schemas/snapshots/**
+          commit-message: "chore(schemas): sync live upstream schema snapshots (${{ steps.snapshots.outputs.new_digest }})"
+          title: "chore(schemas): sync live upstream schema snapshots"
+          body: |
+            Automated weekly Live-Schema Drift Watchdog (`make schemas-live`, ADR 0003).
+
+            Refreshed snapshots passed the full offline gate (`make verify`) with **zero** `E_SCHEMA_DRIFT` regressions.
+
+            **`schemas.lock.json` digest**
+            - old: `${{ steps.snapshots.outputs.old_digest }}`
+            - new: `${{ steps.snapshots.outputs.new_digest }}`
+            - fetched at: `${{ steps.snapshots.outputs.fetched_at }}`
+
+            **Changed upstream sources**
+
+            ${{ steps.snapshots.outputs.summary }}
+
+            Review the snapshot diff before merging; never accept snapshot updates blindly.
