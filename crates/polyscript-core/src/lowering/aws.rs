@@ -393,10 +393,12 @@ fn lower_require_cmk(
 }
 
 fn lower_protect_audit_logging(targets: &[AuditTarget]) -> PolicyStatements {
-    // The CloudTrail trail *is* the AWS org audit sink, so `audit_log_sink` maps onto the
-    // trail-tamper actions (matches Golden 05). `activity_log` is Azure-only.
-    let trail =
-        targets.contains(&AuditTarget::CloudTrail) || targets.contains(&AuditTarget::AuditLogSink);
+    // `cloud_trail` protects the trail itself; `audit_log_sink` protects the CloudWatch Logs
+    // log groups that audit events land in (deletion or retention stripping). Both are
+    // audit-logging protection and share one Sid family. `activity_log` is Azure-only.
+    let trail = targets.contains(&AuditTarget::CloudTrail);
+    let sink = targets.contains(&AuditTarget::AuditLogSink);
+    let audit = trail || sink;
     let org = targets.contains(&AuditTarget::OrgMembership);
 
     let mut actions: Vec<&str> = Vec::new();
@@ -408,10 +410,14 @@ fn lower_protect_audit_logging(targets: &[AuditTarget]) -> PolicyStatements {
             "cloudtrail:UpdateTrail",
         ]);
     }
+    if sink {
+        actions.extend(["logs:DeleteLogGroup", "logs:DeleteRetentionPolicy"]);
+    }
     if org {
         actions.push("organizations:LeaveOrganization");
     }
-    let sid = match (trail, org) {
+    assert!(actions.is_empty() == !(audit || org));
+    let sid = match (audit, org) {
         (true, true) => "ProtectAuditLoggingAndOrg",
         (true, false) => "ProtectAuditLogging",
         (false, true) => "ProtectOrgMembership",

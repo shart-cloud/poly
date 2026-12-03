@@ -321,7 +321,7 @@ fn simulate_passes_golden_02_and_all_golden_5_conformance_suites() {
         }
         total += passed;
     }
-    assert_eq!(total, 62, "Golden 5 conformance vectors");
+    assert_eq!(total, 64, "Golden 5 conformance vectors");
 }
 
 #[test]

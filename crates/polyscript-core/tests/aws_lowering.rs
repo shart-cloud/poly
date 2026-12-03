@@ -169,8 +169,8 @@ fn all_aws_conformance_vectors_pass_against_compiled_bundles() {
         total += report.passed;
     }
     assert_eq!(
-        total, 33,
-        "expected all 33 AWS conformance vectors to be simulated"
+        total, 35,
+        "expected all 35 AWS conformance vectors to be simulated"
     );
 }
 
@@ -680,6 +680,44 @@ fn principal_and_ou_waivers_keep_break_glass_on_after_waiver_statements() {
         stmts[2]["Condition"]["DateGreaterThan"]["aws:CurrentTime"],
         json!("2027-01-01T00:00:00Z")
     );
+}
+
+#[test]
+fn audit_log_sink_alone_denies_cloudwatch_logs_tampering_with_break_glass() {
+    let mut spec = aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    spec.policies[0].intent = Some(polyscript_ir::ControlIntent::ProtectAuditLogging {
+        targets: vec![polyscript_ir::AuditTarget::AuditLogSink],
+    });
+    spec.policies[0].waivers.clear();
+    let bundle = assert_clean(&compile_default(&spec), "audit_log_sink only");
+
+    assert_eq!(bundle.aws.scps.len(), 1);
+    let scp = &bundle.aws.scps[0];
+    assert_eq!(scp.statement_ids, vec!["ProtectAuditLogging".to_owned()]);
+    assert_eq!(scp.byte_len, scp.document_json.len());
+    let stmts = parse_statements(&scp.document_json);
+    assert_eq!(stmts.len(), 1);
+    assert_eq!(stmts[0]["Effect"], "Deny");
+    assert_eq!(
+        stmts[0]["Action"],
+        json!(["logs:DeleteLogGroup", "logs:DeleteRetentionPolicy"])
+    );
+    assert_eq!(
+        stmts[0]["Condition"]["ArnNotLike"]["aws:PrincipalArn"],
+        json!([BREAK_GLASS])
+    );
+
+    let mut suite: ConformanceSuite = load("conformance/protect_audit_logging.json");
+    suite.vectors.retain(|v| {
+        v.id == "aws-deny-delete-log-group" || v.id == "aws-allow-break-glass-delete-log-group"
+    });
+    assert_eq!(suite.vectors.len(), 2);
+    let report = evaluate_suite(&bundle, &suite);
+    assert!(report.all_passed(), "{}", report.failure_report());
+    assert_eq!(report.passed, 2);
 }
 
 #[test]

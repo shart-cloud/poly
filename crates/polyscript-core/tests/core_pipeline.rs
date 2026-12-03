@@ -795,6 +795,6 @@ fn compiled_golden_5_bundles_pass_all_62_multi_cloud_conformance_vectors() {
         passed += report.passed;
     }
 
-    assert_eq!(total, 62);
-    assert_eq!(passed, 62);
+    assert_eq!(total, 64);
+    assert_eq!(passed, 64);
 }
