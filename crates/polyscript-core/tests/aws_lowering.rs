@@ -761,3 +761,722 @@ fn unmappable_aws_intent_parameters_fail_closed() {
                 && d.message.contains("quantum_widget"))
     );
 }
+
+// ---------------------------------------------------------------------------
+// v0.2 preventive controls (Wave 2B)
+// ---------------------------------------------------------------------------
+
+const ORG_ID: &str = "o-org1234567";
+const SANDBOX_WAIVER_EXPIRY: &str = "2027-06-01T00:00:00Z";
+
+/// Golden 05 org (root / prod / sandbox) with one root-scoped AWS policy carrying `intent`
+/// and the sandbox-OU waiver (`expiresAt` 2027-06-01) the v0.2 conformance vectors assume.
+fn v02_spec(id: &str, intent: Value) -> PolicySpec {
+    v02_spec_with_waivers(
+        id,
+        intent,
+        json!([{
+            "id": "wv-sandbox", "scope": "sandbox", "principal": null,
+            "owner": "secops@example.com", "reason": "Sandbox demo exception",
+            "expiresAt": SANDBOX_WAIVER_EXPIRY
+        }]),
+    )
+}
+
+fn v02_spec_with_waivers(id: &str, intent: Value, waivers: Value) -> PolicySpec {
+    let mut spec = aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    spec.policies = vec![
+        serde_json::from_value(json!({
+            "id": id, "scopes": ["root"], "clouds": ["aws"], "mode": "enforce",
+            "onPartial": "allow_with_warning", "onUnsupported": "error",
+            "intent": intent, "waivers": waivers,
+        }))
+        .unwrap(),
+    ];
+    spec
+}
+
+/// `(control slug, intent)` specs that exercise every AWS vector in the v0.2 suites.
+fn v02_controls() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "require_tls_in_transit",
+            json!({"kind": "require_tls_in_transit", "services": ["object_storage"],
+                   "minTlsVersion": "1.2", "enforceRcp": true}),
+        ),
+        (
+            "block_public_network",
+            json!({"kind": "block_public_network", "targets": ["internet_gateway", "compute_vm"]}),
+        ),
+        (
+            "restrict_static_credentials",
+            json!({"kind": "restrict_static_credentials", "blockRootUsage": true,
+                   "blockLongLivedKeys": true, "blockStorageSharedKeys": false}),
+        ),
+        (
+            "restrict_services",
+            json!({"kind": "restrict_services", "deniedServices": ["rds"]}),
+        ),
+        (
+            "enforce_data_perimeter",
+            json!({"kind": "enforce_data_perimeter"}),
+        ),
+    ]
+}
+
+fn compile_v02(control: &str, intent: Value) -> PolicyBundle {
+    let out = compile_default(&v02_spec(&control.replace('_', "-"), intent));
+    assert_clean(&out, control)
+}
+
+fn scp_statements(bundle: &PolicyBundle) -> Vec<Value> {
+    bundle
+        .aws
+        .scps
+        .iter()
+        .flat_map(|d| parse_statements(&d.document_json))
+        .collect()
+}
+
+fn rcp_statements(bundle: &PolicyBundle) -> Vec<Value> {
+    bundle
+        .aws
+        .rcps
+        .iter()
+        .flat_map(|d| parse_statements(&d.document_json))
+        .collect()
+}
+
+fn stmt<'a>(stmts: &'a [Value], sid: &str) -> &'a Value {
+    stmts
+        .iter()
+        .find(|s| s["Sid"] == sid)
+        .unwrap_or_else(|| panic!("missing statement `{sid}` in {stmts:#?}"))
+}
+
+/// Ad-hoc AWS vector against `r-ab12 / <ou>`.
+fn aws_vector(
+    id: &str,
+    ou: &str,
+    expected: &str,
+    principal: &str,
+    action: &str,
+    context: Value,
+    rcp: bool,
+) -> polyscript_ir::ConformanceVector {
+    serde_json::from_value(json!({
+        "id": id, "description": id, "cloud": "aws",
+        "targetPath": ["r-ab12", ou], "nowUtc": NOW, "expected": expected,
+        "input": {
+            "kind": "aws_api_call", "principalArn": principal, "action": action,
+            "resource": "*", "context": context, "isRcpCheck": rcp
+        }
+    }))
+    .unwrap()
+}
+
+fn assert_vectors(
+    bundle: &PolicyBundle,
+    label: &str,
+    vectors: Vec<polyscript_ir::ConformanceVector>,
+) {
+    let n = vectors.len();
+    let suite = ConformanceSuite {
+        schema_version: "conformance.v1".to_owned(),
+        control: label.to_owned(),
+        vectors,
+    };
+    let report = evaluate_suite(bundle, &suite);
+    assert!(report.all_passed(), "{label}:\n{}", report.failure_report());
+    assert_eq!(report.passed, n, "{label}");
+}
+
+fn has_diag(out: &CompileOutput, code: DiagnosticCode, needle: &str) -> bool {
+    out.diagnostics
+        .iter()
+        .any(|d| d.code == code && d.message.contains(needle))
+}
+
+#[test]
+fn v02_controls_compile_cleanly_against_real_schema_pack() {
+    for (control, intent) in v02_controls() {
+        let bundle = compile_v02(control, intent);
+        for doc in bundle.aws.scps.iter().chain(&bundle.aws.rcps) {
+            assert_eq!(doc.byte_len, doc.document_json.len(), "{control}");
+            assert!(doc.byte_len <= 5120, "{control}: {} bytes", doc.byte_len);
+        }
+        for s in scp_statements(&bundle) {
+            if s["Effect"] == "Deny" {
+                assert!(
+                    s["Condition"]["ArnNotLike"]["aws:PrincipalArn"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(BREAK_GLASS)),
+                    "{control}: {s} lacks break-glass exclusion"
+                );
+            }
+        }
+        for s in rcp_statements(&bundle) {
+            assert_eq!(s["Principal"], "*", "{control}: {s}");
+            assert_eq!(s["Effect"], "Deny", "{control}: {s}");
+            assert!(s["Condition"].get("ArnNotLike").is_none(), "{control}: {s}");
+        }
+    }
+}
+
+#[test]
+fn all_v02_aws_conformance_vectors_pass_against_compiled_bundles() {
+    let mut total = 0usize;
+    for (control, intent) in v02_controls() {
+        let bundle = compile_v02(control, intent);
+        let mut suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
+        suite.vectors.retain(|v| v.cloud == Cloud::Aws);
+        assert!(!suite.vectors.is_empty(), "{control}: no AWS vectors");
+        let report = evaluate_suite(&bundle, &suite);
+        assert!(
+            report.all_passed(),
+            "{control}:\n{}",
+            report.failure_report()
+        );
+        assert_eq!(report.passed, suite.vectors.len(), "{control}");
+        total += report.passed;
+    }
+    assert_eq!(
+        total, 32,
+        "expected all 32 v0.2 AWS vectors to be simulated"
+    );
+}
+
+#[test]
+fn require_tls_lowers_secure_transport_min_version_and_rcp() {
+    let (control, intent) = &v02_controls()[0];
+    let bundle = compile_v02(control, intent.clone());
+    let scps = scp_statements(&bundle);
+    let main = stmt(&scps, "RequireTlsInTransit");
+    assert_eq!(main["Action"], json!(["s3:*"]));
+    assert_eq!(main["Resource"], "*");
+    assert_eq!(
+        main["Condition"]["Bool"],
+        json!({"aws:SecureTransport": "false"})
+    );
+    let min = stmt(&scps, "RequireS3MinTlsVersion");
+    assert_eq!(min["Action"], json!(["s3:*"]));
+    assert_eq!(
+        min["Condition"]["NumericLessThan"],
+        json!({"s3:TlsVersion": "1.2"})
+    );
+    // Sandbox OU waiver expands both SCP statements into `*AfterWaiver` pairs.
+    let ids: Vec<&str> = scps.iter().filter_map(|s| s["Sid"].as_str()).collect();
+    assert!(ids.contains(&"RequireTlsInTransitAfterWaiver"), "{ids:?}");
+    assert!(
+        ids.contains(&"RequireS3MinTlsVersionAfterWaiver"),
+        "{ids:?}"
+    );
+    let after = stmt(&scps, "RequireTlsInTransitAfterWaiver");
+    assert_eq!(
+        after["Condition"]["DateGreaterThan"]["aws:CurrentTime"],
+        SANDBOX_WAIVER_EXPIRY
+    );
+
+    let rcps = rcp_statements(&bundle);
+    assert_eq!(rcps.len(), 1);
+    assert_eq!(
+        rcps[0],
+        json!({"Sid": "RequireTlsInTransitRcp", "Effect": "Deny", "Principal": "*",
+               "Action": ["s3:*"], "Resource": "*",
+               "Condition": {"Bool": {"aws:SecureTransport": "false"}}})
+    );
+    // Calls without `s3:TlsVersion` are unaffected by the minimum-version statement.
+    assert_vectors(
+        &bundle,
+        "tls-no-version-key",
+        vec![aws_vector(
+            "allow-tls-without-version-key",
+            "ou-ab12-prod0001",
+            "allow",
+            "arn:aws:iam::111122223333:role/AppDeployer",
+            "s3:GetObject",
+            json!({"aws:SecureTransport": true}),
+            false,
+        )],
+    );
+}
+
+#[test]
+fn require_tls_min_version_1_3_denies_tls_1_2() {
+    let bundle = compile_v02(
+        "require_tls_in_transit",
+        json!({"kind": "require_tls_in_transit", "services": ["object_storage"], "minTlsVersion": "1.3"}),
+    );
+    let scps = scp_statements(&bundle);
+    assert_eq!(
+        stmt(&scps, "RequireS3MinTlsVersion")["Condition"]["NumericLessThan"],
+        json!({"s3:TlsVersion": "1.3"})
+    );
+    assert!(bundle.aws.rcps.is_empty(), "enforceRcp defaults to false");
+    let p = "arn:aws:iam::111122223333:role/AppDeployer";
+    let ou = "ou-ab12-prod0001";
+    assert_vectors(
+        &bundle,
+        "tls-1.3",
+        vec![
+            aws_vector(
+                "deny-1-2",
+                ou,
+                "deny",
+                p,
+                "s3:PutObject",
+                json!({"aws:SecureTransport": true, "s3:TlsVersion": 1.2}),
+                false,
+            ),
+            aws_vector(
+                "allow-1-3",
+                ou,
+                "allow",
+                p,
+                "s3:PutObject",
+                json!({"aws:SecureTransport": true, "s3:TlsVersion": 1.3}),
+                false,
+            ),
+            aws_vector(
+                "break-glass-1-0",
+                ou,
+                "allow",
+                "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+                "s3:PutObject",
+                json!({"aws:SecureTransport": true, "s3:TlsVersion": 1.0}),
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn require_tls_api_scope_denies_all_actions_and_rcp_covers_rcp_services() {
+    let bundle = compile_v02(
+        "require_tls_in_transit",
+        json!({"kind": "require_tls_in_transit", "services": ["api", "object_storage", "database"],
+               "enforceRcp": true}),
+    );
+    let scps = scp_statements(&bundle);
+    assert_eq!(stmt(&scps, "RequireTlsInTransit")["Action"], json!(["*"]));
+    let rcps = rcp_statements(&bundle);
+    assert_eq!(
+        stmt(&rcps, "RequireTlsInTransitRcp")["Action"],
+        json!(["kms:*", "s3:*", "sts:*"])
+    );
+    let p = "arn:aws:iam::111122223333:role/AppDeployer";
+    assert_vectors(
+        &bundle,
+        "tls-api",
+        vec![
+            aws_vector(
+                "deny-ec2-plaintext",
+                "ou-ab12-prod0001",
+                "deny",
+                p,
+                "ec2:RunInstances",
+                json!({"aws:SecureTransport": false}),
+                false,
+            ),
+            aws_vector(
+                "rcp-deny-kms-plaintext",
+                "ou-ab12-prod0001",
+                "deny",
+                p,
+                "kms:Decrypt",
+                json!({"aws:SecureTransport": false}),
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn require_tls_database_only_warns_that_rcp_cannot_cover_rds() {
+    let spec = v02_spec(
+        "tls-db",
+        json!({"kind": "require_tls_in_transit", "services": ["database"],
+               "minTlsVersion": "1.2", "enforceRcp": true}),
+    );
+    let out = compile_default(&spec);
+    let bundle = assert_clean(&out, "tls-db");
+    let scps = scp_statements(&bundle);
+    assert_eq!(
+        stmt(&scps, "RequireTlsInTransit")["Action"],
+        json!(["rds:*"])
+    );
+    assert!(scps.iter().all(|s| s["Sid"] != "RequireS3MinTlsVersion"));
+    assert!(bundle.aws.rcps.is_empty());
+    assert!(has_diag(
+        &out,
+        DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+        "RDS is not an AWS RCP-supported service"
+    ));
+    assert!(has_diag(
+        &out,
+        DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+        "`minTlsVersion`"
+    ));
+}
+
+#[test]
+fn block_public_network_lowers_igw_and_eip_actions() {
+    let bundle = compile_v02(
+        "block_public_network",
+        json!({"kind": "block_public_network", "targets": ["compute_vm", "internet_gateway"]}),
+    );
+    let scps = scp_statements(&bundle);
+    assert_eq!(
+        stmt(&scps, "BlockPublicNetwork")["Action"],
+        json!([
+            "ec2:AllocateAddress",
+            "ec2:AssociateAddress",
+            "ec2:AttachInternetGateway",
+            "ec2:CreateInternetGateway"
+        ])
+    );
+    let igw_only = compile_v02(
+        "block_public_network",
+        json!({"kind": "block_public_network", "targets": ["internet_gateway"]}),
+    );
+    assert_eq!(
+        stmt(&scp_statements(&igw_only), "BlockPublicNetwork")["Action"],
+        json!(["ec2:AttachInternetGateway", "ec2:CreateInternetGateway"])
+    );
+}
+
+#[test]
+fn block_public_network_database_target_is_partial_or_unsupported() {
+    let mixed = compile_default(&v02_spec(
+        "net-mixed",
+        json!({"kind": "block_public_network", "targets": ["database", "compute_vm"]}),
+    ));
+    let bundle = assert_clean(&mixed, "net-mixed");
+    assert_eq!(
+        stmt(&scp_statements(&bundle), "BlockPublicNetwork")["Action"],
+        json!(["ec2:AllocateAddress", "ec2:AssociateAddress"])
+    );
+    assert!(has_diag(
+        &mixed,
+        DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+        "PubliclyAccessible"
+    ));
+
+    let db_only = compile_default(&v02_spec(
+        "net-db",
+        json!({"kind": "block_public_network", "targets": ["database"]}),
+    ));
+    assert!(db_only.bundle.is_none());
+    assert!(
+        db_only
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL && d.is_error())
+    );
+}
+
+#[test]
+fn restrict_static_credentials_root_deny_merges_arn_like_with_break_glass() {
+    let (control, intent) = &v02_controls()[2];
+    let bundle = compile_v02(control, intent.clone());
+    let scps = scp_statements(&bundle);
+    let root = stmt(&scps, "DenyRootUserUsage");
+    assert_eq!(root["Action"], json!(["*"]));
+    assert_eq!(
+        root["Condition"]["ArnLike"],
+        json!({"aws:PrincipalArn": "arn:aws:iam::*:root"})
+    );
+    assert_eq!(
+        root["Condition"]["ArnNotLike"]["aws:PrincipalArn"],
+        json!([BREAK_GLASS])
+    );
+    assert_eq!(
+        root["Condition"]["StringNotLike"]["aws:PrincipalOrgPaths"],
+        json!([format!("{ORG_ID}/r-ab12/ou-ab12-sand0002/*")])
+    );
+    let keys = stmt(&scps, "DenyLongLivedAccessKeys");
+    assert_eq!(keys["Action"], json!(["iam:CreateAccessKey"]));
+
+    let root_only = compile_v02(
+        control,
+        json!({"kind": "restrict_static_credentials", "blockRootUsage": true,
+               "blockLongLivedKeys": false, "blockStorageSharedKeys": false}),
+    );
+    let ids: Vec<String> = scp_statements(&root_only)
+        .iter()
+        .filter_map(|s| s["Sid"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        ids.iter().all(|s| s.starts_with("DenyRootUserUsage")),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn restrict_static_credentials_without_aws_flags_fails_closed() {
+    let out = compile_default(&v02_spec(
+        "shared-keys-only",
+        json!({"kind": "restrict_static_credentials", "blockRootUsage": false,
+               "blockLongLivedKeys": false, "blockStorageSharedKeys": true}),
+    ));
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL && d.is_error())
+    );
+}
+
+#[test]
+fn root_usage_deny_with_principal_waiver_fails_closed_not_panics() {
+    // A principal waiver needs `ArnLike aws:PrincipalArn` on its AfterWaiver statement, which
+    // the root-usage deny already constrains; the conjunction is inexpressible -> diagnostic.
+    let out = compile_default(&v02_spec_with_waivers(
+        "root-waiver",
+        json!({"kind": "restrict_static_credentials", "blockRootUsage": true,
+               "blockLongLivedKeys": false, "blockStorageSharedKeys": false}),
+        json!([{"id": "wv-rotator", "principal": "arn:aws:iam::222233334444:role/Rotator",
+                "owner": "secops@example.com", "reason": "rotation",
+                "expiresAt": "2027-01-01T00:00:00Z"}]),
+    ));
+    assert!(out.bundle.is_none());
+    assert!(has_diag(
+        &out,
+        DiagnosticCode::E_INVALID_SPEC,
+        "DenyRootUserUsage"
+    ));
+}
+
+#[test]
+fn restrict_services_deny_list_resolves_canonical_and_native_prefixes() {
+    let bundle = compile_v02(
+        "restrict_services",
+        json!({"kind": "restrict_services",
+               "deniedServices": ["relational_database", "RDS", "Microsoft.Sql/servers", "kms"]}),
+    );
+    let scps = scp_statements(&bundle);
+    let s = stmt(&scps, "DenyRestrictedServices");
+    assert_eq!(s["Action"], json!(["kms:*", "rds:*"]));
+    assert!(s.get("NotAction").is_none());
+}
+
+#[test]
+fn restrict_services_allow_list_denies_everything_else() {
+    let bundle = compile_v02(
+        "restrict_services",
+        json!({"kind": "restrict_services", "allowedServices": ["object_storage", "sts", "iam"]}),
+    );
+    let scps = scp_statements(&bundle);
+    let s = stmt(&scps, "DenyNonAllowedServices");
+    assert_eq!(s["NotAction"], json!(["iam:*", "s3:*", "sts:*"]));
+    assert!(s.get("Action").is_none());
+    assert_eq!(s["Resource"], "*");
+    let p = "arn:aws:iam::111122223333:role/AppDeployer";
+    let ou = "ou-ab12-prod0001";
+    let ctx = json!({"aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"});
+    assert_vectors(
+        &bundle,
+        "allow-list",
+        vec![
+            aws_vector(
+                "deny-ec2",
+                ou,
+                "deny",
+                p,
+                "ec2:RunInstances",
+                ctx.clone(),
+                false,
+            ),
+            aws_vector(
+                "deny-rds",
+                ou,
+                "deny",
+                p,
+                "rds:CreateDBInstance",
+                ctx.clone(),
+                false,
+            ),
+            aws_vector(
+                "allow-s3",
+                ou,
+                "allow",
+                p,
+                "s3:GetObject",
+                ctx.clone(),
+                false,
+            ),
+            aws_vector(
+                "allow-sts",
+                ou,
+                "allow",
+                p,
+                "sts:AssumeRole",
+                ctx.clone(),
+                false,
+            ),
+            aws_vector(
+                "break-glass-ec2",
+                ou,
+                "allow",
+                "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+                "ec2:RunInstances",
+                ctx,
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn restrict_services_unknown_prefix_fails_closed_with_schema_drift() {
+    let out = compile_default(&v02_spec(
+        "unknown-svc",
+        json!({"kind": "restrict_services", "deniedServices": ["rds", "quantumdb"]}),
+    ));
+    assert!(out.bundle.is_none());
+    let d = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT)
+        .unwrap_or_else(|| panic!("{:#?}", out.diagnostics));
+    assert!(d.is_error());
+    assert!(d.message.contains("quantumdb"), "{}", d.message);
+    assert!(
+        d.message.contains("Service Authorization Reference"),
+        "{}",
+        d.message
+    );
+    assert_eq!(out.lockfile, Lockfile::default());
+}
+
+#[test]
+fn restrict_services_with_no_aws_identifiers_is_invalid_spec() {
+    let out = compile_default(&v02_spec(
+        "azure-only-names",
+        json!({"kind": "restrict_services",
+               "allowedServices": ["Microsoft.Sql/servers", "sqladmin.googleapis.com"]}),
+    ));
+    assert!(out.bundle.is_none());
+    assert!(has_diag(
+        &out,
+        DiagnosticCode::E_INVALID_SPEC,
+        "resolves to no AWS IAM service prefixes"
+    ));
+}
+
+#[test]
+fn enforce_data_perimeter_defaults_to_org_aws_org_id_and_all_rcp_services() {
+    let (control, intent) = &v02_controls()[4];
+    let bundle = compile_v02(control, intent.clone());
+    assert!(bundle.aws.scps.is_empty(), "data perimeter is RCP-only");
+    let rcps = rcp_statements(&bundle);
+    assert_eq!(rcps.len(), 2);
+    assert_eq!(
+        stmt(&rcps, "EnforceDataPerimeterOrgIdentity"),
+        &json!({"Sid": "EnforceDataPerimeterOrgIdentity", "Effect": "Deny", "Principal": "*",
+        "Action": ["kms:*", "s3:*", "sts:*"], "Resource": "*",
+        "Condition": {
+            "BoolIfExists": {"aws:PrincipalIsAWSService": "false"},
+            "StringNotEqualsIfExists": {"aws:PrincipalOrgID": ORG_ID}
+        }})
+    );
+    assert_eq!(
+        stmt(&rcps, "EnforceDataPerimeterSecureTransport")["Condition"],
+        json!({"Bool": {"aws:SecureTransport": "false"}})
+    );
+    // Attached at the root target as an RCP.
+    assert!(
+        bundle
+            .aws
+            .rcps
+            .iter()
+            .all(|d| d.policy_type == AwsPolicyType::ResourceControlPolicy)
+    );
+    assert!(
+        bundle
+            .aws
+            .attachments
+            .iter()
+            .any(|a| a.target_id == "r-ab12"
+                && a.policy_type == AwsPolicyType::ResourceControlPolicy)
+    );
+}
+
+#[test]
+fn enforce_data_perimeter_explicit_orgs_services_and_no_transport() {
+    let bundle = compile_v02(
+        "enforce_data_perimeter",
+        json!({"kind": "enforce_data_perimeter",
+               "allowedOrgIds": ["o-partner9999", ORG_ID], "services": ["object_storage"],
+               "requireSecureTransport": false}),
+    );
+    let rcps = rcp_statements(&bundle);
+    assert_eq!(rcps.len(), 1);
+    let s = stmt(&rcps, "EnforceDataPerimeterOrgIdentity");
+    assert_eq!(s["Action"], json!(["s3:*"]));
+    assert_eq!(
+        s["Condition"]["StringNotEqualsIfExists"]["aws:PrincipalOrgID"],
+        json!([ORG_ID, "o-partner9999"])
+    );
+    let p = "arn:aws:iam::999988887777:role/Partner";
+    assert_vectors(
+        &bundle,
+        "perimeter-partner",
+        vec![
+            aws_vector(
+                "partner-allowed",
+                "ou-ab12-prod0001",
+                "allow",
+                p,
+                "s3:GetObject",
+                json!({"aws:PrincipalOrgID": "o-partner9999", "aws:PrincipalIsAWSService": false}),
+                true,
+            ),
+            aws_vector(
+                "external-denied",
+                "ou-ab12-prod0001",
+                "deny",
+                p,
+                "s3:GetObject",
+                json!({"aws:PrincipalOrgID": "o-evil0000", "aws:PrincipalIsAWSService": false}),
+                true,
+            ),
+            aws_vector(
+                "kms-not-in-perimeter",
+                "ou-ab12-prod0001",
+                "allow",
+                p,
+                "kms:Decrypt",
+                json!({"aws:PrincipalOrgID": "o-evil0000", "aws:PrincipalIsAWSService": false}),
+                true,
+            ),
+            aws_vector(
+                "plaintext-not-enforced",
+                "ou-ab12-prod0001",
+                "allow",
+                p,
+                "s3:GetObject",
+                json!({"aws:PrincipalOrgID": ORG_ID, "aws:SecureTransport": false}),
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn enforce_data_perimeter_non_rcp_service_fails_closed_with_schema_drift() {
+    let out = compile_default(&v02_spec(
+        "perimeter-rds",
+        json!({"kind": "enforce_data_perimeter", "services": ["rds"]}),
+    ));
+    assert!(out.bundle.is_none());
+    assert!(has_diag(
+        &out,
+        DiagnosticCode::E_SCHEMA_DRIFT,
+        "RCP-supported"
+    ));
+}

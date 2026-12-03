@@ -1,7 +1,7 @@
 //! AWS SCP/RCP lowering backend (ticket `08-aws-lowering-and-packer`).
 //!
-//! Lowers approved AWS `LoweringItem`s (Golden 5 `ControlIntent`s and `aws_scp` / `aws_rcp`
-//! escape hatches) into IAM statements, injects break-glass anti-lockout exclusions and
+//! Lowers approved AWS `LoweringItem`s (Golden 5 + v0.2 `ControlIntent`s and `aws_scp` /
+//! `aws_rcp` escape hatches) into IAM statements, injects break-glass anti-lockout exclusions and
 //! active waivers onto every SCP `Deny`, then hands each target's statements to the sticky
 //! packer (`packing::aws_scp`).
 
@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use polyscript_ir::{
     AuditTarget, AwsBundle, AwsPolicyType, AwsTargetKind, Cloud, ControlIntent, Diagnostic,
     DiagnosticCode, DiagnosticSeverity, EncryptionScope, EscapeHatch, LOCKFILE_VERSION, Lockfile,
-    OrgGraph, PolicyDefinition, ScopeNode, StorageType, TagConstraint, Waiver,
+    OrgGraph, PolicyDefinition, PublicNetworkTarget, ScopeNode, StorageType, TagConstraint,
+    TlsService, Waiver,
 };
 use serde_json::{Map, Value};
 
@@ -430,6 +431,434 @@ fn lower_protect_audit_logging(targets: &[AuditTarget]) -> PolicyStatements {
 }
 
 // ---------------------------------------------------------------------------
+// v0.2 preventive controls
+// ---------------------------------------------------------------------------
+
+/// `Principal: "*"` RCP `Deny` statement (RCPs never receive SCP break-glass injection).
+fn rcp_deny(actions: Value, cond: Map<String, Value>) -> Map<String, Value> {
+    let mut body = deny(actions, false, cond);
+    body.insert("Principal".to_owned(), text("*"));
+    body
+}
+
+fn secure_transport_false() -> Map<String, Value> {
+    condition(vec![(
+        "Bool",
+        "aws:SecureTransport".to_owned(),
+        text("false"),
+    )])
+}
+
+fn service_wildcards<'a, I>(prefixes: I) -> Value
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    str_array(prefixes.into_iter().map(|p| format!("{p}:*")))
+}
+
+/// Resolve portable/native service names to AWS IAM prefixes that exist in the live catalog
+/// (`rcp`: the RCP-supported catalog, else the SAR service catalog). Fails closed.
+fn resolve_aws_prefixes(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    entries: &[String],
+    field: &str,
+    rcp: bool,
+) -> Result<BTreeSet<String>, Box<Diagnostic>> {
+    let resolved = crate::services::resolve_services_for_cloud(entries, Cloud::Aws);
+    if resolved.is_empty() {
+        return err(diag(
+            DiagnosticCode::E_INVALID_SPEC,
+            DiagnosticSeverity::Error,
+            policy,
+            None,
+            format!(
+                "policy `{}` {} `{field}` resolves to no AWS IAM service prefixes",
+                policy.id,
+                policy.intent.as_ref().map_or("", ControlIntent::slug)
+            ),
+            "List AWS IAM service prefixes (e.g. `s3`, `rds`) or canonical service slugs for AWS.",
+        ));
+    }
+    let aws = &ctx.schemas.aws;
+    let unknown: Vec<&str> = resolved
+        .iter()
+        .filter(|p| {
+            if rcp {
+                !aws.rcp_supported_services.contains_key(p.as_str())
+            } else {
+                !aws.services.contains_key(p.as_str())
+            }
+        })
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        let (catalog, remediation) = if rcp {
+            (
+                "AWS RCP-supported services",
+                "Use services listed in `aws.rcpSupportedServices` (live AWS RCP docs) or refresh the SchemaPack (`make schemas-live`).",
+            )
+        } else {
+            (
+                "live AWS Service Authorization Reference",
+                "Fix the service prefix or widen `[aws.sar].services` in `schemas/sources.toml` and run `make schemas-live`.",
+            )
+        };
+        return err(diag(
+            DiagnosticCode::E_SCHEMA_DRIFT,
+            DiagnosticSeverity::Error,
+            policy,
+            None,
+            format!(
+                "policy `{}` `{field}`: AWS service prefix(es) {} are not in the active SchemaPack {catalog}",
+                policy.id,
+                unknown.join(", ")
+            ),
+            remediation,
+        ));
+    }
+    Ok(resolved.into_iter().collect())
+}
+
+fn lower_require_tls(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    services: &[TlsService],
+    min_tls_version: Option<&str>,
+    enforce_rcp: bool,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let object = services.contains(&TlsService::ObjectStorage);
+    let database = services.contains(&TlsService::Database);
+    let api = services.contains(&TlsService::Api);
+    let mut out = PolicyStatements::default();
+    if !(object || database || api) {
+        return Ok(out);
+    }
+
+    let scp_actions = if api {
+        str_array(["*"])
+    } else {
+        let mut actions: BTreeSet<&str> = BTreeSet::new();
+        if object {
+            actions.insert("s3:*");
+        }
+        if database {
+            actions.insert("rds:*");
+        }
+        str_array(actions)
+    };
+    out.scp.push(raw(
+        "RequireTlsInTransit",
+        deny(scp_actions, false, secure_transport_false()),
+    ));
+
+    if let Some(version) = min_tls_version {
+        if version.trim().parse::<f64>().is_err() {
+            return err(diag(
+                DiagnosticCode::E_INVALID_SPEC,
+                DiagnosticSeverity::Error,
+                policy,
+                None,
+                format!(
+                    "policy `{}` require_tls_in_transit: `minTlsVersion` `{version}` is not numeric",
+                    policy.id
+                ),
+                "Set `minTlsVersion` to \"1.2\" or \"1.3\".",
+            ));
+        }
+        if object {
+            out.scp.push(raw(
+                "RequireS3MinTlsVersion",
+                deny(
+                    str_array(["s3:*"]),
+                    false,
+                    condition(vec![(
+                        "NumericLessThan",
+                        "s3:TlsVersion".to_owned(),
+                        text(version.trim()),
+                    )]),
+                ),
+            ));
+        } else {
+            warnings.push(diag(
+                DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+                DiagnosticSeverity::Warning,
+                policy,
+                None,
+                format!(
+                    "policy `{}` require_tls_in_transit: `minTlsVersion` is enforced on AWS only through `s3:TlsVersion` (object_storage); it is not enforced for the configured services",
+                    policy.id
+                ),
+                "Add `object_storage` to `services` or enforce the TLS floor via service configuration.",
+            ));
+        }
+    }
+
+    if enforce_rcp {
+        let rcp_catalog = &ctx.schemas.aws.rcp_supported_services;
+        let mut prefixes: BTreeSet<String> = BTreeSet::new();
+        if api {
+            prefixes.extend(rcp_catalog.keys().cloned());
+        }
+        if object {
+            if !rcp_catalog.contains_key("s3") {
+                return err(diag(
+                    DiagnosticCode::E_SCHEMA_DRIFT,
+                    DiagnosticSeverity::Error,
+                    policy,
+                    None,
+                    format!(
+                        "policy `{}` require_tls_in_transit: `enforceRcp` needs S3 in the active SchemaPack's AWS RCP-supported services",
+                        policy.id
+                    ),
+                    "Refresh the SchemaPack (`make schemas-live`) so `aws.rcpSupportedServices` lists `s3`.",
+                ));
+            }
+            prefixes.insert("s3".to_owned());
+        }
+        if database {
+            if rcp_catalog.contains_key("rds") {
+                prefixes.insert("rds".to_owned());
+            } else {
+                warnings.push(diag(
+                    DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+                    DiagnosticSeverity::Warning,
+                    policy,
+                    None,
+                    format!(
+                        "policy `{}` require_tls_in_transit: RDS is not an AWS RCP-supported service, so `enforceRcp` does not cover `database`",
+                        policy.id
+                    ),
+                    "Rely on the SCP statement and RDS parameter groups (`rds.force_ssl`) for database TLS.",
+                ));
+            }
+        }
+        if api && rcp_catalog.is_empty() {
+            return err(diag(
+                DiagnosticCode::E_SCHEMA_DRIFT,
+                DiagnosticSeverity::Error,
+                policy,
+                None,
+                format!(
+                    "policy `{}` require_tls_in_transit: `enforceRcp` with `api` needs AWS RCP-supported services, but the active SchemaPack lists none",
+                    policy.id
+                ),
+                "Refresh the SchemaPack (`make schemas-live`) or disable `enforceRcp`.",
+            ));
+        }
+        // Empty only for `database` alone, which already warned above; the SCP still applies.
+        if !prefixes.is_empty() {
+            out.rcp.push(raw(
+                "RequireTlsInTransitRcp",
+                rcp_deny(service_wildcards(&prefixes), secure_transport_false()),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn lower_block_public_network(
+    policy: &PolicyDefinition,
+    targets: &[PublicNetworkTarget],
+    warnings: &mut Vec<Diagnostic>,
+) -> PolicyStatements {
+    let mut actions: BTreeSet<&str> = BTreeSet::new();
+    if targets.contains(&PublicNetworkTarget::InternetGateway) {
+        actions.extend(["ec2:AttachInternetGateway", "ec2:CreateInternetGateway"]);
+    }
+    if targets.contains(&PublicNetworkTarget::ComputeVm) {
+        actions.extend(["ec2:AllocateAddress", "ec2:AssociateAddress"]);
+    }
+    if actions.is_empty() {
+        // `database` alone: no verified SCP condition key; the fail-closed guard reports it.
+        return PolicyStatements::default();
+    }
+    if targets.contains(&PublicNetworkTarget::Database) {
+        warnings.push(diag(
+            DiagnosticCode::W_PARTIAL_ENFORCEMENT,
+            DiagnosticSeverity::Warning,
+            policy,
+            None,
+            format!(
+                "policy `{}` block_public_network: AWS has no verified SCP condition key for RDS `PubliclyAccessible`; the `database` target is not enforced on AWS",
+                policy.id
+            ),
+            "Remove `database` for AWS or add an `aws_scp` escape hatch.",
+        ));
+    }
+    PolicyStatements {
+        scp: vec![raw(
+            "BlockPublicNetwork",
+            deny(str_array(actions), false, Map::new()),
+        )],
+        rcp: Vec::new(),
+    }
+}
+
+fn lower_restrict_static_credentials(
+    block_root_usage: bool,
+    block_long_lived_keys: bool,
+) -> PolicyStatements {
+    let mut out = PolicyStatements::default();
+    if block_root_usage {
+        out.scp.push(raw(
+            "DenyRootUserUsage",
+            deny(
+                str_array(["*"]),
+                false,
+                condition(vec![(
+                    "ArnLike",
+                    KEY_PRINCIPAL_ARN.to_owned(),
+                    text("arn:aws:iam::*:root"),
+                )]),
+            ),
+        ));
+    }
+    if block_long_lived_keys {
+        out.scp.push(raw(
+            "DenyLongLivedAccessKeys",
+            deny(str_array(["iam:CreateAccessKey"]), false, Map::new()),
+        ));
+    }
+    out
+}
+
+fn lower_restrict_services(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    denied_services: &[String],
+    allowed_services: &[String],
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let mut out = PolicyStatements::default();
+    let modes = [
+        (
+            denied_services,
+            false,
+            "DenyRestrictedServices",
+            "deniedServices",
+        ),
+        (
+            allowed_services,
+            true,
+            "DenyNonAllowedServices",
+            "allowedServices",
+        ),
+    ];
+    for (entries, not_action, sid, field) in modes {
+        if entries.is_empty() {
+            continue;
+        }
+        let prefixes = resolve_aws_prefixes(ctx, policy, entries, field, false)?;
+        out.scp.push(raw(
+            sid,
+            deny(service_wildcards(&prefixes), not_action, Map::new()),
+        ));
+    }
+    if out.scp.is_empty() {
+        return err(diag(
+            DiagnosticCode::E_INVALID_SPEC,
+            DiagnosticSeverity::Error,
+            policy,
+            None,
+            format!(
+                "policy `{}` restrict_services sets neither `deniedServices` nor `allowedServices`",
+                policy.id
+            ),
+            "Set exactly one of `deniedServices` / `allowedServices`.",
+        ));
+    }
+    Ok(out)
+}
+
+fn lower_enforce_data_perimeter(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    allowed_org_ids: &[String],
+    services: &[String],
+    require_secure_transport: bool,
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let org_ids: BTreeSet<String> = if allowed_org_ids.is_empty() {
+        ctx.spec.org.aws_org_id.iter().cloned().collect()
+    } else {
+        allowed_org_ids
+            .iter()
+            .map(|id| id.trim().to_owned())
+            .collect()
+    };
+    if org_ids.is_empty() || org_ids.iter().any(|id| !id.starts_with("o-")) {
+        return err(diag(
+            DiagnosticCode::E_INVALID_SPEC,
+            DiagnosticSeverity::Error,
+            policy,
+            None,
+            format!(
+                "policy `{}` enforce_data_perimeter needs valid AWS Organization IDs (`o-...`) from `allowedOrgIds` or `org.awsOrgId`",
+                policy.id
+            ),
+            "Set `allowedOrgIds` or pass `awsOrgId: \"o-...\"` to `defineOrg({ ... })`.",
+        ));
+    }
+
+    let prefixes: BTreeSet<String> = if services.is_empty() {
+        ctx.schemas
+            .aws
+            .rcp_supported_services
+            .keys()
+            .cloned()
+            .collect()
+    } else {
+        resolve_aws_prefixes(ctx, policy, services, "services", true)?
+    };
+    if prefixes.is_empty() {
+        return err(diag(
+            DiagnosticCode::E_SCHEMA_DRIFT,
+            DiagnosticSeverity::Error,
+            policy,
+            None,
+            format!(
+                "policy `{}` enforce_data_perimeter: the active SchemaPack lists no AWS RCP-supported services",
+                policy.id
+            ),
+            "Refresh the SchemaPack (`make schemas-live`) so `aws.rcpSupportedServices` is populated.",
+        ));
+    }
+    let actions = service_wildcards(&prefixes);
+
+    // Scalar for a single org, matching `block_public_storage`'s org-perimeter RCP.
+    let org_value = match org_ids.iter().next() {
+        Some(only) if org_ids.len() == 1 => text(only),
+        _ => str_array(org_ids.iter().cloned()),
+    };
+    let mut out = PolicyStatements::default();
+    out.rcp.push(raw(
+        "EnforceDataPerimeterOrgIdentity",
+        rcp_deny(
+            actions.clone(),
+            condition(vec![
+                (
+                    "BoolIfExists",
+                    "aws:PrincipalIsAWSService".to_owned(),
+                    text("false"),
+                ),
+                (
+                    "StringNotEqualsIfExists",
+                    "aws:PrincipalOrgID".to_owned(),
+                    org_value,
+                ),
+            ]),
+        ),
+    ));
+    if require_secure_transport {
+        out.rcp.push(raw(
+            "EnforceDataPerimeterSecureTransport",
+            rcp_deny(actions, secure_transport_false()),
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Escape hatches
 // ---------------------------------------------------------------------------
 
@@ -553,13 +982,44 @@ fn lower_policy(
             kms_key_pattern,
         } => lower_require_cmk(policy, scopes, kms_key_pattern.as_deref(), warnings),
         ControlIntent::ProtectAuditLogging { targets } => lower_protect_audit_logging(targets),
-        // v0.2 Wave 2A placeholders: Wave 2B implements AWS lowering. Until then these lower
-        // to no statements and hit the fail-closed `E_UNSUPPORTED_CONTROL` guard below.
-        ControlIntent::RequireTlsInTransit { .. }
-        | ControlIntent::BlockPublicNetwork { .. }
-        | ControlIntent::RestrictStaticCredentials { .. }
-        | ControlIntent::RestrictServices { .. }
-        | ControlIntent::EnforceDataPerimeter { .. } => PolicyStatements::default(),
+        ControlIntent::RequireTlsInTransit {
+            services,
+            min_tls_version,
+            enforce_rcp,
+        } => lower_require_tls(
+            ctx,
+            policy,
+            services,
+            min_tls_version.as_deref(),
+            *enforce_rcp,
+            warnings,
+        )?,
+        ControlIntent::BlockPublicNetwork { targets } => {
+            lower_block_public_network(policy, targets, warnings)
+        }
+        // `block_storage_shared_keys` is Azure-only.
+        ControlIntent::RestrictStaticCredentials {
+            block_root_usage,
+            block_long_lived_keys,
+            ..
+        } => lower_restrict_static_credentials(*block_root_usage, *block_long_lived_keys),
+        ControlIntent::RestrictServices {
+            denied_services,
+            allowed_services,
+        } => lower_restrict_services(ctx, policy, denied_services, allowed_services)?,
+        // `allowed_domains` is GCP-only.
+        ControlIntent::EnforceDataPerimeter {
+            allowed_org_ids,
+            services,
+            require_secure_transport,
+            ..
+        } => lower_enforce_data_perimeter(
+            ctx,
+            policy,
+            allowed_org_ids,
+            services,
+            *require_secure_transport,
+        )?,
     };
 
     // Fail closed (ADR 0004): an approved AWS item must never lower to nothing.
