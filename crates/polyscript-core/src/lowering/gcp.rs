@@ -6,7 +6,8 @@
 //! **Managed Constraint Conflict Merger**:
 //!
 //! - list allowlists intersect (deny lists union); an empty intersection is
-//!   `E_GCP_CONSTRAINT_CONFLICT`;
+//!   `E_GCP_CONSTRAINT_CONFLICT`. `denyAll` absorbs deny lists and other `denyAll` bindings, but
+//!   `denyAll` alongside any explicit allowlist is contradictory (`E_GCP_CONSTRAINT_CONFLICT`);
 //! - boolean / custom constraints merge when their `enforce` values agree; `true` vs `false` is
 //!   `E_GCP_CONSTRAINT_CONFLICT`. A time-bound waiver survives the merge only when every
 //!   contributing binding is waived (earliest expiry wins), so an unwaived policy is never relaxed.
@@ -30,16 +31,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use polyscript_ir::{
     AuditTarget, Cloud, ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity,
     EncryptionScope, EscapeHatch, GcpActionType, GcpBundle, GcpCustomConstraint, GcpOrgPolicy,
-    GcpOrgPolicyRule, GcpTargetKind, PolicyDefinition, StorageType, Waiver,
+    GcpOrgPolicyRule, GcpTargetKind, PolicyDefinition, PublicNetworkTarget, StorageType,
+    TlsService, Waiver,
 };
 
 use crate::capability::LoweringItem;
 use crate::lowering::{ArtifactAttribution, CloudLoweringResult, LoweringContext};
 use crate::regions::resolve_regions_for_cloud;
+use crate::services::resolve_services_for_cloud;
 use crate::time::UtcTimestamp;
 
 const RESOURCE_LOCATIONS: &str = "constraints/gcp.resourceLocations";
 const PUBLIC_ACCESS_PREVENTION: &str = "constraints/storage.publicAccessPrevention";
+const VM_EXTERNAL_IP_ACCESS: &str = "constraints/compute.vmExternalIpAccess";
+const SQL_RESTRICT_PUBLIC_IP: &str = "constraints/sql.restrictPublicIp";
+const DISABLE_SA_KEY_CREATION: &str = "constraints/iam.disableServiceAccountKeyCreation";
+const RESTRICT_SERVICE_USAGE: &str = "constraints/gcp.restrictServiceUsage";
+const ALLOWED_POLICY_MEMBER_DOMAINS: &str = "constraints/iam.allowedPolicyMemberDomains";
 const METHODS_CREATE_UPDATE: &[&str] = &["CREATE", "UPDATE"];
 const METHODS_UPDATE_DELETE: &[&str] = &["UPDATE", "DELETE"];
 /// GCP limits custom constraint IDs (`custom.<id>`) to 70 characters in total.
@@ -83,12 +91,24 @@ const PROTECT_AUDIT_LOG_SINK: CustomTemplate = CustomTemplate {
     condition_cel: "resource.disabled == true || resource.name.startsWith('org-audit-')",
 };
 
+const REQUIRE_SSL_CLOUD_SQL: CustomTemplate = CustomTemplate {
+    short_name: "custom.requireSslCloudSql",
+    display_name: "Require SSL/TLS on Cloud SQL Instances",
+    description: "Deny creating or updating Cloud SQL instances without settings.ipConfiguration.requireSsl enabled.",
+    resource_type: "sqladmin.googleapis.com/Instance",
+    method_types: METHODS_CREATE_UPDATE,
+    condition_cel: "!has(resource.settings.ipConfiguration.requireSsl) || resource.settings.ipConfiguration.requireSsl == false",
+};
+
 /// Semantic rule contributed by one policy to one `(target, constraint)` binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RuleSpec {
     List {
         allowed: BTreeSet<String>,
         denied: BTreeSet<String>,
+        /// Deny every value (`denyAll: true`). Never combined with explicit values: GCP rejects
+        /// `values` alongside `denyAll`, so a `deny_all` rule keeps `allowed`/`denied` empty.
+        deny_all: bool,
     },
     Boolean {
         enforce: bool,
@@ -326,6 +346,7 @@ fn lower_policy(
                 RuleSpec::List {
                     allowed: allowed.into_iter().collect(),
                     denied: BTreeSet::new(),
+                    deny_all: false,
                 },
             ))
         }
@@ -361,16 +382,133 @@ fn lower_policy(
             }
             lower_templates(ctx, pol, scope, &[&PROTECT_AUDIT_LOG_SINK])
         }
-        // v0.2 Wave 2A placeholders: Wave 2B implements GCP lowering. Fail closed (ADR 0004).
-        ControlIntent::RequireTlsInTransit { .. }
-        | ControlIntent::BlockPublicNetwork { .. }
-        | ControlIntent::RestrictStaticCredentials { .. }
-        | ControlIntent::RestrictServices { .. }
-        | ControlIntent::EnforceDataPerimeter { .. } => Err(unsupported(
-            &pol.id,
-            "GCP lowering for this v0.2 control is not implemented yet; use a `gcp_org_policy` / `gcp_cel` escape hatch",
-        )),
+        ControlIntent::RequireTlsInTransit { services, .. } => {
+            if !services.contains(&TlsService::Database) {
+                return Err(unsupported(
+                    &pol.id,
+                    "GCP enforces TLS in transit preventively only for Cloud SQL (`database`); no requested service is enforceable",
+                ));
+            }
+            lower_templates(ctx, pol, scope, &[&REQUIRE_SSL_CLOUD_SQL])
+        }
+        ControlIntent::BlockPublicNetwork { targets } => lower_block_public_network(pol, targets),
+        ControlIntent::RestrictStaticCredentials {
+            block_long_lived_keys,
+            ..
+        } => {
+            if !*block_long_lived_keys {
+                return Err(unsupported(
+                    &pol.id,
+                    "GCP enforces `restrict_static_credentials` only via `blockLongLivedKeys` (iam.disableServiceAccountKeyCreation); GCP has no root user or storage shared-key constraint",
+                ));
+            }
+            Ok(binding_only(DISABLE_SA_KEY_CREATION, enforced()))
+        }
+        ControlIntent::RestrictServices {
+            denied_services,
+            allowed_services,
+        } => lower_restrict_services(pol, scope, denied_services, allowed_services),
+        ControlIntent::EnforceDataPerimeter {
+            allowed_domains, ..
+        } => {
+            let allowed: BTreeSet<String> = allowed_domains
+                .iter()
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if allowed.is_empty() {
+                return Err(invalid_spec_err(
+                    &pol.id,
+                    Some(scope),
+                    "`enforce_data_perimeter` on GCP requires at least one `allowedDomains` Cloud Identity customer ID (`C0…`)".to_owned(),
+                ));
+            }
+            Ok(binding_only(
+                ALLOWED_POLICY_MEMBER_DOMAINS,
+                RuleSpec::List {
+                    allowed,
+                    denied: BTreeSet::new(),
+                    deny_all: false,
+                },
+            ))
+        }
     }
+}
+
+fn lower_block_public_network(
+    pol: &PolicyDefinition,
+    targets: &[PublicNetworkTarget],
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    let mut out = PolicyLowering::default();
+    if targets.contains(&PublicNetworkTarget::ComputeVm) {
+        out.bindings.push((
+            VM_EXTERNAL_IP_ACCESS.to_owned(),
+            RuleSpec::List {
+                allowed: BTreeSet::new(),
+                denied: BTreeSet::new(),
+                deny_all: true,
+            },
+        ));
+    }
+    if targets.contains(&PublicNetworkTarget::Database) {
+        out.bindings
+            .push((SQL_RESTRICT_PUBLIC_IP.to_owned(), enforced()));
+    }
+    if out.bindings.is_empty() {
+        return Err(unsupported(
+            &pol.id,
+            "GCP blocks public network endpoints only for `compute_vm` (compute.vmExternalIpAccess) and `database` (sql.restrictPublicIp); no requested target is enforceable",
+        ));
+    }
+    Ok(out)
+}
+
+fn lower_restrict_services(
+    pol: &PolicyDefinition,
+    scope: &str,
+    denied_services: &[String],
+    allowed_services: &[String],
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    let (entries, is_allowlist) = match (denied_services.is_empty(), allowed_services.is_empty()) {
+        (false, true) => (denied_services, false),
+        (true, false) => (allowed_services, true),
+        _ => {
+            return Err(invalid_spec_err(
+                &pol.id,
+                Some(scope),
+                "`restrict_services` requires exactly one of `deniedServices` / `allowedServices`"
+                    .to_owned(),
+            ));
+        }
+    };
+    let resolved: BTreeSet<String> = resolve_services_for_cloud(entries, Cloud::Gcp)
+        .into_iter()
+        .collect();
+    if resolved.is_empty() {
+        return Err(invalid_spec_err(
+            &pol.id,
+            Some(scope),
+            format!(
+                "`restrict_services` resolves no GCP API services from [{}]; use canonical slugs or `*.googleapis.com` names",
+                entries.join(", ")
+            ),
+        ));
+    }
+    let rule = if is_allowlist {
+        RuleSpec::List {
+            allowed: resolved,
+            denied: BTreeSet::new(),
+            deny_all: false,
+        }
+    } else {
+        RuleSpec::List {
+            allowed: BTreeSet::new(),
+            denied: resolved,
+            deny_all: false,
+        }
+    };
+    Ok(binding_only(RESTRICT_SERVICE_USAGE, rule))
 }
 
 fn cmk_templates(scopes: &[EncryptionScope]) -> Vec<&'static CustomTemplate> {
@@ -451,6 +589,7 @@ fn lower_escape_hatch(
                 RuleSpec::List {
                     allowed: allowed_values.iter().cloned().collect(),
                     denied: denied_values.iter().cloned().collect(),
+                    deny_all: false,
                 }
             };
             Ok(binding_only(constraint, rule))
@@ -872,19 +1011,39 @@ fn merge_pair(left: RuleSpec, right: &RuleSpec) -> Result<RuleSpec, String> {
             RuleSpec::List {
                 allowed: la,
                 denied: ld,
+                deny_all: lda,
             },
             RuleSpec::List {
                 allowed: ra,
                 denied: rd,
+                deny_all: rda,
             },
         ) => {
+            if lda || *rda {
+                // `denyAll` subsumes deny lists, but an explicit allowlist contradicts it.
+                if let Some(allowlist) = [&la, ra].into_iter().find(|a| !a.is_empty()) {
+                    return Err(format!(
+                        "`denyAll` contradicts allowedValues [{}]",
+                        allowlist.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                return Ok(RuleSpec::List {
+                    allowed: BTreeSet::new(),
+                    denied: BTreeSet::new(),
+                    deny_all: true,
+                });
+            }
             let allowed = match (la.is_empty(), ra.is_empty()) {
                 (true, _) => ra.clone(),
                 (_, true) => la,
                 (false, false) => la.intersection(ra).cloned().collect(),
             };
             let denied = ld.union(rd).cloned().collect();
-            Ok(RuleSpec::List { allowed, denied })
+            Ok(RuleSpec::List {
+                allowed,
+                denied,
+                deny_all: false,
+            })
         }
         (
             RuleSpec::Boolean {
@@ -929,7 +1088,25 @@ fn render_rules(rule: &RuleSpec) -> Vec<GcpOrgPolicyRule> {
         condition_cel: None,
     };
     match rule {
-        RuleSpec::List { allowed, denied } => vec![GcpOrgPolicyRule {
+        RuleSpec::List {
+            deny_all: true,
+            allowed,
+            denied,
+        } => {
+            assert!(
+                allowed.is_empty() && denied.is_empty(),
+                "a `denyAll` GCP list rule never carries explicit values"
+            );
+            vec![GcpOrgPolicyRule {
+                deny_all: Some(true),
+                ..base
+            }]
+        }
+        RuleSpec::List {
+            allowed,
+            denied,
+            deny_all: false,
+        } => vec![GcpOrgPolicyRule {
             allowed_values: allowed.iter().cloned().collect(),
             denied_values: denied.iter().cloned().collect(),
             ..base
@@ -1097,7 +1274,7 @@ fn conflict(target: &str, constraint: &str, contribs: &[Contribution], detail: &
             policy_ids.into_iter().collect::<Vec<_>>().join(", ")
         ),
         remediation: Some(
-            "Align the conflicting policies so their allowed values overlap (or their `enforce` values agree), or scope them to different targets.".to_owned(),
+            "Align the conflicting policies so their allowed values overlap (or their `enforce` values agree, or no allowlist accompanies `denyAll`), or scope them to different targets.".to_owned(),
         ),
     }
 }
@@ -1138,7 +1315,10 @@ fn hierarchy_conflict(
 
 fn describe_rule(rule: &RuleSpec) -> String {
     match rule {
-        RuleSpec::List { allowed, denied } => format!(
+        RuleSpec::List { deny_all: true, .. } => "sets denyAll".to_owned(),
+        RuleSpec::List {
+            allowed, denied, ..
+        } => format!(
             "allows [{}] denies [{}]",
             allowed.iter().cloned().collect::<Vec<_>>().join(", "),
             denied.iter().cloned().collect::<Vec<_>>().join(", ")

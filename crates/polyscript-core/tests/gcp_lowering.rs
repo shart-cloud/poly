@@ -728,3 +728,635 @@ fn deny_only_child_inherits_ancestor_allowlist_instead_of_replacing_it() {
     );
     assert_eq!(op.rules[0].denied_values, ["in:asia-southeast1-locations"]);
 }
+
+// ---------------------------------------------------------------------------
+// v0.2 Track 2 preventive controls (Wave 2B GCP lowering)
+// ---------------------------------------------------------------------------
+
+const VM_EXTERNAL_IP: &str = "constraints/compute.vmExternalIpAccess";
+const SQL_PUBLIC_IP: &str = "constraints/sql.restrictPublicIp";
+const SA_KEY_CREATION: &str = "constraints/iam.disableServiceAccountKeyCreation";
+const SERVICE_USAGE: &str = "constraints/gcp.restrictServiceUsage";
+const MEMBER_DOMAINS: &str = "constraints/iam.allowedPolicyMemberDomains";
+const SANDBOX_PROJECT: &str = "projects/sandbox-1";
+
+fn intent_policy(id: &str, scope: &str, intent: Value) -> Value {
+    json!({ "id": id, "scopes": [scope], "clouds": ["gcp"], "intent": intent })
+}
+
+fn org_policy<'a>(
+    bundle: &'a PolicyBundle,
+    target: &str,
+    constraint: &str,
+) -> &'a polyscript_ir::GcpOrgPolicy {
+    bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| p.parent_target == target && p.constraint_name == constraint)
+        .unwrap_or_else(|| panic!("{constraint} on {target}: {:#?}", bundle.gcp.org_policies))
+}
+
+fn conflicts(out: &CompileOutput) -> Vec<&polyscript_ir::Diagnostic> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT)
+        .collect()
+}
+
+fn assert_fails_with(out: &CompileOutput, code: DiagnosticCode, label: &str) {
+    assert!(out.bundle.is_none(), "{label}: no bundle on failure");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == code && d.cloud == Some(Cloud::Gcp) && d.is_error()),
+        "{label}: expected {code:?}: {:#?}",
+        out.diagnostics
+    );
+}
+
+fn assert_single_rule(op: &polyscript_ir::GcpOrgPolicy) -> &polyscript_ir::GcpOrgPolicyRule {
+    assert_eq!(op.rules.len(), 1, "{op:#?}");
+    assert!(!op.inherit_from_parent && !op.reset);
+    let rule = &op.rules[0];
+    assert_eq!(rule.condition_cel, None);
+    assert_eq!(rule.allow_all, None);
+    rule
+}
+
+#[test]
+fn require_tls_database_lowers_cloud_sql_require_ssl_cel_and_passes_gcp_vectors() {
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "tls-db",
+        "prod",
+        json!({ "kind": "require_tls_in_transit", "services": ["database", "object_storage"], "minTlsVersion": "1.2" })
+    )])));
+    let bundle = assert_clean(&out, "tls database");
+
+    assert_eq!(bundle.gcp.custom_constraints.len(), 1);
+    let cc = &bundle.gcp.custom_constraints[0];
+    assert_eq!(cc.logical_id, "gcp_cc_tls_db");
+    assert_eq!(
+        cc.name,
+        "organizations/123456789/customConstraints/custom.requireSslCloudSql"
+    );
+    assert_eq!(cc.parent_org, ORG);
+    assert_eq!(cc.display_name, "Require SSL/TLS on Cloud SQL Instances");
+    assert_eq!(cc.resource_types, ["sqladmin.googleapis.com/Instance"]);
+    assert_eq!(cc.method_types, ["CREATE", "UPDATE"]);
+    assert_eq!(
+        cc.condition_cel,
+        "!has(resource.settings.ipConfiguration.requireSsl) || resource.settings.ipConfiguration.requireSsl == false"
+    );
+    assert_eq!(cc.action_type, polyscript_ir::GcpActionType::Deny);
+    assert_eq!(cc.source_policy_id, "tls-db");
+
+    let op = org_policy(&bundle, PROD_FOLDER, "custom.requireSslCloudSql");
+    assert_eq!(assert_single_rule(op).enforce, Some(true));
+    assert_eq!(op.source_policy_ids, ["tls-db"]);
+
+    let suite = gcp_suite("require_tls_in_transit");
+    assert_eq!(suite.vectors.len(), 2, "GCP TLS vectors");
+    for vector in &suite.vectors {
+        let result = polyscript_sim::evaluate_vector(&bundle, vector);
+        assert!(
+            result.passed,
+            "{}: expected {:?}, got {:?}\n{:#?}",
+            vector.id, result.expected, result.decision, result.trace
+        );
+    }
+    let report = evaluate_suite(&bundle, &suite);
+    assert!(report.all_passed(), "{}", report.failure_report());
+}
+
+#[test]
+fn require_tls_without_database_fails_closed() {
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "tls-storage",
+        "prod",
+        json!({ "kind": "require_tls_in_transit", "services": ["object_storage", "api"] })
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_UNSUPPORTED_CONTROL, "tls storage");
+}
+
+#[test]
+fn block_public_network_lowers_vm_deny_all_and_sql_restrict_public_ip() {
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "no-public-net",
+        "prod",
+        json!({ "kind": "block_public_network", "targets": ["compute_vm", "database"] })
+    )])));
+    let bundle = assert_clean(&out, "block public network");
+    assert!(bundle.gcp.custom_constraints.is_empty());
+    assert_eq!(bundle.gcp.org_policies.len(), 2);
+
+    let vm = org_policy(&bundle, PROD_FOLDER, VM_EXTERNAL_IP);
+    assert_eq!(
+        vm.logical_id,
+        "gcp_orgpol_folders_987654321_compute_vm_external_ip_access"
+    );
+    let rule = assert_single_rule(vm);
+    assert_eq!(rule.deny_all, Some(true));
+    assert_eq!(rule.enforce, None);
+    assert!(
+        rule.allowed_values.is_empty() && rule.denied_values.is_empty(),
+        "GCP rejects values alongside denyAll: {rule:#?}"
+    );
+
+    let sql = org_policy(&bundle, PROD_FOLDER, SQL_PUBLIC_IP);
+    let rule = assert_single_rule(sql);
+    assert_eq!(rule.enforce, Some(true));
+    assert_eq!(rule.deny_all, None);
+
+    let entry = bundle
+        .coverage
+        .entries
+        .iter()
+        .find(|e| e.policy_id == "no-public-net" && e.cloud == Cloud::Gcp)
+        .unwrap();
+    assert_eq!(entry.status, CoverageStatus::Enforced);
+    assert_eq!(
+        entry.artifact_logical_ids,
+        [
+            "gcp_orgpol_folders_987654321_compute_vm_external_ip_access",
+            "gcp_orgpol_folders_987654321_sql_restrict_public_ip"
+        ]
+    );
+}
+
+#[test]
+fn block_public_network_single_targets_and_unsupported_target() {
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "no-vm-ip",
+        "prod",
+        json!({ "kind": "block_public_network", "targets": ["compute_vm", "internet_gateway"] })
+    )])));
+    let bundle = assert_clean(&out, "vm + igw");
+    assert_eq!(bundle.gcp.org_policies.len(), 1);
+    assert_eq!(bundle.gcp.org_policies[0].constraint_name, VM_EXTERNAL_IP);
+
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "no-sql-ip",
+        "prod",
+        json!({ "kind": "block_public_network", "targets": ["database"] })
+    )])));
+    let bundle = assert_clean(&out, "database only");
+    assert_eq!(bundle.gcp.org_policies.len(), 1);
+    assert_eq!(bundle.gcp.org_policies[0].constraint_name, SQL_PUBLIC_IP);
+
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "no-igw",
+        "prod",
+        json!({ "kind": "block_public_network", "targets": ["internet_gateway"] })
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_UNSUPPORTED_CONTROL, "igw only");
+}
+
+fn vm_ip_hatch(id: &str, allowed: &[&str], denied: &[&str]) -> Value {
+    json!({
+        "id": id, "scopes": ["prod"], "clouds": ["gcp"],
+        "escapeHatches": { "gcp": {
+            "kind": "gcp_org_policy",
+            "constraint": VM_EXTERNAL_IP,
+            "allowedValues": allowed,
+            "deniedValues": denied
+        } }
+    })
+}
+
+#[test]
+fn vm_external_ip_deny_all_merges_with_deny_lists_and_conflicts_with_allowlists() {
+    let block = |id: &str| {
+        intent_policy(
+            id,
+            "prod",
+            json!({ "kind": "block_public_network", "targets": ["compute_vm"] }),
+        )
+    };
+
+    // denyAll + denyAll -> denyAll.
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([block("vm-a"), block("vm-b")]))),
+        "denyAll + denyAll",
+    );
+    let op = org_policy(&bundle, PROD_FOLDER, VM_EXTERNAL_IP);
+    assert_eq!(op.source_policy_ids, ["vm-a", "vm-b"]);
+    assert_eq!(assert_single_rule(op).deny_all, Some(true));
+
+    // denyAll + denylist -> denyAll (no values alongside denyAll).
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([
+            block("vm-block"),
+            vm_ip_hatch(
+                "vm-deny-one",
+                &[],
+                &["projects/prod-app/zones/us-east1-b/instances/bastion"]
+            )
+        ]))),
+        "denyAll + denylist",
+    );
+    let op = org_policy(&bundle, PROD_FOLDER, VM_EXTERNAL_IP);
+    assert_eq!(op.source_policy_ids, ["vm-block", "vm-deny-one"]);
+    let rule = assert_single_rule(op);
+    assert_eq!(rule.deny_all, Some(true));
+    assert!(rule.allowed_values.is_empty() && rule.denied_values.is_empty());
+
+    // denyAll + escape-hatch allowlist -> contradictory, in either policy order.
+    for policies in [
+        json!([
+            block("vm-block"),
+            vm_ip_hatch(
+                "vm-allow-bastion",
+                &["projects/prod-app/zones/us-east1-b/instances/bastion"],
+                &[]
+            )
+        ]),
+        json!([
+            vm_ip_hatch(
+                "vm-allow-bastion",
+                &["projects/prod-app/zones/us-east1-b/instances/bastion"],
+                &[]
+            ),
+            block("vm-block")
+        ]),
+    ] {
+        let out = compile_spec(&gcp_only_spec(policies));
+        assert!(out.bundle.is_none());
+        let found = conflicts(&out);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let msg = &found[0].message;
+        for needle in [
+            "vm-block",
+            "vm-allow-bastion",
+            VM_EXTERNAL_IP,
+            PROD_FOLDER,
+            "denyAll",
+            "projects/prod-app/zones/us-east1-b/instances/bastion",
+        ] {
+            assert!(msg.contains(needle), "message names `{needle}`: {msg}");
+        }
+    }
+}
+
+#[test]
+fn restrict_static_credentials_lowers_service_account_key_creation_constraint() {
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "no-sa-keys",
+        "prod",
+        json!({ "kind": "restrict_static_credentials" })
+    )])));
+    let bundle = assert_clean(&out, "static credentials");
+    assert_eq!(bundle.gcp.org_policies.len(), 1);
+    let op = org_policy(&bundle, PROD_FOLDER, SA_KEY_CREATION);
+    let rule = assert_single_rule(op);
+    assert_eq!(rule.enforce, Some(true));
+    assert!(rule.allowed_values.is_empty() && rule.denied_values.is_empty());
+    assert_eq!(op.source_policy_ids, ["no-sa-keys"]);
+
+    let out = compile_spec(&gcp_only_spec(json!([intent_policy(
+        "root-only",
+        "prod",
+        json!({
+            "kind": "restrict_static_credentials",
+            "blockRootUsage": true,
+            "blockLongLivedKeys": false,
+            "blockStorageSharedKeys": true
+        })
+    )])));
+    assert_fails_with(
+        &out,
+        DiagnosticCode::E_UNSUPPORTED_CONTROL,
+        "no long-lived keys",
+    );
+}
+
+fn waiver(scope: &str, expires_at: &str) -> Value {
+    json!({
+        "id": format!("wv-{scope}"), "scope": scope, "owner": "sec@example.com",
+        "reason": "migration window", "expiresAt": expires_at
+    })
+}
+
+fn assert_waiver_override(op: &polyscript_ir::GcpOrgPolicy, expires_at: &str) {
+    assert_eq!(op.rules.len(), 2, "{op:#?}");
+    assert_eq!(op.rules[0].enforce, Some(false));
+    assert_eq!(
+        op.rules[0].condition_cel.as_deref(),
+        Some(format!("request.time < timestamp('{expires_at}')").as_str())
+    );
+    assert_eq!(op.rules[1].enforce, Some(true));
+    assert_eq!(op.rules[1].condition_cel, None);
+}
+
+#[test]
+fn time_bound_waivers_relax_boolean_constraints_but_never_deny_all_lists() {
+    let expiry = "2027-06-01T00:00:00Z";
+    let out = compile_spec(&gcp_only_spec(json!([
+        {
+            "id": "no-public-net", "scopes": ["root"], "clouds": ["gcp"],
+            "intent": { "kind": "block_public_network", "targets": ["compute_vm", "database"] },
+            "waivers": [waiver("sandbox", expiry)]
+        },
+        {
+            "id": "no-sa-keys", "scopes": ["root"], "clouds": ["gcp"],
+            "intent": { "kind": "restrict_static_credentials" },
+            "waivers": [waiver("sandbox", expiry)]
+        }
+    ])));
+    let bundle = assert_clean(&out, "waivers");
+
+    // Org-level enforcement stays unconditional.
+    for constraint in [SQL_PUBLIC_IP, SA_KEY_CREATION] {
+        assert_eq!(
+            assert_single_rule(org_policy(&bundle, ORG, constraint)).enforce,
+            Some(true)
+        );
+    }
+    assert_eq!(
+        assert_single_rule(org_policy(&bundle, ORG, VM_EXTERNAL_IP)).deny_all,
+        Some(true)
+    );
+
+    // Waived sandbox project gets conditional overrides on boolean constraints only.
+    assert_waiver_override(org_policy(&bundle, SANDBOX_PROJECT, SQL_PUBLIC_IP), expiry);
+    assert_waiver_override(
+        org_policy(&bundle, SANDBOX_PROJECT, SA_KEY_CREATION),
+        expiry,
+    );
+    assert!(
+        !bundle
+            .gcp
+            .org_policies
+            .iter()
+            .any(|p| p.parent_target == SANDBOX_PROJECT && p.constraint_name == VM_EXTERNAL_IP),
+        "list denyAll cannot express a time-bound exemption: stays fail-closed"
+    );
+    // The unwaived prod folder receives no override.
+    assert!(
+        !bundle
+            .gcp
+            .org_policies
+            .iter()
+            .any(|p| p.parent_target == PROD_FOLDER)
+    );
+
+    // An expired waiver never silently relaxes anything: the compile fails closed.
+    let out = compile_spec(&gcp_only_spec(json!([{
+        "id": "no-sa-keys", "scopes": ["root"], "clouds": ["gcp"],
+        "intent": { "kind": "restrict_static_credentials" },
+        "waivers": [waiver("sandbox", "2026-01-01T00:00:00Z")]
+    }])));
+    assert!(out.bundle.is_none(), "expired waiver emits no bundle");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_WAIVER_EXPIRED && d.is_error()),
+        "{:#?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn waiver_on_policy_scope_itself_relaxes_its_own_binding() {
+    let expiry = "2027-06-01T00:00:00Z";
+    let out = compile_spec(&gcp_only_spec(json!([{
+        "id": "no-sql-ip", "scopes": ["prod"], "clouds": ["gcp"],
+        "intent": { "kind": "block_public_network", "targets": ["database"] },
+        "waivers": [waiver("prod", expiry)]
+    }])));
+    let bundle = assert_clean(&out, "self waiver");
+    assert_waiver_override(org_policy(&bundle, PROD_FOLDER, SQL_PUBLIC_IP), expiry);
+}
+
+fn restrict_services(id: &str, field: &str, services: &[&str]) -> Value {
+    intent_policy(
+        id,
+        "prod",
+        json!({ "kind": "restrict_services", field: services }),
+    )
+}
+
+#[test]
+fn restrict_services_lowers_deny_and_allow_lists_on_restrict_service_usage() {
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([restrict_services(
+            "deny-sql",
+            "deniedServices",
+            &["relational_database", "rds", "Microsoft.Sql/servers"]
+        )]))),
+        "deny services",
+    );
+    let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE));
+    assert_eq!(rule.denied_values, ["sqladmin.googleapis.com"]);
+    assert!(rule.allowed_values.is_empty());
+    assert_eq!(rule.deny_all, None);
+    assert_eq!(rule.enforce, None);
+
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([restrict_services(
+            "allow-core",
+            "allowedServices",
+            &["object_storage", "kms", "compute.googleapis.com"]
+        )]))),
+        "allow services",
+    );
+    let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE));
+    assert_eq!(
+        rule.allowed_values,
+        [
+            "cloudkms.googleapis.com",
+            "compute.googleapis.com",
+            "storage.googleapis.com"
+        ]
+    );
+    assert!(rule.denied_values.is_empty());
+}
+
+#[test]
+fn restrict_services_allowlists_intersect_denylists_union_and_disjoint_conflicts() {
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([
+            restrict_services(
+                "allow-a",
+                "allowedServices",
+                &["object_storage", "kms", "compute"]
+            ),
+            restrict_services("allow-b", "allowedServices", &["kms", "compute", "logs"]),
+            restrict_services("deny-a", "deniedServices", &["relational_database"]),
+            restrict_services("deny-b", "deniedServices", &["iam.googleapis.com"])
+        ]))),
+        "service merge",
+    );
+    let op = org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE);
+    assert_eq!(
+        op.source_policy_ids,
+        ["allow-a", "allow-b", "deny-a", "deny-b"]
+    );
+    let rule = assert_single_rule(op);
+    assert_eq!(
+        rule.allowed_values,
+        ["cloudkms.googleapis.com", "compute.googleapis.com"]
+    );
+    assert_eq!(
+        rule.denied_values,
+        ["iam.googleapis.com", "sqladmin.googleapis.com"]
+    );
+
+    let out = compile_spec(&gcp_only_spec(json!([
+        restrict_services("allow-storage", "allowedServices", &["object_storage"]),
+        restrict_services("allow-sql", "allowedServices", &["relational_database"])
+    ])));
+    assert!(out.bundle.is_none());
+    let found = conflicts(&out);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for needle in [
+        "allow-storage",
+        "allow-sql",
+        SERVICE_USAGE,
+        PROD_FOLDER,
+        "storage.googleapis.com",
+        "sqladmin.googleapis.com",
+    ] {
+        assert!(
+            found[0].message.contains(needle),
+            "message names `{needle}`: {}",
+            found[0].message
+        );
+    }
+}
+
+#[test]
+fn restrict_services_with_no_gcp_identifiers_fails_closed() {
+    let out = compile_spec(&gcp_only_spec(json!([restrict_services(
+        "aws-only-names",
+        "deniedServices",
+        &["rds", "Microsoft.Sql/servers"]
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_INVALID_SPEC, "no GCP services");
+}
+
+fn perimeter(id: &str, scope: &str, domains: &[&str]) -> Value {
+    intent_policy(
+        id,
+        scope,
+        json!({ "kind": "enforce_data_perimeter", "allowedDomains": domains }),
+    )
+}
+
+#[test]
+fn enforce_data_perimeter_lowers_allowed_policy_member_domains() {
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([perimeter(
+            "perimeter",
+            "root",
+            &["C03abc123", "C01zzz999", "C03abc123"]
+        )]))),
+        "perimeter",
+    );
+    assert_eq!(bundle.gcp.org_policies.len(), 1);
+    let op = org_policy(&bundle, ORG, MEMBER_DOMAINS);
+    assert_eq!(
+        op.logical_id,
+        "gcp_orgpol_organizations_123456789_iam_allowed_policy_member_domains"
+    );
+    let rule = assert_single_rule(op);
+    assert_eq!(rule.allowed_values, ["C01zzz999", "C03abc123"]);
+    assert!(rule.denied_values.is_empty());
+    assert_eq!(rule.deny_all, None);
+    assert_eq!(rule.enforce, None);
+}
+
+#[test]
+fn enforce_data_perimeter_allowlists_intersect_and_disjoint_sets_conflict() {
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([
+            perimeter("perimeter-a", "prod", &["C03abc123", "C01zzz999"]),
+            perimeter("perimeter-b", "prod", &["C03abc123", "C05partner"])
+        ]))),
+        "perimeter intersection",
+    );
+    let op = org_policy(&bundle, PROD_FOLDER, MEMBER_DOMAINS);
+    assert_eq!(op.source_policy_ids, ["perimeter-a", "perimeter-b"]);
+    assert_eq!(assert_single_rule(op).allowed_values, ["C03abc123"]);
+
+    let out = compile_spec(&gcp_only_spec(json!([
+        perimeter("perimeter-a", "prod", &["C03abc123"]),
+        perimeter("perimeter-b", "prod", &["C05partner"])
+    ])));
+    assert!(out.bundle.is_none());
+    let found = conflicts(&out);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for needle in [
+        "perimeter-a",
+        "perimeter-b",
+        MEMBER_DOMAINS,
+        "C03abc123",
+        "C05partner",
+    ] {
+        assert!(
+            found[0].message.contains(needle),
+            "message names `{needle}`: {}",
+            found[0].message
+        );
+    }
+}
+
+#[test]
+fn all_five_v02_controls_compile_together_against_live_schema_pack() {
+    let spec = gcp_only_spec(json!([
+        intent_policy(
+            "tls",
+            "prod",
+            json!({ "kind": "require_tls_in_transit", "services": ["database"] })
+        ),
+        intent_policy(
+            "net",
+            "prod",
+            json!({ "kind": "block_public_network", "targets": ["compute_vm", "database"] })
+        ),
+        intent_policy(
+            "creds",
+            "prod",
+            json!({ "kind": "restrict_static_credentials" })
+        ),
+        restrict_services("svc", "deniedServices", &["relational_database"]),
+        perimeter("perim", "prod", &["C03abc123"])
+    ]));
+    let out = compile_spec(&spec);
+    let bundle = assert_clean(&out, "all five");
+    let constraints: Vec<&str> = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .map(|p| p.constraint_name.as_str())
+        .collect();
+    assert_eq!(
+        constraints,
+        [
+            VM_EXTERNAL_IP,
+            "custom.requireSslCloudSql",
+            SERVICE_USAGE,
+            MEMBER_DOMAINS,
+            SA_KEY_CREATION,
+            SQL_PUBLIC_IP
+        ]
+    );
+    for entry in bundle
+        .coverage
+        .entries
+        .iter()
+        .filter(|e| e.cloud == Cloud::Gcp)
+    {
+        assert!(
+            !entry.artifact_logical_ids.is_empty(),
+            "{} has attributed artifacts",
+            entry.policy_id
+        );
+    }
+
+    // Policy order never changes the merged output.
+    let mut reversed = spec;
+    reversed.policies.reverse();
+    let again = assert_clean(&compile_spec(&reversed), "all five reversed");
+    assert_eq!(again.gcp, bundle.gcp);
+}
