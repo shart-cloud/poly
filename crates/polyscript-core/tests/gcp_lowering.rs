@@ -497,3 +497,234 @@ fn require_tags_on_gcp_stays_unsupported_without_escape_hatch() {
         d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL && d.cloud == Some(Cloud::Gcp)
     }));
 }
+
+// ---------------------------------------------------------------------------
+// Hierarchy region guard (`constraints/gcp.resourceLocations`, ticket v0.2-02)
+// ---------------------------------------------------------------------------
+
+const ORG: &str = "organizations/123456789";
+const PROD_FOLDER: &str = "folders/987654321";
+const ENV_FOLDER: &str = "folders/555000111";
+const APP_PROJECT: &str = "projects/app-1";
+
+/// `root (org) -> prod (folder)` and `root -> env (folder) -> app (project)`.
+fn hierarchy_spec(policies: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "schemaVersion": "policy-spec.v1",
+        "org": {
+            "breakGlass": {
+                "gcpPrincipals": ["serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"]
+            },
+            "scopes": {
+                "root": { "targets": { "gcp": [{ "kind": "organization", "id": ORG }] } },
+                "prod": { "parent": "root", "targets": { "gcp": [{ "kind": "folder", "id": PROD_FOLDER }] } },
+                "env": { "parent": "root", "targets": { "gcp": [{ "kind": "folder", "id": ENV_FOLDER }] } },
+                "app": { "parent": "env", "targets": { "gcp": [{ "kind": "project", "id": APP_PROJECT }] } }
+            }
+        },
+        "policies": policies
+    }))
+    .expect("valid GCP hierarchy PolicySpec")
+}
+
+fn restrict_regions(id: &str, scope: &str, regions: &[&str]) -> Value {
+    json!({
+        "id": id, "scopes": [scope], "clouds": ["gcp"],
+        "intent": { "kind": "restrict_regions", "regions": regions }
+    })
+}
+
+fn allowed_on(bundle: &PolicyBundle, target: &str) -> Vec<String> {
+    let op = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| {
+            p.parent_target == target && p.constraint_name == "constraints/gcp.resourceLocations"
+        })
+        .unwrap_or_else(|| panic!("resourceLocations policy on {target}"));
+    assert_eq!(op.rules.len(), 1);
+    op.rules[0].allowed_values.clone()
+}
+
+fn region_conflicts(out: &CompileOutput) -> Vec<&polyscript_ir::Diagnostic> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT)
+        .collect()
+}
+
+#[test]
+fn child_narrowing_ancestor_regions_is_kept_cleanly() {
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions(
+            "root-regions",
+            "root",
+            &["us-east-1", "us-west-2", "eu-west-1"]
+        ),
+        restrict_regions("prod-regions", "prod", &["us-east-1", "eu-west-1"])
+    ])));
+    let bundle = assert_clean(&out, "narrowing");
+    assert!(region_conflicts(&out).is_empty());
+    assert_eq!(
+        allowed_on(&bundle, ORG),
+        [
+            "in:europe-west1-locations",
+            "in:us-east1-locations",
+            "in:us-west2-locations"
+        ]
+    );
+    assert_eq!(
+        allowed_on(&bundle, PROD_FOLDER),
+        ["in:europe-west1-locations", "in:us-east1-locations"]
+    );
+}
+
+#[test]
+fn child_attempting_to_widen_is_clamped_to_ancestor_intersection() {
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions("root-regions", "root", &["us-east-1", "eu-west-1"]),
+        restrict_regions("prod-regions", "prod", &["us-east-1", "ap-southeast-1"])
+    ])));
+    let bundle = assert_clean(&out, "widening");
+    assert!(region_conflicts(&out).is_empty());
+    let prod = allowed_on(&bundle, PROD_FOLDER);
+    assert_eq!(prod, ["in:us-east1-locations"]);
+    assert!(
+        !prod.iter().any(|v| v.contains("asia-southeast1")),
+        "child never widens past its ancestor: {prod:?}"
+    );
+    let op = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| p.parent_target == PROD_FOLDER)
+        .unwrap();
+    assert_eq!(op.source_policy_ids, ["prod-regions"]);
+
+    // Policy order never changes the clamped output.
+    let reversed = hierarchy_spec(json!([
+        restrict_regions("prod-regions", "prod", &["us-east-1", "ap-southeast-1"]),
+        restrict_regions("root-regions", "root", &["us-east-1", "eu-west-1"])
+    ]));
+    let again = assert_clean(&compile_spec(&reversed), "widening reversed");
+    assert_eq!(again.gcp, bundle.gcp);
+}
+
+#[test]
+fn disjoint_child_fails_closed_with_gcp_constraint_conflict() {
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions("root-regions", "root", &["us-east-1"]),
+        restrict_regions("prod-regions", "prod", &["ap-southeast-1"])
+    ])));
+    assert!(out.bundle.is_none(), "disjoint child emits no bundle");
+    let conflicts = region_conflicts(&out);
+    assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+    let conflict = conflicts[0];
+    assert!(conflict.is_error());
+    assert_eq!(conflict.cloud, Some(Cloud::Gcp));
+    assert_eq!(conflict.policy_id.as_deref(), Some("prod-regions"));
+    assert_eq!(conflict.scope.as_deref(), Some("prod"));
+    for needle in [
+        "prod-regions",
+        "root-regions",
+        "`prod`",
+        "`root`",
+        PROD_FOLDER,
+        "in:asia-southeast1-locations",
+        "in:us-east1-locations",
+    ] {
+        assert!(
+            conflict.message.contains(needle),
+            "message names `{needle}`: {}",
+            conflict.message
+        );
+    }
+}
+
+#[test]
+fn three_level_hierarchy_clamps_transitively() {
+    // root=[us-east-1, us-west-2, eu-west-1]; env widens with ap-southeast-1 (clamped to
+    // [us-east-1, eu-west-1]); app asks for [us-west-2, eu-west-1, ap-southeast-1] and must be
+    // clamped against env's *effective* allowlist, not root's: only europe-west1 survives.
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions(
+            "app-regions",
+            "app",
+            &["us-west-2", "eu-west-1", "ap-southeast-1"]
+        ),
+        restrict_regions(
+            "env-regions",
+            "env",
+            &["us-east-1", "eu-west-1", "ap-southeast-1"]
+        ),
+        restrict_regions(
+            "root-regions",
+            "root",
+            &["us-east-1", "us-west-2", "eu-west-1"]
+        )
+    ])));
+    let bundle = assert_clean(&out, "3-level");
+    assert_eq!(
+        allowed_on(&bundle, ENV_FOLDER),
+        ["in:europe-west1-locations", "in:us-east1-locations"]
+    );
+    assert_eq!(
+        allowed_on(&bundle, APP_PROJECT),
+        ["in:europe-west1-locations"]
+    );
+
+    // Skipping a non-enforcing middle scope still clamps against the nearest enforcing ancestor.
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions("root-regions", "root", &["us-east-1", "eu-west-1"]),
+        restrict_regions("app-regions", "app", &["eu-west-1", "ap-southeast-1"])
+    ])));
+    let bundle = assert_clean(&out, "3-level skip");
+    assert_eq!(
+        allowed_on(&bundle, APP_PROJECT),
+        ["in:europe-west1-locations"]
+    );
+
+    // A grandchild disjoint from the transitively clamped middle scope fails closed.
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions("root-regions", "root", &["us-east-1", "eu-west-1"]),
+        restrict_regions("env-regions", "env", &["us-east-1", "ap-southeast-1"]),
+        restrict_regions("app-regions", "app", &["eu-west-1"])
+    ])));
+    assert!(out.bundle.is_none());
+    let conflicts = region_conflicts(&out);
+    assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+    assert_eq!(conflicts[0].scope.as_deref(), Some("app"));
+    assert!(
+        conflicts[0].message.contains("`env`"),
+        "{}",
+        conflicts[0].message
+    );
+}
+
+#[test]
+fn deny_only_child_inherits_ancestor_allowlist_instead_of_replacing_it() {
+    let out = compile_spec(&hierarchy_spec(json!([
+        restrict_regions("root-regions", "root", &["us-east-1", "eu-west-1"]),
+        {
+            "id": "prod-deny", "scopes": ["prod"], "clouds": ["gcp"],
+            "escapeHatches": { "gcp": {
+                "kind": "gcp_org_policy",
+                "constraint": "constraints/gcp.resourceLocations",
+                "deniedValues": ["in:asia-southeast1-locations"]
+            } }
+        }
+    ])));
+    let bundle = assert_clean(&out, "deny-only child");
+    let op = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| p.parent_target == PROD_FOLDER)
+        .unwrap();
+    assert_eq!(
+        op.rules[0].allowed_values,
+        ["in:europe-west1-locations", "in:us-east1-locations"]
+    );
+    assert_eq!(op.rules[0].denied_values, ["in:asia-southeast1-locations"]);
+}
