@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use poly_core::CompileOptions;
+use poly_core::check::{CheckOptions, CheckReport};
+use poly_core::diff::BehaviorFlip;
 use poly_ir::{
     COVERAGE_REPORT_VERSION, ConformanceSuite, CoverageReport, Lockfile, POLICY_BUNDLE_VERSION,
     PolicyBundle, PolicySpec, SchemaPack,
@@ -17,7 +19,9 @@ use poly_schemas::{
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::cli::{CompileArgs, CoverageArgs, OutputFormat, SchemasFetchArgs, SimulateArgs};
+use crate::cli::{
+    CheckArgs, CompileArgs, CoverageArgs, DiffArgs, OutputFormat, SchemasFetchArgs, SimulateArgs,
+};
 use crate::format;
 
 const DSL_EVAL_REL: &str = "packages/dsl/src/eval.ts";
@@ -226,13 +230,17 @@ fn load_sources(explicit: Option<&Path>) -> Result<SchemaSourcesConfig, CliError
     SchemaSourcesConfig::load(&path).map_err(|e| CliError::new("schemas", e.to_string()))
 }
 
+fn load_cached_schema_pack(explicit: Option<&Path>) -> Result<SchemaPack, CliError> {
+    let path = resolve_default(explicit, SCHEMA_SNAPSHOT_REL, "SchemaPack")?;
+    load_schema_snapshot(&path).map_err(|e| CliError::new("schemas", e.to_string()))
+}
+
 fn load_schema_pack(args: &CompileArgs) -> Result<SchemaPack, CliError> {
     if args.live_schemas {
         let cfg = load_sources(args.sources.as_deref())?;
         return fetch_live_schema_pack(&cfg).map_err(|e| CliError::new("schemas", e.to_string()));
     }
-    let path = resolve_default(args.schemas.as_deref(), SCHEMA_SNAPSHOT_REL, "SchemaPack")?;
-    load_schema_snapshot(&path).map_err(|e| CliError::new("schemas", e.to_string()))
+    load_cached_schema_pack(args.schemas.as_deref())
 }
 
 fn load_lockfile(path: &Path) -> Result<Lockfile, CliError> {
@@ -474,6 +482,137 @@ pub fn coverage(args: &CoverageArgs) -> Result<Outcome, CliError> {
         OutputFormat::Text => print!("{}", format::coverage_text(&report)),
     }
     Ok(Outcome::Success)
+}
+
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
+fn print_rendered<T: serde::Serialize>(
+    format: OutputFormat,
+    value: &T,
+    text: impl FnOnce(&T) -> String,
+    markdown: impl FnOnce(&T) -> String,
+) -> Result<(), CliError> {
+    let rendered = match format {
+        OutputFormat::Json => {
+            format::to_pretty_json(value).map_err(|m| CliError::new("encode", m))?
+        }
+        OutputFormat::Markdown => markdown(value),
+        OutputFormat::Text => text(value),
+    };
+    print!("{rendered}");
+    Ok(())
+}
+
+/// Simulate every vector in every suite against both bundles; keep only changed decisions.
+fn behavior_flips(
+    old: &PolicyBundle,
+    new: &PolicyBundle,
+    suites: &Path,
+) -> Result<Vec<BehaviorFlip>, CliError> {
+    let mut flips = Vec::new();
+    for file in suite_files(suites)? {
+        let suite: ConformanceSuite = read_json(&file, "ConformanceSuite")?;
+        for vector in &suite.vectors {
+            let old_res = poly_sim::evaluate_vector(old, vector);
+            let new_res = poly_sim::evaluate_vector(new, vector);
+            if old_res.decision != new_res.decision {
+                flips.push(BehaviorFlip::new(
+                    suite.control.clone(),
+                    vector.id.clone(),
+                    vector.cloud,
+                    vector.expected,
+                    old_res.decision,
+                    new_res.decision,
+                ));
+            }
+        }
+    }
+    Ok(flips)
+}
+
+pub fn diff(args: &DiffArgs) -> Result<Outcome, CliError> {
+    let old: PolicyBundle = read_json(&args.old, "PolicyBundle")?;
+    let new: PolicyBundle = read_json(&args.new, "PolicyBundle")?;
+    let mut diff = poly_core::diff::diff_bundles(&old, &new);
+    if let Some(suites) = &args.suite {
+        diff = diff.with_behavior_flips(behavior_flips(&old, &new, suites)?);
+    }
+    print_rendered(
+        args.format,
+        &diff,
+        poly_core::diff::format_diff_text,
+        poly_core::diff::format_diff_markdown,
+    )?;
+    Ok(if args.fail_on_regression && diff.regression_count() > 0 {
+        Outcome::Failure
+    } else {
+        Outcome::Success
+    })
+}
+
+// ---------------------------------------------------------------------------
+// check
+// ---------------------------------------------------------------------------
+
+/// Fold compile-time errors the health check did not already report into `report`.
+///
+/// Deduplicated on `(code, policy, cloud, scope)` so e.g. `E_WAIVER_EXPIRED` appears once.
+fn merge_compile_errors(report: &mut CheckReport, compile_diags: &[poly_ir::Diagnostic]) {
+    let key = |d: &poly_ir::Diagnostic| (d.code, d.policy_id.clone(), d.cloud, d.scope.clone());
+    let missing: Vec<poly_ir::Diagnostic> = compile_diags
+        .iter()
+        .filter(|d| d.is_error())
+        .filter(|d| !report.diagnostics.iter().any(|seen| key(seen) == key(d)))
+        .cloned()
+        .collect();
+    report.diagnostics.extend(missing);
+    report.has_errors = report.diagnostics.iter().any(poly_ir::Diagnostic::is_error);
+}
+
+pub fn check(args: &CheckArgs) -> Result<Outcome, CliError> {
+    let now_utc = resolve_now(args.now.as_deref())?;
+    let spec = load_spec(&args.input)?;
+    let pack = load_cached_schema_pack(args.schemas.as_deref())?;
+    let lockfile = match &args.lock {
+        Some(path) => read_json(path, "Lockfile")?,
+        None => Lockfile::default(),
+    };
+    let compiled = poly_core::compile(
+        &spec,
+        &pack,
+        &lockfile,
+        &now_utc,
+        &CompileOptions {
+            repack: args.repack,
+            max_scps_per_target: None,
+        },
+    );
+    let mut report = poly_core::check::check_spec_and_bundle(
+        &spec,
+        compiled.bundle.as_ref(),
+        &pack,
+        &now_utc,
+        &CheckOptions {
+            warn_expiring_days: args.warn_expiring_days,
+            warn_budget_pct: args.warn_budget_pct,
+        },
+    );
+    merge_compile_errors(&mut report, &compiled.diagnostics);
+    print_rendered(
+        args.format,
+        &report,
+        poly_core::check::format_check_text,
+        poly_core::check::format_check_markdown,
+    )?;
+    Ok(
+        if report.has_errors || (args.strict && report.has_warnings) {
+            Outcome::Failure
+        } else {
+            Outcome::Success
+        },
+    )
 }
 
 #[cfg(test)]

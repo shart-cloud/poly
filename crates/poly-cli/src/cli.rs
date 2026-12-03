@@ -1,4 +1,4 @@
-//! Dependency-free argument parser for the `poly-cli` binary.
+//! Dependency-free argument parser for the `poly` binary.
 //!
 //! Supports `--flag value`, `--flag=value`, boolean switches, and positionals.
 //! Every malformed invocation becomes a `UsageError` (exit code 2), never a panic.
@@ -6,12 +6,12 @@
 use std::fmt;
 use std::path::PathBuf;
 
-pub const BIN: &str = "poly-cli";
+pub const BIN: &str = "poly";
 
 pub const USAGE: &str = "\
 Poly — multi-cloud preventive policy compiler
 
-Usage: poly-cli <command> [options]
+Usage: poly <command> [options]
 
 Commands:
   compile <input.ts|spec.json>   Compile a PolicySpec into a PolicyBundle, coverage.json,
@@ -21,6 +21,9 @@ Commands:
   schemas fetch                  Fetch live upstream schemas into a SchemaPack snapshot
   coverage <bundle-or-coverage.json>
                                  Print the coverage/fidelity table
+  diff <old-bundle.json> <new-bundle.json>
+                                 Semantic diff of two PolicyBundles (+ simulated behavior flips)
+  check <input.ts|spec.json>     Day-2 health check: waiver expiry forecast & SCP byte budgets
 
 Global options:
   -h, --help       Print help (also `<command> --help`)
@@ -28,7 +31,7 @@ Global options:
 ";
 
 pub const COMPILE_USAGE: &str = "\
-Usage: poly-cli compile <input.ts|spec.json> [options]
+Usage: poly compile <input.ts|spec.json> [options]
 
 Options:
   --out <dir>              Output directory (default: dist)
@@ -47,21 +50,47 @@ Environment:
 ";
 
 pub const SIMULATE_USAGE: &str = "\
-Usage: poly-cli simulate <bundle.json> <suite.json|dir> [--format text|json]
+Usage: poly simulate <bundle.json> <suite.json|dir> [--format text|json]
 
 Loads one ConformanceSuite file, or every *.json file in a directory, and exits
 non-zero if any vector fails.
 ";
 
 pub const SCHEMAS_USAGE: &str = "\
-Usage: poly-cli schemas fetch [--sources <sources.toml>] [--out <dir>]
+Usage: poly schemas fetch [--sources <sources.toml>] [--out <dir>]
 
 Writes <out>/schema-pack.v1.json and <out>/schemas.lock.json
 (defaults: schemas/sources.toml, schemas/snapshots).
 ";
 
 pub const COVERAGE_USAGE: &str = "\
-Usage: poly-cli coverage <policy-bundle.v1.json|coverage.json> [--format text|markdown|json]
+Usage: poly coverage <policy-bundle.v1.json|coverage.json> [--format text|markdown|json]
+";
+
+pub const DIFF_USAGE: &str = "\
+Usage: poly diff <old-bundle.json> <new-bundle.json> [options]
+
+Options:
+  --suite <file|dir>       ConformanceSuite file (or directory of *.json suites) to simulate
+                           against both bundles and report behavior flips
+  --format <text|markdown|json>
+                           Output format (default: text)
+  --fail-on-regression     Exit 1 if any simulated behavior flip is a regression
+";
+
+pub const CHECK_USAGE: &str = "\
+Usage: poly check <input.ts|spec.json> [options]
+
+Options:
+  --now <rfc3339>              Injected clock (default: current UTC time)
+  --schemas <file>             Cached SchemaPack (default: schemas/snapshots/schema-pack.v1.json)
+  --lock <file>                Existing lockfile to honour when compiling
+  --repack                     Ignore sticky AWS SCP slot pins and rebalance from scratch
+  --warn-expiring-days <n>     Warn on waivers expiring within <n> days (default: 30)
+  --warn-budget-pct <0-100>    Warn on AWS SCPs/RCPs at or above this byte utilization (default: 85)
+  --strict                     Exit 1 on warnings as well as errors
+  --format <text|markdown|json>
+                               Output format (default: text)
 ";
 
 /// Malformed command-line invocation.
@@ -135,6 +164,28 @@ pub struct CoverageArgs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffArgs {
+    pub old: PathBuf,
+    pub new: PathBuf,
+    pub suite: Option<PathBuf>,
+    pub format: OutputFormat,
+    pub fail_on_regression: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckArgs {
+    pub input: PathBuf,
+    pub now: Option<String>,
+    pub schemas: Option<PathBuf>,
+    pub lock: Option<PathBuf>,
+    pub repack: bool,
+    pub warn_expiring_days: u32,
+    pub warn_budget_pct: u8,
+    pub strict: bool,
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help(&'static str),
     Version,
@@ -142,6 +193,8 @@ pub enum Command {
     Simulate(SimulateArgs),
     SchemasFetch(SchemasFetchArgs),
     Coverage(CoverageArgs),
+    Diff(DiffArgs),
+    Check(CheckArgs),
 }
 
 /// Parse `argv` (excluding the program name).
@@ -156,6 +209,8 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         "simulate" => parse_simulate(rest),
         "schemas" => parse_schemas(rest),
         "coverage" => parse_coverage(rest),
+        "diff" => parse_diff(rest),
+        "check" => parse_check(rest),
         other => Err(usage(format!("unknown command `{other}`"), USAGE)),
     }
 }
@@ -387,6 +442,106 @@ fn parse_coverage(args: &[String]) -> Result<Command, UsageError> {
     }))
 }
 
+const ALL_FORMATS: [OutputFormat; 3] = [
+    OutputFormat::Text,
+    OutputFormat::Markdown,
+    OutputFormat::Json,
+];
+
+fn parse_diff(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &["--suite", "--format"],
+        &["--fail-on-regression"],
+        DIFF_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(DIFF_USAGE));
+    }
+    let mut positionals =
+        expect_positionals(&parsed, &["old-bundle.json", "new-bundle.json"], DIFF_USAGE)?;
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, DIFF_USAGE)?;
+    let new = positionals.remove(1);
+    let old = positionals.remove(0);
+    Ok(Command::Diff(DiffArgs {
+        old,
+        new,
+        suite: parsed.value("--suite").map(PathBuf::from),
+        format,
+        fail_on_regression: parsed.switch("--fail-on-regression"),
+    }))
+}
+
+fn parse_number<T: std::str::FromStr>(
+    raw: Option<&str>,
+    flag: &str,
+    default: T,
+    help_text: &'static str,
+) -> Result<T, UsageError> {
+    match raw {
+        None => Ok(default),
+        Some(text) => text.parse().map_err(|_| {
+            usage(
+                format!("{flag} `{text}` is not a valid non-negative integer"),
+                help_text,
+            )
+        }),
+    }
+}
+
+fn parse_check(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &[
+            "--now",
+            "--schemas",
+            "--lock",
+            "--warn-expiring-days",
+            "--warn-budget-pct",
+            "--format",
+        ],
+        &["--repack", "--strict"],
+        CHECK_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(CHECK_USAGE));
+    }
+    let mut positionals = expect_positionals(&parsed, &["input"], CHECK_USAGE)?;
+    let warn_expiring_days = parse_number(
+        parsed.value("--warn-expiring-days"),
+        "--warn-expiring-days",
+        30u32,
+        CHECK_USAGE,
+    )?;
+    let raw_budget_pct = parse_number(
+        parsed.value("--warn-budget-pct"),
+        "--warn-budget-pct",
+        85u64,
+        CHECK_USAGE,
+    )?;
+    let warn_budget_pct = u8::try_from(raw_budget_pct)
+        .ok()
+        .filter(|pct| *pct <= 100)
+        .ok_or_else(|| {
+            usage(
+                format!("--warn-budget-pct `{raw_budget_pct}` must be between 0 and 100"),
+                CHECK_USAGE,
+            )
+        })?;
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, CHECK_USAGE)?;
+    Ok(Command::Check(CheckArgs {
+        input: positionals.remove(0),
+        now: parsed.value("--now").map(str::to_owned),
+        schemas: parsed.value("--schemas").map(PathBuf::from),
+        lock: parsed.value("--lock").map(PathBuf::from),
+        repack: parsed.switch("--repack"),
+        warn_expiring_days,
+        warn_budget_pct,
+        strict: parsed.switch("--strict"),
+        format,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +593,97 @@ mod tests {
     }
 
     #[test]
+    fn parses_diff_defaults_and_all_options() {
+        let cmd = parse(&argv(&["diff", "old.json", "new.json"]));
+        let Ok(Command::Diff(d)) = cmd else {
+            panic!("expected diff command, got {cmd:?}");
+        };
+        assert_eq!(d.old, PathBuf::from("old.json"));
+        assert_eq!(d.new, PathBuf::from("new.json"));
+        assert_eq!(d.suite, None);
+        assert_eq!(d.format, OutputFormat::Text);
+        assert!(!d.fail_on_regression);
+
+        let cmd = parse(&argv(&[
+            "diff",
+            "a.json",
+            "b.json",
+            "--suite=conformance",
+            "--format",
+            "markdown",
+            "--fail-on-regression",
+        ]));
+        let Ok(Command::Diff(d)) = cmd else {
+            panic!("expected diff command, got {cmd:?}");
+        };
+        assert_eq!(d.suite, Some(PathBuf::from("conformance")));
+        assert_eq!(d.format, OutputFormat::Markdown);
+        assert!(d.fail_on_regression);
+    }
+
+    #[test]
+    fn parses_check_defaults_and_all_options() {
+        let cmd = parse(&argv(&["check", "spec.json"]));
+        let Ok(Command::Check(c)) = cmd else {
+            panic!("expected check command, got {cmd:?}");
+        };
+        assert_eq!(c.input, PathBuf::from("spec.json"));
+        assert_eq!((c.now, c.schemas, c.lock), (None, None, None));
+        assert_eq!((c.warn_expiring_days, c.warn_budget_pct), (30, 85));
+        assert!(!c.repack && !c.strict);
+        assert_eq!(c.format, OutputFormat::Text);
+
+        let cmd = parse(&argv(&[
+            "check",
+            "p.ts",
+            "--now",
+            "2027-05-20T00:00:00Z",
+            "--schemas",
+            "pack.json",
+            "--lock=l.json",
+            "--repack",
+            "--warn-expiring-days",
+            "7",
+            "--warn-budget-pct=100",
+            "--strict",
+            "--format",
+            "json",
+        ]));
+        let Ok(Command::Check(c)) = cmd else {
+            panic!("expected check command, got {cmd:?}");
+        };
+        assert_eq!(c.now.as_deref(), Some("2027-05-20T00:00:00Z"));
+        assert_eq!(c.schemas, Some(PathBuf::from("pack.json")));
+        assert_eq!(c.lock, Some(PathBuf::from("l.json")));
+        assert_eq!((c.warn_expiring_days, c.warn_budget_pct), (7, 100));
+        assert!(c.repack && c.strict);
+        assert_eq!(c.format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn rejects_bad_diff_and_check_invocations() {
+        assert!(parse(&argv(&["diff"])).is_err());
+        assert!(parse(&argv(&["diff", "old.json"])).is_err());
+        assert!(parse(&argv(&["diff", "a", "b", "c"])).is_err());
+        assert!(parse(&argv(&["diff", "a", "b", "--suite"])).is_err());
+        assert!(parse(&argv(&["diff", "a", "b", "--format", "yaml"])).is_err());
+        assert!(parse(&argv(&["diff", "a", "b", "--fail-on-regression=1"])).is_err());
+        assert!(parse(&argv(&["check"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--warn-budget-pct", "101"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--warn-budget-pct", "300"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--warn-budget-pct", "-1"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--warn-budget-pct", "abc"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--warn-expiring-days", "-3"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--strict=yes"])).is_err());
+        assert!(parse(&argv(&["check", "s.json", "--bogus"])).is_err());
+        let Err(err) = parse(&argv(&["check", "s.json", "--warn-budget-pct", "101"])) else {
+            panic!("101% must be rejected");
+        };
+        assert_eq!(err.usage, CHECK_USAGE);
+        assert!(err.message.contains("between 0 and 100"), "{}", err.message);
+    }
+
+    #[test]
     fn help_and_version() {
         assert_eq!(parse(&[]), Ok(Command::Help(USAGE)));
         assert_eq!(parse(&argv(&["--version"])), Ok(Command::Version));
@@ -445,5 +691,15 @@ mod tests {
             parse(&argv(&["simulate", "--help"])),
             Ok(Command::Help(SIMULATE_USAGE))
         );
+        assert_eq!(
+            parse(&argv(&["diff", "--help"])),
+            Ok(Command::Help(DIFF_USAGE))
+        );
+        assert_eq!(
+            parse(&argv(&["check", "-h"])),
+            Ok(Command::Help(CHECK_USAGE))
+        );
+        assert!(USAGE.contains("Usage: poly <command>"));
+        assert_eq!(BIN, "poly");
     }
 }

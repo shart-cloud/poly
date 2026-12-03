@@ -1,6 +1,7 @@
-//! End-to-end tests driving the compiled `poly-cli` binary:
+//! End-to-end tests driving the compiled `poly` binary:
 //! `.ts` DSL -> Bun -> `PolicySpec` -> core -> `PolicyBundle` / `coverage.json` / Terraform,
-//! fail-closed diagnostics, simulation of the Golden 5 conformance suites, and coverage tables.
+//! fail-closed diagnostics, simulation of the Golden 5 conformance suites, coverage tables,
+//! semantic bundle diffs with behavior flips (`poly diff`), and Day-2 health checks (`poly check`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ fn run(args: &[&str], cwd: &Path) -> Output {
         .args(args)
         .current_dir(cwd)
         .output()
-        .unwrap_or_else(|e| panic!("failed to spawn poly-cli {args:?}: {e}"))
+        .unwrap_or_else(|e| panic!("failed to spawn poly {args:?}: {e}"))
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -410,13 +411,31 @@ fn usage_errors_exit_2_and_operating_errors_exit_1() {
     let root = repo_root();
     let help = run(&["--help"], &root);
     assert_exit(&help, 0, "--help");
-    assert!(text(&help.stdout).contains("Usage: poly-cli"));
+    assert!(text(&help.stdout).contains("Usage: poly <command>"));
+    assert!(text(&help.stdout).contains("diff <old-bundle.json> <new-bundle.json>"));
+    assert!(text(&help.stdout).contains("check <input.ts|spec.json>"));
     let version = run(&["--version"], &root);
     assert_exit(&version, 0, "--version");
     assert!(text(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     assert_exit(&run(&["frobnicate"], &root), 2, "unknown command");
     assert_exit(&run(&["compile"], &root), 2, "missing input");
+    assert_exit(
+        &run(&["diff", "old.json"], &root),
+        2,
+        "diff missing new bundle",
+    );
+    assert_exit(&run(&["check"], &root), 2, "check missing input");
+    assert_exit(
+        &run(&["check", "x.json", "--warn-budget-pct", "101"], &root),
+        2,
+        "check --warn-budget-pct 101",
+    );
+    assert_exit(
+        &run(&["check", "x.json", "--now", "yesterday"], &root),
+        2,
+        "check bad --now",
+    );
     assert_exit(
         &run(&["compile", "x.json", "--now", "yesterday"], &root),
         2,
@@ -431,4 +450,406 @@ fn usage_errors_exit_2_and_operating_errors_exit_1() {
     let envelope: serde_json::Value = serde_json::from_slice(&missing.stdout)
         .unwrap_or_else(|e| panic!("error envelope is not JSON: {e}"));
     assert_eq!(envelope["error"]["kind"], serde_json::Value::from("io"));
+}
+
+// ---------------------------------------------------------------------------
+// poly diff
+// ---------------------------------------------------------------------------
+
+const GOLDEN_01_BUNDLE: &str = "tests/golden/01-restrict-regions/expected-bundle.json";
+const GOLDEN_02_BUNDLE: &str = "tests/golden/02-block-public-storage/expected-bundle.json";
+
+#[test]
+fn diff_identical_bundles_reports_no_changes() {
+    let root = repo_root();
+    let out = run(&["diff", GOLDEN_01_BUNDLE, GOLDEN_01_BUNDLE], &root);
+    assert_exit(&out, 0, "diff identical");
+    assert_eq!(text(&out.stdout).trim(), "No policy changes.");
+
+    // A full suite directory finds no flips between identical bundles.
+    let out = run(
+        &[
+            "diff",
+            GOLDEN_01_BUNDLE,
+            GOLDEN_01_BUNDLE,
+            "--suite",
+            "conformance",
+            "--fail-on-regression",
+            "--format",
+            "json",
+        ],
+        &root,
+    );
+    assert_exit(&out, 0, "diff identical json");
+    let diff: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("diff JSON: {e}"));
+    assert_eq!(diff["hasChanges"], serde_json::Value::Bool(false));
+    assert_eq!(diff["behaviorFlips"], serde_json::json!([]));
+}
+
+#[test]
+fn diff_golden_01_vs_02_in_text_markdown_and_json() {
+    let root = repo_root();
+    let old: PolicyBundle = read_json(&root.join(GOLDEN_01_BUNDLE));
+    let new: PolicyBundle = read_json(&root.join(GOLDEN_02_BUNDLE));
+    let aws_bytes = |b: &PolicyBundle| -> usize {
+        b.aws
+            .scps
+            .iter()
+            .chain(&b.aws.rcps)
+            .map(|p| p.byte_len)
+            .sum()
+    };
+    let (old_bytes, new_bytes) = (aws_bytes(&old), aws_bytes(&new));
+    assert_eq!(new_bytes - old_bytes, 450, "independent AWS byte delta");
+
+    let txt = run(&["diff", GOLDEN_01_BUNDLE, GOLDEN_02_BUNDLE], &root);
+    assert_exit(&txt, 0, "diff text");
+    let txt = text(&txt.stdout);
+    assert!(txt.starts_with("Policy diff: "), "{txt}");
+    assert!(txt.contains("AWS policy bytes +450B"), "{txt}");
+    assert!(txt.contains("~ aws_scp_r_ab12_slot_0"), "{txt}");
+    assert!(txt.contains("+ sid DenyS3PublicCannedAcl"), "{txt}");
+    assert!(txt.contains("- sid RestrictRegionsGlobal"), "{txt}");
+    assert!(txt.contains("+ aws_rcp_r_ab12_slot_0"), "{txt}");
+
+    let md = run(
+        &[
+            "diff",
+            GOLDEN_01_BUNDLE,
+            GOLDEN_02_BUNDLE,
+            "--format",
+            "markdown",
+        ],
+        &root,
+    );
+    assert_exit(&md, 0, "diff markdown");
+    let md = text(&md.stdout);
+    assert!(md.starts_with("## Poly policy diff\n"), "{md}");
+    assert!(
+        md.contains("| Added | Removed | Modified | Coverage changes | AWS bytes Δ |"),
+        "{md}"
+    );
+    assert!(md.contains("| 6 | 6 | 1 | 10 | +450B |"), "{md}");
+    assert!(md.contains("| ~ | `aws_scp_r_ab12_slot_0` |"), "{md}");
+
+    let json = run(
+        &[
+            "diff",
+            GOLDEN_01_BUNDLE,
+            GOLDEN_02_BUNDLE,
+            "--format",
+            "json",
+        ],
+        &root,
+    );
+    assert_exit(&json, 0, "diff json");
+    let diff: serde_json::Value =
+        serde_json::from_slice(&json.stdout).unwrap_or_else(|e| panic!("diff JSON: {e}"));
+    assert_eq!(diff["hasChanges"], serde_json::Value::Bool(true));
+    assert_eq!(diff["summary"]["awsByteDelta"].as_i64(), Some(450));
+    assert_eq!(diff["summary"]["added"].as_u64(), Some(6));
+    assert_eq!(diff["summary"]["removed"].as_u64(), Some(6));
+    assert_eq!(diff["summary"]["modified"].as_u64(), Some(1));
+    let scps = diff["aws"]["scps"].as_array().map_or(0, Vec::len);
+    assert_eq!(scps, 2, "{diff:#}");
+    assert_eq!(
+        diff["behaviorFlips"],
+        serde_json::json!([]),
+        "no --suite, no flips"
+    );
+}
+
+#[test]
+fn diff_suite_detects_regression_when_a_deny_policy_is_removed() {
+    let root = repo_root();
+    let spec_rel = "tests/golden/01-restrict-regions/spec.json";
+
+    let old_dist = fresh_dir("diff-old");
+    let out = run(
+        &[
+            "compile",
+            spec_rel,
+            "--out",
+            &path_str(&old_dist),
+            "--now",
+            NOW,
+            "--emit",
+            "bundle",
+        ],
+        &root,
+    );
+    assert_exit(&out, 0, "compile old spec");
+
+    // New spec: drop the org-wide region restriction so its deny vectors open up.
+    let mut spec: serde_json::Value = read_json(&root.join(spec_rel));
+    let Some(policies) = spec["policies"].as_array_mut() else {
+        panic!("spec.policies must be an array");
+    };
+    let before = policies.len();
+    policies.retain(|p| p["id"] != "restrict-regions-global");
+    assert_eq!(
+        policies.len(),
+        before - 1,
+        "removed restrict-regions-global"
+    );
+    let new_dist = fresh_dir("diff-new");
+    let new_spec = new_dist.join("spec.json");
+    fs::write(
+        &new_spec,
+        serde_json::to_string_pretty(&spec).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write modified spec: {e}"));
+    let out = run(
+        &[
+            "compile",
+            &path_str(&new_spec),
+            "--out",
+            &path_str(&new_dist),
+            "--now",
+            NOW,
+            "--emit",
+            "bundle",
+        ],
+        &root,
+    );
+    assert_exit(&out, 0, "compile modified spec");
+
+    let old_bundle = path_str(&old_dist.join("policy-bundle.v1.json"));
+    let new_bundle = path_str(&new_dist.join("policy-bundle.v1.json"));
+    let suite = "conformance/restrict_regions.json";
+
+    // Without --fail-on-regression the flips are reported but the exit code stays 0.
+    let out = run(&["diff", &old_bundle, &new_bundle, "--suite", suite], &root);
+    assert_exit(&out, 0, "diff without --fail-on-regression");
+    assert!(
+        text(&out.stdout).contains("REGRESSION"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    let out = run(
+        &[
+            "diff",
+            &old_bundle,
+            &new_bundle,
+            "--suite",
+            suite,
+            "--fail-on-regression",
+        ],
+        &root,
+    );
+    assert_exit(&out, 1, "diff --fail-on-regression");
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("Behavior flips ("), "{stdout}");
+    assert!(stdout.contains("deny -> allow (expected deny)"), "{stdout}");
+    assert!(stdout.contains("- sid RestrictRegionsGlobal"), "{stdout}");
+
+    let out = run(
+        &[
+            "diff",
+            &old_bundle,
+            &new_bundle,
+            "--suite",
+            "conformance",
+            "--fail-on-regression",
+            "--format",
+            "json",
+        ],
+        &root,
+    );
+    assert_exit(&out, 1, "diff --fail-on-regression json");
+    let diff: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("diff JSON: {e}"));
+    let flips = diff["behaviorFlips"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        flips.iter().any(|f| f["suite"] == "restrict_regions"
+            && f["oldDecision"] == "deny"
+            && f["newDecision"] == "allow"
+            && f["expected"] == "deny"
+            && f["regression"] == true),
+        "expected a deny -> allow regression: {flips:#?}"
+    );
+}
+
+#[test]
+fn diff_rejects_missing_or_invalid_bundles() {
+    let root = repo_root();
+    let out = run(&["diff", "does-not-exist.json", GOLDEN_01_BUNDLE], &root);
+    assert_exit(&out, 1, "diff missing old bundle");
+    assert!(
+        text(&out.stderr).contains("error[io]"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let out = run(
+        &[
+            "diff",
+            GOLDEN_01_BUNDLE,
+            "tests/golden/01-restrict-regions/spec.json",
+        ],
+        &root,
+    );
+    assert_exit(&out, 1, "diff spec as bundle");
+    assert!(
+        text(&out.stderr).contains("not a valid PolicyBundle"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// poly check
+// ---------------------------------------------------------------------------
+
+const FINOS_SPEC: &str = "tests/v02-controls/spec-finos-ccc-baseline.json";
+const FINOS_NOW: &str = "2027-05-20T00:00:00Z";
+
+#[test]
+fn check_finos_baseline_warns_and_strict_fails() {
+    let root = repo_root();
+    let base = [
+        "check",
+        FINOS_SPEC,
+        "--now",
+        FINOS_NOW,
+        "--warn-expiring-days",
+        "30",
+    ];
+
+    let out = run(&base, &root);
+    assert_exit(&out, 0, "check finos (non-strict)");
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("W_WAIVER_EXPIRING_SOON"), "{stdout}");
+    assert!(stdout.contains("W_SCP_BUDGET_HIGH"), "{stdout}");
+    assert!(stdout.contains("WARN: 0 error(s)"), "{stdout}");
+
+    let strict: Vec<&str> = base.iter().copied().chain(["--strict"]).collect();
+    assert_exit(&run(&strict, &root), 1, "check finos --strict");
+
+    let json_args: Vec<&str> = base.iter().copied().chain(["--format", "json"]).collect();
+    let out = run(&json_args, &root);
+    assert_exit(&out, 0, "check finos json");
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("check JSON: {e}"));
+    assert_eq!(report["nowUtc"], FINOS_NOW);
+    assert_eq!(report["hasWarnings"], true);
+    assert_eq!(report["hasErrors"], false);
+    assert_eq!(report["warnExpiringDays"].as_u64(), Some(30));
+    assert_eq!(report["warnBudgetPct"].as_u64(), Some(85));
+    let diags: Vec<Diagnostic> = serde_json::from_value(report["diagnostics"].clone())
+        .unwrap_or_else(|e| panic!("diagnostics: {e}"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_WAIVER_EXPIRING_SOON)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_SCP_BUDGET_HIGH)
+    );
+    let waivers = report["waivers"].as_array().cloned().unwrap_or_default();
+    assert!(!waivers.is_empty());
+    assert!(
+        waivers.iter().all(|w| w["status"] == "expiring_soon"),
+        "{waivers:#?}"
+    );
+    assert!(
+        report["awsBudgets"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|row| row["status"] == "high")),
+        "{report:#}"
+    );
+
+    let md_args: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--format", "markdown"])
+        .collect();
+    let out = run(&md_args, &root);
+    assert_exit(&out, 0, "check finos markdown");
+    let md = text(&out.stdout);
+    assert!(md.contains('|'), "markdown tables:\n{md}");
+    assert!(md.contains("W_WAIVER_EXPIRING_SOON"), "{md}");
+    assert!(md.contains("W_SCP_BUDGET_HIGH"), "{md}");
+
+    // Raising the budget threshold to 100% silences the SCP warning.
+    let lenient: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--warn-budget-pct", "100", "--warn-expiring-days", "0"])
+        .collect();
+    let out = run(&lenient, &root);
+    assert_exit(&out, 0, "check finos lenient");
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("W_SCP_BUDGET_HIGH"), "{stdout}");
+    assert!(!stdout.contains("W_WAIVER_EXPIRING_SOON"), "{stdout}");
+}
+
+#[test]
+fn check_clean_golden_spec_passes_strict() {
+    let root = repo_root();
+    let out = run(
+        &[
+            "check",
+            "tests/golden/01-restrict-regions/spec.json",
+            "--now",
+            NOW,
+            "--strict",
+        ],
+        &root,
+    );
+    assert_exit(&out, 0, "check golden 01 --strict");
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("OK: 0 error(s), 0 warning(s)"), "{stdout}");
+}
+
+#[test]
+fn check_surfaces_expired_waivers_and_compile_errors() {
+    let root = repo_root();
+    let out = run(
+        &[
+            "check",
+            "tests/golden/05-org-edge-cases/spec-expired-waiver.json",
+            "--now",
+            NOW,
+            "--format",
+            "json",
+        ],
+        &root,
+    );
+    assert_exit(&out, 1, "check expired waiver");
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("check JSON: {e}"));
+    assert_eq!(report["hasErrors"], true);
+    let diags: Vec<Diagnostic> = serde_json::from_value(report["diagnostics"].clone())
+        .unwrap_or_else(|e| panic!("diagnostics: {e}"));
+    let expired = diags
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::E_WAIVER_EXPIRED)
+        .count();
+    assert_eq!(
+        expired, 1,
+        "compile + check expiry deduplicated: {diags:#?}"
+    );
+
+    // Compile-only errors (no waiver involved) are folded into the report.
+    let out = run(
+        &[
+            "check",
+            "tests/golden/05-org-edge-cases/spec-scp-overflow.json",
+            "--now",
+            NOW,
+        ],
+        &root,
+    );
+    assert_exit(&out, 1, "check scp overflow");
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("E_AWS_SCP_BUDGET_EXCEEDED"), "{stdout}");
+    assert!(stdout.contains("FAIL: "), "{stdout}");
 }
