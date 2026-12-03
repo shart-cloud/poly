@@ -57,7 +57,7 @@ export class GcpGuardrails extends pulumi.ComponentResource {
   public readonly orgPolicies: Readonly<Record<string, orgpolicy.Policy>>;
 
   constructor(name: string, bundle: GcpBundle, opts?: pulumi.ComponentResourceOptions) {
-    super("polyscript:gcp:GcpGuardrails", name, {}, opts);
+    super("poly:gcp:GcpGuardrails", name, {}, opts);
 
     const customConstraints: Record<string, orgpolicy.CustomConstraint> = {};
     const byShortName = new Map<string, orgpolicy.CustomConstraint[]>();

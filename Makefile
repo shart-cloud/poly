@@ -1,7 +1,7 @@
 .PHONY: verify verify-tf test test-rust test-ts typecheck check-wasm clippy arch-check codegen schemas-live fmt \
 	wasm-build playground-build playground
 
-PLAYGROUND_WASM := packages/playground/public/wasm/polyscript_wasm_bg.wasm
+PLAYGROUND_WASM := packages/playground/public/wasm/poly_wasm_bg.wasm
 
 # Single <10s offline verification gate for agents and humans.
 verify:
@@ -19,10 +19,10 @@ clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 check-wasm:
-	cargo check -p polyscript-core -p polyscript-sim -p polyscript-wasm --target wasm32-unknown-unknown
+	cargo check -p poly-core -p poly-sim -p poly-wasm --target wasm32-unknown-unknown
 
 arch-check:
-	cargo test -p polyscript-cli --test arch_guardrails
+	cargo test -p poly-cli --test arch_guardrails
 
 typecheck:
 	bun run typecheck
@@ -37,21 +37,21 @@ codegen:
 	@./scripts/codegen.sh
 
 codegen-check:
-	@POLYSCRIPT_CODEGEN_CHECK=1 ./scripts/codegen.sh
+	@POLY_CODEGEN_CHECK=1 ./scripts/codegen.sh
 
 schemas-live:
-	cargo run -p polyscript-schemas --bin polyscript-schemas -- fetch schemas/sources.toml schemas/snapshots
+	cargo run -p poly-schemas --bin poly-schemas-fetch -- fetch schemas/sources.toml schemas/snapshots
 
-# Compile crates/polyscript-wasm with wasm-pack into the (gitignored) playground public dir.
+# Compile crates/poly-wasm with wasm-pack into the (gitignored) playground public dir.
 wasm-build:
-	wasm-pack build crates/polyscript-wasm --target web --no-pack --out-dir ../../packages/playground/public/wasm
+	wasm-pack build crates/poly-wasm --target web --no-pack --out-dir ../../packages/playground/public/wasm
 
 # Bundle the browser playground (TS DSL evaluator + UI) and copy schema pack + conformance data.
 playground-build:
 	bun run --cwd packages/playground build
 
 # Build (running wasm-build first if the .wasm is missing), then serve http://127.0.0.1:4173
-# (override with POLYSCRIPT_PLAYGROUND_PORT).
+# (override with POLY_PLAYGROUND_PORT).
 playground:
 	@if [ ! -f $(PLAYGROUND_WASM) ]; then $(MAKE) --no-print-directory wasm-build; fi
 	@$(MAKE) --no-print-directory playground-build

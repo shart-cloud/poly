@@ -11,7 +11,7 @@ import * as AlchemyProvider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import type { AlchemyResourceTypeOf } from "./capabilities.ts";
 import type { PolicyBundle } from "./generated/policy-bundle.ts";
-import { type PlannedGuardrailResource, planPolyscriptGuardrails } from "./guardrails.ts";
+import { type PlannedGuardrailResource, planPolyGuardrails } from "./guardrails.ts";
 import {
   AwsGovernanceDriver,
   AzureGovernanceDriver,
@@ -43,31 +43,31 @@ export type GuardrailResource<K extends GovernanceResourceKind> = Resource<
 >;
 
 export type AwsServiceControlPolicy = GuardrailResource<"aws.scp">;
-export const AwsServiceControlPolicy = Resource<AwsServiceControlPolicy>("Polyscript.AWS.ServiceControlPolicy");
+export const AwsServiceControlPolicy = Resource<AwsServiceControlPolicy>("Poly.AWS.ServiceControlPolicy");
 
 export type AwsResourceControlPolicy = GuardrailResource<"aws.rcp">;
-export const AwsResourceControlPolicy = Resource<AwsResourceControlPolicy>("Polyscript.AWS.ResourceControlPolicy");
+export const AwsResourceControlPolicy = Resource<AwsResourceControlPolicy>("Poly.AWS.ResourceControlPolicy");
 
 export type AwsPolicyAttachmentResource = GuardrailResource<"aws.attachment">;
-export const AwsPolicyAttachmentResource = Resource<AwsPolicyAttachmentResource>("Polyscript.AWS.PolicyAttachment");
+export const AwsPolicyAttachmentResource = Resource<AwsPolicyAttachmentResource>("Poly.AWS.PolicyAttachment");
 
 export type AzurePolicyDefinition = GuardrailResource<"azure.customDefinition">;
-export const AzurePolicyDefinition = Resource<AzurePolicyDefinition>("Polyscript.Azure.PolicyDefinition");
+export const AzurePolicyDefinition = Resource<AzurePolicyDefinition>("Poly.Azure.PolicyDefinition");
 
 export type AzurePolicySetDefinition = GuardrailResource<"azure.initiative">;
-export const AzurePolicySetDefinition = Resource<AzurePolicySetDefinition>("Polyscript.Azure.PolicySetDefinition");
+export const AzurePolicySetDefinition = Resource<AzurePolicySetDefinition>("Poly.Azure.PolicySetDefinition");
 
 export type AzurePolicyAssignment = GuardrailResource<"azure.assignment">;
-export const AzurePolicyAssignment = Resource<AzurePolicyAssignment>("Polyscript.Azure.PolicyAssignment");
+export const AzurePolicyAssignment = Resource<AzurePolicyAssignment>("Poly.Azure.PolicyAssignment");
 
 export type AzurePolicyExemption = GuardrailResource<"azure.exemption">;
-export const AzurePolicyExemption = Resource<AzurePolicyExemption>("Polyscript.Azure.PolicyExemption");
+export const AzurePolicyExemption = Resource<AzurePolicyExemption>("Poly.Azure.PolicyExemption");
 
 export type GcpCustomConstraintResource = GuardrailResource<"gcp.customConstraint">;
-export const GcpCustomConstraintResource = Resource<GcpCustomConstraintResource>("Polyscript.GCP.CustomConstraint");
+export const GcpCustomConstraintResource = Resource<GcpCustomConstraintResource>("Poly.GCP.CustomConstraint");
 
 export type GcpOrgPolicyResource = GuardrailResource<"gcp.orgPolicy">;
-export const GcpOrgPolicyResource = Resource<GcpOrgPolicyResource>("Polyscript.GCP.OrgPolicy");
+export const GcpOrgPolicyResource = Resource<GcpOrgPolicyResource>("Poly.GCP.OrgPolicy");
 
 /** Resource class for each kind, keyed exactly like `ALCHEMY_CAPABILITY_TABLE`. */
 export const GUARDRAIL_RESOURCE_CLASSES = {
@@ -99,10 +99,10 @@ const lifecycle = <K extends GovernanceResourceKind>(
 });
 
 /**
- * Alchemy provider `Layer` for all 9 Polyscript governance resources. Requires
+ * Alchemy provider `Layer` for all 9 Poly governance resources. Requires
  * the three driver services (real SDK-backed ones, or the recording mock).
  */
-export const PolyscriptGuardrailProviders = () =>
+export const PolyGuardrailProviders = () =>
   Layer.mergeAll(
     AlchemyProvider.effect(
       AwsServiceControlPolicy,
@@ -194,14 +194,14 @@ const declare = (node: PlannedGuardrailResource, dependsOn: Array<DependencyInpu
  * Declare every resource of a `PolicyBundle` inside an Alchemy `Stack`
  * program, keyed by `StableLogicalId`. Each child's `dependsOn[].physicalId`
  * is the parent resource's `physicalId` Output, so Alchemy's planner applies
- * parents before children with the same order as `PolyscriptGuardrails`.
+ * parents before children with the same order as `PolyGuardrails`.
  *
  * Stack programs only admit `ConfigError`, so a bundle that violates its own
  * contract (a compiler bug, not an operating error) is raised as a defect.
  */
-export const AlchemyPolyscriptGuardrails = (bundle: PolicyBundle) =>
+export const AlchemyPolyGuardrails = (bundle: PolicyBundle) =>
   Effect.gen(function* () {
-    const plan = yield* Effect.orDie(planPolyscriptGuardrails(bundle));
+    const plan = yield* Effect.orDie(planPolyGuardrails(bundle));
     const declared = new Map<string, GuardrailAlchemyResource>();
     for (const node of plan) {
       const dependsOn: Array<DependencyInput> = [];

@@ -9,7 +9,7 @@ import { POLICY_SPEC_VERSION, type PolicySpec } from "./index.ts";
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "polyscript-dsl-eval-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "poly-dsl-eval-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -23,7 +23,7 @@ afterEach(() => {
   }
 });
 
-describe("@polyscript/dsl eval CLI helper", () => {
+describe("@poly/dsl eval CLI helper", () => {
   const dslIndexPath = path.resolve(import.meta.dir, "index.ts");
   const evalEntryPath = path.resolve(import.meta.dir, "eval.ts");
 

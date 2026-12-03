@@ -14,7 +14,7 @@ import type { AwsPolicyDoc } from "./types.ts";
 function scp(byteLen: number): AwsPolicyDoc {
   return {
     logicalId: "aws_scp_r_ab12_slot_0",
-    name: "polyscript-r-ab12-0",
+    name: "poly-r-ab12-0",
     description: "slot 0",
     policyType: "SERVICE_CONTROL_POLICY",
     documentJson: "{}",

@@ -4,11 +4,11 @@ Status: done
 Wave: 2
 Label: compiler
 Depends on: 02, 03
-Owns: `crates/polyscript-core/src/lib.rs`, `crates/polyscript-core/src/time.rs`, `crates/polyscript-core/src/validate.rs`, `crates/polyscript-core/src/waivers.rs`, `crates/polyscript-core/src/capability.rs`, `crates/polyscript-core/src/schema_gate.rs`, `crates/polyscript-core/src/lowering/**`
+Owns: `crates/poly-core/src/lib.rs`, `crates/poly-core/src/time.rs`, `crates/poly-core/src/validate.rs`, `crates/poly-core/src/waivers.rs`, `crates/poly-core/src/capability.rs`, `crates/poly-core/src/schema_gate.rs`, `crates/poly-core/src/lowering/**`
 
 ## Objective
 
-Build the pure, Sans-IO compilation pipeline spine in `crates/polyscript-core`:
+Build the pure, Sans-IO compilation pipeline spine in `crates/poly-core`:
 `compile(spec, schema_pack, lockfile, now_utc, opts) -> CompileOutput`.
 
 ## Contract Details
@@ -25,16 +25,16 @@ Build the pure, Sans-IO compilation pipeline spine in `crates/polyscript-core`:
 
 ## Acceptance Criteria
 
-- [x] `polyscript-core` compiles cleanly for native and `wasm32-unknown-unknown` and passes all ADR 0001 guardrails.
+- [x] `poly-core` compiles cleanly for native and `wasm32-unknown-unknown` and passes all ADR 0001 guardrails.
 - [x] Unit tests cover cycle detection, dangling scopes, waiver expiry before/after `now_utc`, fail-closed honesty rules, and `E_SCHEMA_DRIFT` rejections.
 - [x] Every compile produces a deterministic `CoverageReport` with zero dropped entries.
 
 ## Verify
 
 ```bash
-cargo test -p polyscript-core && make verify
+cargo test -p poly-core && make verify
 ```
 
 ## Comments
 
-- 2026-12-02: Implemented complete Sans-IO `polyscript-core` pipeline (`time.rs`, `validate.rs`, `waivers.rs`, `capability.rs`, `schema_gate.rs`, `lowering/{mod,aws,azure,gcp}.rs`, `lib.rs`). Verified zero Clippy warnings, 4/4 `core_pipeline.rs` tests passing, and `wasm32-unknown-unknown` compilation in 0.45s.
+- 2026-12-02: Implemented complete Sans-IO `poly-core` pipeline (`time.rs`, `validate.rs`, `waivers.rs`, `capability.rs`, `schema_gate.rs`, `lowering/{mod,aws,azure,gcp}.rs`, `lib.rs`). Verified zero Clippy warnings, 4/4 `core_pipeline.rs` tests passing, and `wasm32-unknown-unknown` compilation in 0.45s.

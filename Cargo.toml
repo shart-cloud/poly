@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/polyscript-ir",
-    "crates/polyscript-schemas",
-    "crates/polyscript-core",
-    "crates/polyscript-sim",
-    "crates/polyscript-emit-tf",
-    "crates/polyscript-cli",
-    "crates/polyscript-wasm",
+    "crates/poly-ir",
+    "crates/poly-schemas",
+    "crates/poly-core",
+    "crates/poly-sim",
+    "crates/poly-emit-tf",
+    "crates/poly-cli",
+    "crates/poly-wasm",
 ]
 
 [workspace.package]

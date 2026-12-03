@@ -10,7 +10,7 @@
  * bundle, which is what makes sandbox / principal waivers flip live.
  */
 
-import type { BridgeResult, PolyscriptEngine } from "./engine.ts";
+import type { BridgeResult, PolyEngine } from "./engine.ts";
 import type {
   CompileOutput,
   ConformanceSuite,
@@ -72,7 +72,7 @@ export function overrideVectorClocks(suite: ConformanceSuite, nowUtc: string): C
   return { ...suite, vectors: suite.vectors.map((vector) => ({ ...vector, nowUtc })) };
 }
 
-export function runSimulation(engine: PolyscriptEngine, request: SimulationRequest): SimulationView {
+export function runSimulation(engine: PolyEngine, request: SimulationRequest): SimulationView {
   const { suite } = request;
   const deployClock = suiteDeployClock(suite);
   const compiled =

@@ -1,4 +1,4 @@
-# PRD: Polyscript v0.2 Track 2 — Five New Preventive Controls
+# PRD: Poly v0.2 Track 2 — Five New Preventive Controls
 
 Status: **Done** (all 5 controls lowered across AWS, Azure, and GCP; 119/119 conformance vectors passing across all 10 controls; 17/17 Terraform roots passing offline `tofu validate` with 0 errors and 0 warnings)
 Milestone: `v0.2-controls`
@@ -19,10 +19,10 @@ live-schema ground truth (ADR 0003), and fail-closed honesty (ADR 0004).
 | `restrict_services` | `controls.restrictServices({ deniedServices } \| { allowedServices })` | Deny-list XOR allow-list of cloud services. |
 | `enforce_data_perimeter` | `controls.enforceDataPerimeter({ allowedOrgIds?, allowedDomains?, services?, requireSecureTransport? })` | Only principals from trusted orgs/domains reach data; `requireSecureTransport` defaults `true`. |
 
-New shared enums (`polyscript-ir::common`): `TlsService` (`object_storage`, `database`, `api`) and
+New shared enums (`poly-ir::common`): `TlsService` (`object_storage`, `database`, `api`) and
 `PublicNetworkTarget` (`compute_vm`, `database`, `internet_gateway`).
 
-## Structural validation (`polyscript-core::validate`, `E_INVALID_SPEC`)
+## Structural validation (`poly-core::validate`, `E_INVALID_SPEC`)
 
 - `require_tls_in_transit`: `services` non-empty; `minTlsVersion` ∈ {`"1.2"`, `"1.3"`} when set.
 - `block_public_network`: `targets` non-empty.
@@ -32,7 +32,7 @@ New shared enums (`polyscript-ir::common`): `TlsService` (`object_storage`, `dat
   `org.awsOrgId` set, and every entry is a valid `o-…` ID; when it lowers on GCP, `allowedDomains`
   non-empty. (Clouds covered by an escape hatch are exempt.)
 
-## Capability matrix (`polyscript-core::capability::intent_fidelity`)
+## Capability matrix (`poly-core::capability::intent_fidelity`)
 
 | Control | AWS | Azure | GCP |
 | --- | --- | --- | --- |
@@ -80,7 +80,7 @@ matching the Golden 5 org fixture.
 Wave 2A (done): IR + codegen, live schemas, DSL, validation, capability matrix,
                 fail-closed placeholder lowering arms, conformance vectors.
 Wave 2B (parallel per cloud): lowering/{aws,azure,gcp}.rs + per-cloud lowering tests,
-                Golden 06..10 specs/expected bundles, polyscript-sim hooks, PAIRS/vector
+                Golden 06..10 specs/expected bundles, poly-sim hooks, PAIRS/vector
                 counts in conformance_oracle.rs and cli_e2e.rs.
 ```
 
@@ -89,7 +89,7 @@ Wave 2B (parallel per cloud): lowering/{aws,azure,gcp}.rs + per-cloud lowering t
 - **Placeholders fail closed.** All three lowering arms currently refuse the 5 new intents with
   `E_UNSUPPORTED_CONTROL` (AWS via the existing empty-statement guard; Azure via `cx.diag`; GCP via
   `unsupported(..)`). Replace them; do not make them silently no-op.
-- **Sim hooks needed.** `polyscript-sim` has no hooks yet for `compute.vmExternalIpAccess`,
+- **Sim hooks needed.** `poly-sim` has no hooks yet for `compute.vmExternalIpAccess`,
   `sql.restrictPublicIp`, `iam.disableServiceAccountKeyCreation`, `gcp.restrictServiceUsage`,
   `iam.allowedPolicyMemberDomains`, or the four new Azure built-in GUIDs. Unsimulated artifacts
   fail closed, so the vectors stay red until those hooks land.

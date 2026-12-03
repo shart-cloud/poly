@@ -7,7 +7,7 @@
  *   public/data/conformance/*.json           <- conformance/
  *   public/wasm/*                            <- `make wasm-build` (wasm-pack); never touched here
  *
- * The WASM glue is loaded at runtime via `import("/wasm/polyscript_wasm.js")`, so the bundle
+ * The WASM glue is loaded at runtime via `import("/wasm/poly_wasm.js")`, so the bundle
  * never inlines or rewrites the real `wasm-pack` output.
  */
 
@@ -20,7 +20,7 @@ const SRC_DIR = path.join(PKG_DIR, "src");
 const PUBLIC_DIR = path.join(PKG_DIR, "public");
 const ASSETS_DIR = path.join(PUBLIC_DIR, "assets");
 const DATA_DIR = path.join(PUBLIC_DIR, "data");
-const WASM_FILE = path.join(PUBLIC_DIR, "wasm", "polyscript_wasm_bg.wasm");
+const WASM_FILE = path.join(PUBLIC_DIR, "wasm", "poly_wasm_bg.wasm");
 
 async function exists(file: string): Promise<boolean> {
   try {

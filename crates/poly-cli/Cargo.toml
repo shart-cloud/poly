@@ -1,0 +1,25 @@
+[package]
+name = "poly-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "poly"
+path = "src/main.rs"
+
+[dependencies]
+poly-ir = { path = "../poly-ir" }
+poly-schemas = { path = "../poly-schemas" }
+poly-core = { path = "../poly-core" }
+poly-sim = { path = "../poly-sim" }
+poly-emit-tf = { path = "../poly-emit-tf" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

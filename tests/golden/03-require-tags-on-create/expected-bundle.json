@@ -9,8 +9,8 @@
     "scps": [
       {
         "logicalId": "aws_scp_ou_ab12_prod0001_slot_0",
-        "name": "polyscript-ou-ab12-prod0001-0",
-        "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
+        "name": "poly-ou-ab12-prod0001-0",
+        "description": "Poly managed SCP slot 0 for ou-ab12-prod0001",
         "policyType": "SERVICE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringNotEquals\":{\"aws:RequestTag/env\":[\"prod\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagEnvOnCreateAfterWaiver\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\",\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreate\"},{\"Action\":[\"ec2:CreateVolume\",\"ec2:RunInstances\",\"s3:CreateBucket\"],\"Condition\":{\"ArnLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::222233334444:role/SandboxDev\"]},\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"Null\":{\"aws:RequestTag/owner\":\"true\"}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"RequireTagOwnerOnCreateAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 1474,
@@ -41,7 +41,7 @@
       {
         "logicalId": "az_init_mg_prod_default",
         "name": "ps-init-mg-prod-default",
-        "displayName": "Polyscript Preventive Guardrails (mg-prod)",
+        "displayName": "Poly Preventive Guardrails (mg-prod)",
         "description": "Bundled Azure Policy Initiative for mg-prod",
         "managementGroupId": "mg-prod",
         "members": [
@@ -84,7 +84,7 @@
       {
         "logicalId": "az_assign_mg_prod_init_default",
         "name": "ps-tags-mg-prod",
-        "displayName": "Polyscript Preventive Guardrails (mg-prod)",
+        "displayName": "Poly Preventive Guardrails (mg-prod)",
         "scopeId": "mg-prod",
         "policyRef": {
           "kind": "initiative",

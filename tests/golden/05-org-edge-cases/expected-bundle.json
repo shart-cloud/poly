@@ -9,8 +9,8 @@
     "scps": [
       {
         "logicalId": "aws_scp_r_ab12_slot_0",
-        "name": "polyscript-r-ab12-0",
-        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "name": "poly-r-ab12-0",
+        "description": "Poly managed SCP slot 0 for r-ab12",
         "policyType": "SERVICE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Action\":[\"cloudtrail:DeleteTrail\",\"cloudtrail:PutEventSelectors\",\"cloudtrail:StopLogging\",\"cloudtrail:UpdateTrail\",\"logs:DeleteLogGroup\",\"logs:DeleteRetentionPolicy\",\"organizations:LeaveOrganization\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"ProtectAuditLoggingAndOrg\"},{\"Action\":[\"cloudtrail:DeleteTrail\",\"cloudtrail:PutEventSelectors\",\"cloudtrail:StopLogging\",\"cloudtrail:UpdateTrail\",\"logs:DeleteLogGroup\",\"logs:DeleteRetentionPolicy\",\"organizations:LeaveOrganization\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-03-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"ProtectAuditLoggingAndOrgAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 989,

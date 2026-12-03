@@ -8,7 +8,7 @@ import {
   loadPolicyBundle,
   POLICY_BUNDLE_VERSION,
   PolicyBundleError,
-  PolyscriptGuardrails,
+  PolyGuardrails,
   toAzureScope,
   toManagementGroupName,
   type AzurePolicyRef,
@@ -52,10 +52,10 @@ const T = {
 } as const;
 
 const COMPONENT_TYPES = new Set([
-  "polyscript:index:PolyscriptGuardrails",
-  "polyscript:aws:AwsGuardrails",
-  "polyscript:azure:AzureGuardrails",
-  "polyscript:gcp:GcpGuardrails",
+  "poly:index:PolyGuardrails",
+  "poly:aws:AwsGuardrails",
+  "poly:azure:AzureGuardrails",
+  "poly:gcp:GcpGuardrails",
 ]);
 
 const MG = "/providers/Microsoft.Management/managementGroups/";
@@ -105,7 +105,7 @@ beforeEach(() => {
       },
       call: ({ inputs }) => inputs,
     },
-    "polyscript",
+    "poly",
     "test",
     false,
   );
@@ -113,8 +113,8 @@ beforeEach(() => {
 
 const settle = <V>(o: pulumi.Output<V>): Promise<V> => new Promise((resolve) => o.apply(resolve));
 
-async function deploy(bundle: PolicyBundle): Promise<PolyscriptGuardrails> {
-  const g = new PolyscriptGuardrails("org", bundle);
+async function deploy(bundle: PolicyBundle): Promise<PolyGuardrails> {
+  const g = new PolyGuardrails("org", bundle);
   const children: pulumi.CustomResource[] = [
     ...Object.values(g.aws.policies),
     ...Object.values(g.aws.attachments),
@@ -234,7 +234,7 @@ function expectedRegistrations(bundle: PolicyBundle): Registration[] {
         exemptionCategory: ex.category,
         expiresOn: ex.expiresOn,
         description: ex.description,
-        metadata: { polyscriptWaiverId: ex.waiverId },
+        metadata: { polyWaiverId: ex.waiverId },
         ...(ex.policyDefinitionReferenceIds?.length
           ? { policyDefinitionReferenceIds: ex.policyDefinitionReferenceIds }
           : {}),
@@ -312,7 +312,7 @@ function bundleCounts(bundle: PolicyBundle): Record<string, number> {
 // Golden parity
 // ---------------------------------------------------------------------------------------------
 
-describe("PolyscriptGuardrails golden parity (pulumi.runtime.setMocks)", () => {
+describe("PolyGuardrails golden parity (pulumi.runtime.setMocks)", () => {
   it("discovers all 5 golden bundles", () => {
     expect(GOLDENS.map((g) => g.name)).toEqual([
       "01-restrict-regions",
@@ -349,30 +349,30 @@ describe("PolyscriptGuardrails golden parity (pulumi.runtime.setMocks)", () => {
           .map((r) => `${r.type}::${r.name}`)
           .sort();
         expect(components).toEqual([
-          "polyscript:aws:AwsGuardrails::org-aws",
-          "polyscript:azure:AzureGuardrails::org-azure",
-          "polyscript:gcp:GcpGuardrails::org-gcp",
-          "polyscript:index:PolyscriptGuardrails::org",
+          "poly:aws:AwsGuardrails::org-aws",
+          "poly:azure:AzureGuardrails::org-azure",
+          "poly:gcp:GcpGuardrails::org-gcp",
+          "poly:index:PolyGuardrails::org",
         ]);
-        const root = "urn:pulumi:test::polyscript::polyscript:index:PolyscriptGuardrails";
-        expect(await settle(g.aws.urn)).toBe(`${root}$polyscript:aws:AwsGuardrails::org-aws`);
-        expect(await settle(g.azure.urn)).toBe(`${root}$polyscript:azure:AzureGuardrails::org-azure`);
-        expect(await settle(g.gcp.urn)).toBe(`${root}$polyscript:gcp:GcpGuardrails::org-gcp`);
+        const root = "urn:pulumi:test::poly::poly:index:PolyGuardrails";
+        expect(await settle(g.aws.urn)).toBe(`${root}$poly:aws:AwsGuardrails::org-aws`);
+        expect(await settle(g.azure.urn)).toBe(`${root}$poly:azure:AzureGuardrails::org-azure`);
+        expect(await settle(g.gcp.urn)).toBe(`${root}$poly:gcp:GcpGuardrails::org-gcp`);
         // The mock monitor only folds the immediate parent type into child URNs.
         const owned: Array<[string, Record<string, pulumi.CustomResource>, string]> = [
-          ["polyscript:aws:AwsGuardrails", g.aws.policies, T.awsPolicy],
-          ["polyscript:aws:AwsGuardrails", g.aws.attachments, T.awsAttachment],
-          ["polyscript:azure:AzureGuardrails", g.azure.customDefinitions, T.azDefinition],
-          ["polyscript:azure:AzureGuardrails", g.azure.initiatives, T.azInitiative],
-          ["polyscript:azure:AzureGuardrails", g.azure.assignments, T.azAssignment],
-          ["polyscript:azure:AzureGuardrails", g.azure.exemptions, T.azExemption],
-          ["polyscript:gcp:GcpGuardrails", g.gcp.customConstraints, T.gcpConstraint],
-          ["polyscript:gcp:GcpGuardrails", g.gcp.orgPolicies, T.gcpPolicy],
+          ["poly:aws:AwsGuardrails", g.aws.policies, T.awsPolicy],
+          ["poly:aws:AwsGuardrails", g.aws.attachments, T.awsAttachment],
+          ["poly:azure:AzureGuardrails", g.azure.customDefinitions, T.azDefinition],
+          ["poly:azure:AzureGuardrails", g.azure.initiatives, T.azInitiative],
+          ["poly:azure:AzureGuardrails", g.azure.assignments, T.azAssignment],
+          ["poly:azure:AzureGuardrails", g.azure.exemptions, T.azExemption],
+          ["poly:gcp:GcpGuardrails", g.gcp.customConstraints, T.gcpConstraint],
+          ["poly:gcp:GcpGuardrails", g.gcp.orgPolicies, T.gcpPolicy],
         ];
         for (const [componentType, resources, type] of owned) {
           for (const [id, resource] of Object.entries(resources)) {
             expect(await settle(resource.urn)).toBe(
-              `urn:pulumi:test::polyscript::${componentType}$${type}::${id}`,
+              `urn:pulumi:test::poly::${componentType}$${type}::${id}`,
             );
           }
         }
@@ -540,10 +540,10 @@ describe("loadPolicyBundle", () => {
     expect(issuesOf(b)).toEqual(["$.azure.exemptions[0].policyDefinitionReferenceIds: expected string[]"]);
   });
 
-  it("PolyscriptGuardrails fails closed on an invalid bundle before declaring resources", () => {
+  it("PolyGuardrails fails closed on an invalid bundle before declaring resources", () => {
     const b = clone(base);
     b.azure.exemptions![0]!.assignmentLogicalId = "nope";
-    expect(() => new PolyscriptGuardrails("bad", b)).toThrow(PolicyBundleError);
+    expect(() => new PolyGuardrails("bad", b)).toThrow(PolicyBundleError);
     expect(cloudResources()).toEqual([]);
   });
 });

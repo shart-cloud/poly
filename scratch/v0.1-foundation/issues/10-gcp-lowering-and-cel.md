@@ -4,7 +4,7 @@ Status: done
 Wave: 2
 Label: compiler
 Depends on: 04, 06, 07
-Owns: `crates/polyscript-core/src/lowering/gcp.rs`
+Owns: `crates/poly-core/src/lowering/gcp.rs`
 
 ## Objective
 
@@ -20,14 +20,14 @@ Implement full GCP Organization Policy preventive lowering for all Golden 5 cont
 
 ## Acceptance Criteria
 
-- [ ] All GCP `ConformanceVector`s in `conformance/` pass when compiled and simulated via `polyscript-sim`.
+- [ ] All GCP `ConformanceVector`s in `conformance/` pass when compiled and simulated via `poly-sim`.
 - [ ] Conflicting region allowlists either deterministically intersect or emit `E_GCP_CONSTRAINT_CONFLICT`.
 - [ ] Invalid CEL syntax or unsupported GCP resource types fail compilation with `E_SCHEMA_DRIFT`.
 
 ## Verify
 
 ```bash
-cargo test -p polyscript-core && cargo test -p polyscript-sim && make verify
+cargo test -p poly-core && cargo test -p poly-sim && make verify
 ```
 
 ## Comments
@@ -39,4 +39,4 @@ cargo test -p polyscript-core && cargo test -p polyscript-sim && make verify
   - Scope waivers on boolean/custom constraints emit a conditional override on the waived descendant's targets (`enforce:false` while `request.time < timestamp(...)`, then `enforce:true`).
   - The GCP section of every Golden 5 bundle and its GCP coverage attribution match `expected-bundle.json` byte for byte. 14/14 GCP conformance vectors pass against the compiled bundles. The `protect_audit_logging` CEL follows the golden and conformance vectors: `resource.disabled == true || resource.name.startsWith('org-audit-')`.
   - Design notes for review: (1) List-constraint waivers (for example Golden 01 `wv-sandbox-regions`) emit no GCP override, matching the golden. They stay fail-closed because GCP list rules have no `enforce:false` exemption. (2) Per the golden, `inheritFromParent:false` lets a child folder allowlist replace its ancestor's allowlist. It is not intersected with it, so a child policy can widen past the org allowlist. Consider ancestor intersection in a later ticket.
-  - Verification: tested in an isolated copy because ticket 08's `packing/mod.rs` references a missing `aws_scp.rs` in the shared tree. clippy `-D warnings` is clean, `cargo test -p polyscript-core` is green with HEAD `azure.rs`, and the wasm32 check passes. The 3 `core_pipeline` failures seen with the in-progress `azure.rs` come from Azure `E_SCHEMA_DRIFT` against the test fixture pack, not from GCP.
+  - Verification: tested in an isolated copy because ticket 08's `packing/mod.rs` references a missing `aws_scp.rs` in the shared tree. clippy `-D warnings` is clean, `cargo test -p poly-core` is green with HEAD `azure.rs`, and the wasm32 check passes. The 3 `core_pipeline` failures seen with the in-progress `azure.rs` come from Azure `E_SCHEMA_DRIFT` against the test fixture pack, not from GCP.

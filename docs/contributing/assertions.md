@@ -1,6 +1,6 @@
 # Assertions and Operating Errors
 
-Polyscript strictly separates **programmer errors** from **operating errors**.
+Poly strictly separates **programmer errors** from **operating errors**.
 
 | | Programmer error | Operating error |
 |---|---|---|

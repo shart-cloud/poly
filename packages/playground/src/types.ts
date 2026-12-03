@@ -1,10 +1,10 @@
 /**
- * Narrow TypeScript views of the JSON contracts returned by `polyscript_wasm`.
+ * Narrow TypeScript views of the JSON contracts returned by `poly_wasm`.
  *
  * `PolicyBundle` comes from the codegen'd contract (Rust IR -> JSON Schema -> TS), so it can
  * never drift from what the compiler emits. The remaining shapes (compile output envelope,
  * diagnostics, simulator report, Terraform envelope) mirror the Rust structs serialized by
- * `crates/polyscript-wasm/src/lib.rs` and only list the fields the playground renders.
+ * `crates/poly-wasm/src/lib.rs` and only list the fields the playground renders.
  */
 
 export type {
@@ -107,7 +107,7 @@ export interface ConformanceSuite {
 }
 
 export interface WasmVersions {
-  readonly polyscript: string;
+  readonly poly: string;
   readonly policySpec: string;
   readonly policyBundle: string;
   readonly schemaPack: string;

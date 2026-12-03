@@ -1,11 +1,11 @@
 /**
  * Playground controller: owns the DOM, editor behaviour, and the compile -> emit -> simulate
- * loop. Every compiler result comes from the real `polyscript_wasm` exports; this file only
+ * loop. Every compiler result comes from the real `poly_wasm` exports; this file only
  * routes strings between the editor, the WASM bridge, and the pure renderers in `render.ts`.
  */
 
 import { evaluateDslInBrowser, type DslLocation } from "./dsl-runner.ts";
-import { loadWasmInBrowser, PolyscriptEngine, type BridgeResult } from "./engine.ts";
+import { loadWasmInBrowser, PolyEngine, type BridgeResult } from "./engine.ts";
 import { DEFAULT_PRESET_ID, findPreset, PRESETS, type Preset } from "./presets.ts";
 import {
   escapeHtml,
@@ -76,7 +76,7 @@ const els = {
 };
 
 interface State {
-  engine: PolyscriptEngine | null;
+  engine: PolyEngine | null;
   suites: Map<string, ConformanceSuite>;
   preset: Preset;
   /** Per-preset edits survive switching presets back and forth. */
@@ -531,16 +531,16 @@ async function boot(): Promise<void> {
         state.suites.set(file, JSON.parse(raw) as ConformanceSuite);
       }
     });
-    state.engine = new PolyscriptEngine(wasm, schemaPack);
+    state.engine = new PolyEngine(wasm, schemaPack);
     const versions = state.engine.versions();
-    els.badge.textContent = `WASM · v${versions.polyscript}`;
+    els.badge.textContent = `WASM · v${versions.poly}`;
     els.badge.title = JSON.stringify(versions, null, 2);
     els.badge.className = "badge badge--ready";
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     els.badge.textContent = "WASM · unavailable";
     els.badge.className = "badge badge--failed";
-    els.overview.innerHTML = `<div class="diag diag--error"><div class="diag__title"><span class="diag__sev">error</span> <span class="diag__code">[WASM_LOAD]</span></div><p class="diag__msg">Failed to load polyscript_wasm: ${escapeHtml(message)}</p><p class="diag__hint"><b>hint</b> Run <code>make wasm-build &amp;&amp; make playground-build</code>, then reload.</p></div>`;
+    els.overview.innerHTML = `<div class="diag diag--error"><div class="diag__title"><span class="diag__sev">error</span> <span class="diag__code">[WASM_LOAD]</span></div><p class="diag__msg">Failed to load poly_wasm: ${escapeHtml(message)}</p><p class="diag__hint"><b>hint</b> Run <code>make wasm-build &amp;&amp; make playground-build</code>, then reload.</p></div>`;
     return;
   }
   loadPreset(initial, { keepDraft: true });

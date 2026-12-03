@@ -45,7 +45,7 @@ export class AzureGuardrails extends pulumi.ComponentResource {
   public readonly exemptions: Readonly<Record<string, authorization.PolicyExemption>>;
 
   constructor(name: string, bundle: AzureBundle, opts?: pulumi.ComponentResourceOptions) {
-    super("polyscript:azure:AzureGuardrails", name, {}, opts);
+    super("poly:azure:AzureGuardrails", name, {}, opts);
     const parent = { parent: this };
 
     const customDefinitions: Record<string, authorization.PolicyDefinitionAtManagementGroup> =
@@ -139,7 +139,7 @@ export class AzureGuardrails extends pulumi.ComponentResource {
           exemptionCategory: ex.category,
           expiresOn: ex.expiresOn,
           description: ex.description,
-          metadata: { polyscriptWaiverId: ex.waiverId },
+          metadata: { polyWaiverId: ex.waiverId },
           // Member-scoped waiver: only these Initiative members are exempted.
           ...(ex.policyDefinitionReferenceIds?.length
             ? { policyDefinitionReferenceIds: ex.policyDefinitionReferenceIds }

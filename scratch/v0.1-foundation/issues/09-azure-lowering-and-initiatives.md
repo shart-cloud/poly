@@ -4,7 +4,7 @@ Status: done
 Wave: 2
 Label: compiler
 Depends on: 04, 06, 07
-Owns: `crates/polyscript-core/src/lowering/azure.rs`
+Owns: `crates/poly-core/src/lowering/azure.rs`
 
 ## Objective
 
@@ -19,14 +19,14 @@ Implement full Azure Policy preventive lowering for all Golden 5 controls + `azu
 
 ## Acceptance Criteria
 
-- [ ] All Azure `ConformanceVector`s in `conformance/` pass when compiled and simulated via `polyscript-sim`.
+- [ ] All Azure `ConformanceVector`s in `conformance/` pass when compiled and simulated via `poly-sim`.
 - [ ] All Azure Golden 5 fixtures pass including Initiative bundling and active vs. expired waiver exemptions.
 - [ ] Zero `E_SCHEMA_DRIFT` against `schemas/snapshots/schema-pack.v1.json`.
 
 ## Verify
 
 ```bash
-cargo test -p polyscript-core && cargo test -p polyscript-sim && make verify
+cargo test -p poly-core && cargo test -p poly-sim && make verify
 ```
 
 ## Comments

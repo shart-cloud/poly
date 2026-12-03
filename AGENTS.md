@@ -1,6 +1,6 @@
-# Polyscript Agent Manual
+# Poly Agent Manual
 
-Welcome to **Polyscript** — a multi-cloud, IaC-agnostic preventive policy compiler (TypeScript fluent DSL → Sans-IO Rust/WASM compiler core + live-schema conformance gate → `PolicyBundle` JSON → Terraform, Pulumi, and Alchemy.run adapters).
+Welcome to **Poly** — a multi-cloud, IaC-agnostic preventive policy compiler (TypeScript fluent DSL → Sans-IO Rust/WASM compiler core + live-schema conformance gate → `PolicyBundle` JSON → Terraform, Pulumi, and Alchemy.run adapters).
 
 ## Before touching code, read these
 
@@ -21,7 +21,7 @@ make verify
 `make verify` MUST complete in under 10 seconds offline (except on first cold build) and checks:
 1. Rust workspace build, clippy lints, and unit/invariant/simulator/golden tests (`cargo test`).
 2. Executable architecture guardrails (`tests/arch_guardrails.rs`).
-3. WASM compilation of `polyscript-core` and `polyscript-wasm` (`wasm32-unknown-unknown`).
+3. WASM compilation of `poly-core` and `poly-wasm` (`wasm32-unknown-unknown`).
 4. Bun/TypeScript tests across `packages/dsl`, `packages/pulumi`, and `packages/alchemy`.
 5. Rust IR → TypeScript type codegen parity (once ticket `02` lands).
 
@@ -33,8 +33,8 @@ make schemas-live
 
 ## Non-negotiable architectural rules
 
-1. **Sans-IO Core (ADR 0001):** `crates/polyscript-core` MUST NEVER perform filesystem IO, network calls, environment reads, or wall-clock lookups (`SystemTime::now()`). All external inputs enter as typed parameters (`PolicySpec`, `SchemaPack`, `Lockfile`, `now_utc`).
-2. **M + N Split via `PolicyBundle` (ADR 0002):** IaC emitters (`polyscript-emit-tf`, `packages/pulumi`, `packages/alchemy`) MUST depend only on the versioned `PolicyBundle` contract. They contain **zero** cloud policy lowering, SCP packing, or compliance logic.
+1. **Sans-IO Core (ADR 0001):** `crates/poly-core` MUST NEVER perform filesystem IO, network calls, environment reads, or wall-clock lookups (`SystemTime::now()`). All external inputs enter as typed parameters (`PolicySpec`, `SchemaPack`, `Lockfile`, `now_utc`).
+2. **M + N Split via `PolicyBundle` (ADR 0002):** IaC emitters (`poly-emit-tf`, `packages/pulumi`, `packages/alchemy`) MUST depend only on the versioned `PolicyBundle` contract. They contain **zero** cloud policy lowering, SCP packing, or compliance logic.
 3. **Live Schema Ground Truth (ADR 0003):** Never hardcode unverified IAM actions, condition keys, Azure Policy aliases/GUIDs, or GCP constraints from memory. Every emitted cloud primitive MUST pass the `SchemaPack` conformance gate (`E_SCHEMA_DRIFT` on mismatch).
 4. **Fail-Closed Honesty (ADR 0004):** Preventive guardrails are v0.1's scope. Never silently drop an unsupported control or downgrade `enforce` to `audit`. Missing capability is a compile error unless the policy explicitly opts into `onUnsupported`.
 5. **Assertions vs. Operating Errors (`docs/contributing/assertions.md`):**

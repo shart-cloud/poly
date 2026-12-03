@@ -1,9 +1,9 @@
 /**
- * In-browser evaluator for the `@polyscript/dsl` TypeScript fluent DSL.
+ * In-browser evaluator for the `@poly/dsl` TypeScript fluent DSL.
  *
  * Pipeline: `ts.transpileModule` (syntax-only, CommonJS output + source map) -> evaluate the
  * CommonJS body with a tiny `require` shim that resolves exactly one module,
- * `"@polyscript/dsl"`, to the real bundled DSL -> read the default export -> canonical
+ * `"@poly/dsl"`, to the real bundled DSL -> read the default export -> canonical
  * `PolicySpec`. Runs identically under `bun test` and in the browser bundle.
  *
  * The `require` shim isolates *module resolution* (no `node:fs`, no network modules); it is
@@ -16,7 +16,7 @@ import * as dsl from "../../dsl/src/index.ts";
 import type { PolicySpec } from "../../dsl/src/index.ts";
 import { SourceMapLookup } from "./source-map.ts";
 
-export const DSL_MODULE_ID = "@polyscript/dsl";
+export const DSL_MODULE_ID = "@poly/dsl";
 export const DEFAULT_FILE_NAME = "policies.ts";
 
 export type DslErrorPhase = "syntax" | "runtime" | "export";
@@ -49,7 +49,7 @@ export interface EvaluateOptions {
   readonly fileName?: string | undefined;
 }
 
-/** Thrown by the sandboxed `require` for anything other than `@polyscript/dsl`. */
+/** Thrown by the sandboxed `require` for anything other than `@poly/dsl`. */
 export class SandboxRequireError extends Error {
   override readonly name = "SandboxRequireError";
 }
@@ -173,7 +173,7 @@ type CommonJsFactory = (
 ) => void;
 
 /**
- * Transpiles and evaluates a TypeScript `@polyscript/dsl` module whose default export is a
+ * Transpiles and evaluates a TypeScript `@poly/dsl` module whose default export is a
  * `definePolicySet(...)` result (or a zero-arg function returning one). Never throws.
  */
 export function evaluateDslInBrowser(source: string, options: EvaluateOptions = {}): DslResult {

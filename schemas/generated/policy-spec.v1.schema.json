@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "PolicySpec",
-  "description": "Top-level input specification accepted by `polyscript-core::compile`.",
+  "description": "Top-level input specification accepted by `poly-core::compile`.",
   "type": "object",
   "required": [
     "org",

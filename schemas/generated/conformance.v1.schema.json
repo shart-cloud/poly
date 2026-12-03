@@ -84,7 +84,7 @@
       ]
     },
     "SimInput": {
-      "description": "Cloud-specific simulated request or resource payload evaluated by `polyscript-sim`.",
+      "description": "Cloud-specific simulated request or resource payload evaluated by `poly-sim`.",
       "oneOf": [
         {
           "type": "object",

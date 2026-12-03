@@ -18,7 +18,7 @@ import { captureSourceSpan } from "./source-span.ts";
 import { buildWaiverFromTarget, type ExemptionOptions, type PrincipalTarget } from "./waiver.ts";
 
 /**
- * Canonical `PolicySpec` schema version emitted by `@polyscript/dsl`.
+ * Canonical `PolicySpec` schema version emitted by `@poly/dsl`.
  */
 export const POLICY_SPEC_VERSION = "policy-spec.v1" as const;
 

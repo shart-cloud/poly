@@ -1,5 +1,5 @@
 /**
- * @polyscript/dsl — TypeScript fluent DSL compiling to `policy-spec.v1.json`.
+ * @poly/dsl — TypeScript fluent DSL compiling to `policy-spec.v1.json`.
  */
 
 export type * from "./generated/policy-spec.ts";

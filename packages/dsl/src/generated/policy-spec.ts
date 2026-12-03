@@ -3,7 +3,7 @@
 /* eslint-disable */
 
 /**
- * Top-level input specification accepted by `polyscript-core::compile`.
+ * Top-level input specification accepted by `poly-core::compile`.
  */
 export interface PolicySpec {
   org: OrgGraph;

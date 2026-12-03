@@ -1,4 +1,4 @@
-# Ticket 05: TypeScript Fluent DSL (`@polyscript/dsl`)
+# Ticket 05: TypeScript Fluent DSL (`@poly/dsl`)
 
 Status: done
 Wave: 1
@@ -8,7 +8,7 @@ Owns: `packages/dsl/**`
 
 ## Objective
 
-Implement the ergonomic, strictly-typed TypeScript fluent DSL (`@polyscript/dsl`) that evaluates under Bun to emit valid `policy-spec.v1.json`.
+Implement the ergonomic, strictly-typed TypeScript fluent DSL (`@poly/dsl`) that evaluates under Bun to emit valid `policy-spec.v1.json`.
 
 ## Contract Details
 
@@ -17,7 +17,7 @@ Implement the ergonomic, strictly-typed TypeScript fluent DSL (`@polyscript/dsl`
 - Enforce compile-time TypeScript ergonomics:
   - `.in(org.scopes.prod)` only accepts valid scope handles from `defineOrg`.
   - `.clouds("aws", "azure", "gcp")` uses typed string literal unions.
-  - `.prevent(controls.*)` enforces exact generated parameter types from `polyscript-ir`.
+  - `.prevent(controls.*)` enforces exact generated parameter types from `poly-ir`.
   - `.exempt(scope, { owner, reason, until })` requires mandatory justification & ISO-8601 expiry.
 - Export `serializePolicySet(set)` producing canonical deterministic JSON matching `policy-spec.v1.schema.json`.
 
@@ -35,7 +35,7 @@ bun test packages/dsl && make verify
 
 ## Comments
 
-- Implemented `@polyscript/dsl` under `packages/dsl/src/`:
+- Implemented `@poly/dsl` under `packages/dsl/src/`:
   - `org.ts`: `defineOrg(...)` returning `OrgHandle<TScopeName>` with branded `ScopeHandle<K>` entries (`org.scopes.<name>`), supporting both flat and nested target declarations and normalized `breakGlass` defaults.
   - `controls.ts`: typed Golden 5 control builders (`restrictRegions`, `blockPublicStorage`, `requireTagsOnCreate`, `requireCmkEncryption`, `protectAuditLogging`).
   - `escape-hatch.ts`: typed provider-native escape hatch builders (`awsScp`, `awsRcp`, `azurePolicy`, `gcpOrgPolicy`, `gcpCel`) with cloud-to-hatch compile-time matching (`EscapeHatchForCloud<C>`).

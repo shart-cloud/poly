@@ -23,7 +23,7 @@ Create `conformance/<control-slug>.json` for every Golden 5 control containing p
 
 ## Acceptance Criteria
 
-- [x] Every fixture `PolicySpec` deserializes strictly against `polyscript-ir::PolicySpec`.
+- [x] Every fixture `PolicySpec` deserializes strictly against `poly-ir::PolicySpec`.
 - [x] Every `ConformanceVector` file validates against `conformance` schema and covers all 3 clouds where supported.
 - [ ] Add an executable guardrail test in `arch_guardrails.rs` asserting every `ControlIntent` has a matching `conformance/<control>.json` file. _(Parent agent owns `crates/` and will wire this up alongside `make verify`.)_
 

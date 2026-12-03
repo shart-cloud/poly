@@ -4,7 +4,7 @@ Status: done
 Wave: 2
 Label: compiler
 Depends on: 04, 06, 07
-Owns: `crates/polyscript-core/src/lowering/aws.rs`, `crates/polyscript-core/src/packing/aws_scp.rs`
+Owns: `crates/poly-core/src/lowering/aws.rs`, `crates/poly-core/src/packing/aws_scp.rs`
 
 ## Objective
 
@@ -23,7 +23,7 @@ Implement full AWS preventive lowering (SCP + RCP) for all Golden 5 controls + `
 
 ## Acceptance Criteria
 
-- [ ] All AWS `ConformanceVector`s in `conformance/` pass when compiled and simulated via `polyscript-sim`.
+- [ ] All AWS `ConformanceVector`s in `conformance/` pass when compiled and simulated via `poly-sim`.
 - [ ] All AWS Golden 5 fixtures pass including deliberate 5,120-byte overflow error and break-glass allow tests.
 - [ ] Lockfile stability test proves adding a new policy does not mutate logical IDs of existing packed SCP slots.
 - [ ] Zero `E_SCHEMA_DRIFT` against `schemas/snapshots/schema-pack.v1.json`.
@@ -31,14 +31,14 @@ Implement full AWS preventive lowering (SCP + RCP) for all Golden 5 controls + `
 ## Verify
 
 ```bash
-cargo test -p polyscript-core && cargo test -p polyscript-sim && make verify
+cargo test -p poly-core && cargo test -p poly-sim && make verify
 ```
 
 ## Comments
 
 - 2026-12-02 (ticket 08 agent): Implemented `lowering/aws.rs`, `packing/{mod.rs,aws_scp.rs}`, `tests/aws_lowering.rs` (15 tests).
   - The compiled AWS sections of all 5 goldens are **byte-identical** to `tests/golden/*/expected-bundle.json` (`aws` + AWS coverage attribution). No golden files were changed.
-  - 33/33 AWS conformance vectors pass when `polyscript_sim::evaluate_suite` runs against the *compiled* bundles. The full multi-cloud golden specs also compile with zero errors and zero `E_SCHEMA_DRIFT` against `schemas/snapshots/schema-pack.v1.json`.
+  - 33/33 AWS conformance vectors pass when `poly_sim::evaluate_suite` runs against the *compiled* bundles. The full multi-cloud golden specs also compile with zero errors and zero `E_SCHEMA_DRIFT` against `schemas/snapshots/schema-pack.v1.json`.
   - `spec-scp-overflow.json` returns `E_AWS_SCP_BUDGET_EXCEEDED` with a per-statement byte breakdown. A statement that is too large on its own is also a diagnostic, not a panic.
   - Sticky packing (ADR 0005): locked statements keep their slot IDs. New statements go first-fit-decreasing into existing headroom, then into the smallest unused slot index. Foreign or stale lock entries are ignored. When locked slots are too fragmented to fit, the overflow diagnostic suggests `--repack`. `repack: true` gives the same result as compiling with no lockfile.
   - Coalescing: `Action` statements with identical non-Action fields merge (sorted, de-duplicated actions, first `Sid` kept, source policy IDs unioned). `NotAction` statements merge only when byte-identical. Colliding `Sid`s across policies get `<Sid><PascalPolicyId>`.

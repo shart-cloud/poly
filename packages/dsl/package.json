@@ -1,5 +1,5 @@
 {
-  "name": "@polyscript/dsl",
+  "name": "@poly/dsl",
   "version": "0.1.0",
   "type": "module",
   "exports": {

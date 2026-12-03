@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/tf-plugins
-          key: tf-plugins-${{ runner.os }}-${{ hashFiles('scripts/verify-tf.sh', 'crates/polyscript-emit-tf/src/**') }}
+          key: tf-plugins-${{ runner.os }}-${{ hashFiles('scripts/verify-tf.sh', 'crates/poly-emit-tf/src/**') }}
           restore-keys: tf-plugins-${{ runner.os }}-
 
       - name: make verify-tf

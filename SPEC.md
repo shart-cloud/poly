@@ -1,8 +1,8 @@
-# Polyscript Master Technical Specification (`v0.1`)
+# Poly Master Technical Specification (`v0.1`)
 
 Status: **Draft for v0.1 Foundation**
 Target clouds: **AWS (SCP / RCP)**, **Azure (Azure Policy / Initiatives / Exemptions)**, **GCP (Managed Org Policy / Custom Org Policy CEL)**
-Target IaC drivers: **Terraform / OpenTofu (`*.tf.json`)**, **Pulumi (`@polyscript/pulumi`)**, **Alchemy.run (`@polyscript/alchemy`)**
+Target IaC drivers: **Terraform / OpenTofu (`*.tf.json`)**, **Pulumi (`@poly/pulumi`)**, **Alchemy.run (`@poly/alchemy`)**
 Scope: **Preventive organizational guardrails first** (no detective/Config/CSPM engines in v0.1).
 
 ---
@@ -15,15 +15,15 @@ Cloud preventive policy engines do **not** share a common execution model:
 - **AWS SCP / RCP** intercepts IAM API actions and request/resource context keys (`Condition`), has **no audit/dry-run mode**, and enforces hard quotas (**5,120 bytes/policy**, **≤ 5 policies/target**).
 - **GCP Organization Policy** mixes a closed catalog of managed boolean/list constraints with CEL-based Custom Org Policies on a subset of resource types.
 
-Therefore, Polyscript does **not** attempt to translate arbitrary generic resource predicates across clouds. Instead:
-1. Authors write **ControlIntents** (high-level semantic guardrails) plus optional **EscapeHatches** (provider-native blocks) in a **TypeScript fluent DSL** (`@polyscript/dsl`).
-2. A **Sans-IO Rust/WASM compiler core** (`polyscript-core`) lowers intents into cloud-native Target IRs, runs cloud-specific optimization & safety passes, validates every emitted primitive against **live-fetched upstream cloud schemas** (`SchemaPack`), and emits a versioned, IaC-agnostic **`PolicyBundle`**.
+Therefore, Poly does **not** attempt to translate arbitrary generic resource predicates across clouds. Instead:
+1. Authors write **ControlIntents** (high-level semantic guardrails) plus optional **EscapeHatches** (provider-native blocks) in a **TypeScript fluent DSL** (`@poly/dsl`).
+2. A **Sans-IO Rust/WASM compiler core** (`poly-core`) lowers intents into cloud-native Target IRs, runs cloud-specific optimization & safety passes, validates every emitted primitive against **live-fetched upstream cloud schemas** (`SchemaPack`), and emits a versioned, IaC-agnostic **`PolicyBundle`**.
 3. Thin, dumb **IaC drivers** (Terraform emitter, Pulumi ComponentResource, Alchemy.run Effect module) map `PolicyBundle` objects 1:1 into infrastructure resources with zero policy logic.
 
 ### Explicit v0.1 Non-Goals
 - No detective/runtime scanners (AWS Config, Azure Audit-only drift remediation, GCP SCC).
-- No custom hand-rolled lexer/parser syntax; `@polyscript/dsl` (TypeScript) is the canonical frontend.
-- No live cloud deployment inside the compiler CLI (`polyscript` compiles, validates, and simulates; Terraform/Pulumi/Alchemy deploy).
+- No custom hand-rolled lexer/parser syntax; `@poly/dsl` (TypeScript) is the canonical frontend.
+- No live cloud deployment inside the compiler CLI (`poly` compiles, validates, and simulates; Terraform/Pulumi/Alchemy deploy).
 - No silent best-effort degradation. Unsupported preventive controls fail closed unless explicitly opted in.
 
 ---
@@ -31,7 +31,7 @@ Therefore, Polyscript does **not** attempt to translate arbitrary generic resour
 ## 2. System Architecture ($M + N$ Split)
 
 ```text
-  policies.ts (@polyscript/dsl, executed via Bun)
+  policies.ts (@poly/dsl, executed via Bun)
        │
        ▼  emits JSON
   PolicySpec (policy-spec.v1.json)
@@ -40,7 +40,7 @@ Therefore, Polyscript does **not** attempt to translate arbitrary generic resour
        │  + Lockfile   (policy.lock.json, optional sticky packing hints)
        │  + now_utc    (RFC3339 timestamp injected by CLI / test harness)
        ▼
-  polyscript-core::compile(spec, schemas, lock, now_utc)   [Pure Rust / WASM]
+  poly-core::compile(spec, schemas, lock, now_utc)   [Pure Rust / WASM]
        │
        ▼  returns CompileOutput
   ├── PolicyBundle   (policy-bundle.v1.json)
@@ -48,21 +48,21 @@ Therefore, Polyscript does **not** attempt to translate arbitrary generic resour
   ├── Diagnostics[]  (errors / warnings / info)
   └── Lockfile       (updated policy.lock.json)
        │
-       ├──► polyscript-emit-tf   ──► dist/tf/{aws,azure,gcp}/*.tf.json
-       ├──► @polyscript/pulumi   ──► new PolyscriptGuardrails("org", bundle)
-       ├──► @polyscript/alchemy  ──► PolyscriptGuardrails("org", bundle) (Effect)
-       └──► polyscript-sim       ──► offline behavioral evaluation against ConformanceVectors
+       ├──► poly-emit-tf   ──► dist/tf/{aws,azure,gcp}/*.tf.json
+       ├──► @poly/pulumi   ──► new PolyGuardrails("org", bundle)
+       ├──► @poly/alchemy  ──► PolyGuardrails("org", bundle) (Effect)
+       └──► poly-sim       ──► offline behavioral evaluation against ConformanceVectors
 ```
 
 ### Module Ownership & Dependency DAG
-1. `crates/policy-ir` (`polyscript-ir`): Pure data structures + JSON Schema (`schemars`) export. Zero cloud or IaC logic.
-2. `crates/polyscript-schemas`: Live HTTP fetching, caching, normalization, and validation of upstream schemas into `SchemaPack`.
-3. `crates/polyscript-core`: Pure Sans-IO compiler. Depends **only** on `polyscript-ir` (plus pure-Rust helpers like CEL parsing). Must compile for `wasm32-unknown-unknown`.
-4. `crates/polyscript-sim`: Pure offline policy evaluators for AWS IAM/SCP/RCP, Azure ARM Policy, and GCP Org Policy + CEL. Depends **only** on `polyscript-ir`. Must compile for `wasm32-unknown-unknown`.
-5. `crates/polyscript-emit-tf`: Pure `PolicyBundle` → `*.tf.json` emitter. Depends **only** on `polyscript-ir`.
-6. `crates/polyscript-cli`: Imperative shell owning CLI args, Bun DSL invocation, live schema HTTP fetch/cache, file IO, and system clock.
-7. `crates/polyscript-wasm`: `wasm-bindgen` wrapper exposing `compile()` and `simulate()` over `polyscript-core` + `polyscript-sim`.
-8. `packages/dsl`: TypeScript fluent builder whose schema types are generated from `polyscript-ir` JSON Schema.
+1. `crates/policy-ir` (`poly-ir`): Pure data structures + JSON Schema (`schemars`) export. Zero cloud or IaC logic.
+2. `crates/poly-schemas`: Live HTTP fetching, caching, normalization, and validation of upstream schemas into `SchemaPack`.
+3. `crates/poly-core`: Pure Sans-IO compiler. Depends **only** on `poly-ir` (plus pure-Rust helpers like CEL parsing). Must compile for `wasm32-unknown-unknown`.
+4. `crates/poly-sim`: Pure offline policy evaluators for AWS IAM/SCP/RCP, Azure ARM Policy, and GCP Org Policy + CEL. Depends **only** on `poly-ir`. Must compile for `wasm32-unknown-unknown`.
+5. `crates/poly-emit-tf`: Pure `PolicyBundle` → `*.tf.json` emitter. Depends **only** on `poly-ir`.
+6. `crates/poly-cli`: Imperative shell owning CLI args, Bun DSL invocation, live schema HTTP fetch/cache, file IO, and system clock.
+7. `crates/poly-wasm`: `wasm-bindgen` wrapper exposing `compile()` and `simulate()` over `poly-core` + `poly-sim`.
+8. `packages/dsl`: TypeScript fluent builder whose schema types are generated from `poly-ir` JSON Schema.
 9. `packages/pulumi`: Thin Pulumi TypeScript `ComponentResource` consuming `PolicyBundle`.
 10. `packages/alchemy`: Thin Alchemy.run Effect Stack/Module consuming `PolicyBundle`, with typed custom Effect handlers where Alchemy lacks native org-governance resources.
 
@@ -70,7 +70,7 @@ Therefore, Polyscript does **not** attempt to translate arbitrary generic resour
 
 ## 3. Canonical Data Contracts
 
-All contracts are defined in `crates/polyscript-ir` and exported to JSON Schema + generated TypeScript types (`make codegen`).
+All contracts are defined in `crates/poly-ir` and exported to JSON Schema + generated TypeScript types (`make codegen`).
 
 ### 3.1 `PolicySpec` (`policy-spec.v1`)
 ```jsonc
@@ -165,7 +165,7 @@ v0.1 implements these 5 preventive controls end-to-end across AWS, Azure, and GC
 
 ### 4.1 Canonical Region Table (`restrict_regions`)
 
-`restrict_regions` takes canonical AWS-style region codes. Pass 1 rejects empty lists and unknown codes with `E_INVALID_SPEC`. Each code maps deterministically per cloud (`crates/polyscript-core/src/regions.rs`); GCP uses the region whose name mirrors the AWS code where one exists, otherwise the co-located region. Lowered lists are sorted and de-duplicated.
+`restrict_regions` takes canonical AWS-style region codes. Pass 1 rejects empty lists and unknown codes with `E_INVALID_SPEC`. Each code maps deterministically per cloud (`crates/poly-core/src/regions.rs`); GCP uses the region whose name mirrors the AWS code where one exists, otherwise the co-located region. Lowered lists are sorted and de-duplicated.
 
 | Canonical | AWS (`aws:RequestedRegion`) | Azure (`Allowed locations`) | GCP (`gcp.resourceLocations`) |
 |---|---|---|---|
@@ -215,7 +215,7 @@ v0.1 implements these 5 preventive controls end-to-end across AWS, Azure, and GC
 | Layer | What it proves | Runs in `make verify`? | Latency |
 |---|---|---|---|
 | **1. Invariants & Schema Lint** | SCP `≤ 5120B`, `≤ 4` SCPs/OU, break-glass present on all denies, determinism, lockfile stability, live-schema conformance, executable ADRs (`arch_guardrails.rs`) | **Yes** | < 1s |
-| **2. Behavioral Simulation (`polyscript-sim`)** | Emitted cloud-native policies in `PolicyBundle` actually **DENY** bad calls/resources and **ALLOW** compliant & waived ones (including clock-driven expiry!) | **Yes** | < 1s |
+| **2. Behavioral Simulation (`poly-sim`)** | Emitted cloud-native policies in `PolicyBundle` actually **DENY** bad calls/resources and **ALLOW** compliant & waived ones (including clock-driven expiry!) | **Yes** | < 1s |
 | **3. Offline IaC Toolchain Verification** | `tofu`/`terraform validate` (cached provider schemas), Pulumi `tsc --strict` + `pulumi.runtime.setMocks`, Alchemy `tsc --strict` + Effect mock `Layer` | **Yes** | 2–5s |
 | **4. Golden Snapshots & Diagnostics** | Deterministic `PolicyBundle`, `coverage.json`, error codes/spans, and emitted IaC files | **Yes** | < 1s |
 | **5. Live Upstream Schema Drift Watchdog** | Fetches live AWS SAR, Azure catalog, GCP constraints, and latest IaC provider schemas; runs Layers 1–3 (`make schemas-live`) | On-demand / Scheduled CI | 10–30s |
@@ -223,10 +223,10 @@ v0.1 implements these 5 preventive controls end-to-end across AWS, Azure, and GC
 
 ---
 
-## 7. TypeScript Fluent DSL Preview (`@polyscript/dsl`)
+## 7. TypeScript Fluent DSL Preview (`@poly/dsl`)
 
 ```ts
-import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 export const org = defineOrg({
   breakGlass: {

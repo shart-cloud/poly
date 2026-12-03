@@ -4,7 +4,7 @@ import path from "node:path";
 
 import type { PolicySpec } from "../../dsl/src/index.ts";
 import { evaluateDslInBrowser, type DslResult, type DslSuccess } from "./dsl-runner.ts";
-import { PolyscriptEngine, type PolyscriptWasmModule } from "./engine.ts";
+import { PolyEngine, type PolyWasmModule } from "./engine.ts";
 import { findPreset, PRESETS, type Preset } from "./presets.ts";
 import { runSimulation } from "./simulator.ts";
 import type { ConformanceSuite } from "./types.ts";
@@ -177,7 +177,7 @@ describe("presets", () => {
       expect(p.conformance).not.toBeNull();
       expect(existsSync(path.join(REPO_ROOT, "conformance", p.conformance ?? ""))).toBe(true);
       expect(existsSync(path.join(REPO_ROOT, p.golden ?? ""))).toBe(true);
-      expect(p.source).toContain('from "@polyscript/dsl"');
+      expect(p.source).toContain('from "@poly/dsl"');
       expect(p.source).toContain("export default definePolicySet(");
     }
     expect(preset("03-require-tags").source).toContain('.onUnsupported("skip")');
@@ -242,7 +242,7 @@ describe("evaluateDslInBrowser — 06 fail-closed demo", () => {
 describe("evaluateDslInBrowser — sandbox and error reporting", () => {
   it("rejects `import ... from \"node:fs\"` with a clean SandboxRequireError at the import line", () => {
     const source = [
-      'import { definePolicySet } from "@polyscript/dsl";',
+      'import { definePolicySet } from "@poly/dsl";',
       'import { readFileSync } from "node:fs";',
       "",
       'export default JSON.parse(readFileSync("/etc/passwd", "utf8"));',
@@ -254,7 +254,7 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
     }
     expect(result.phase).toBe("runtime");
     expect(result.message).toContain('Cannot import "node:fs"');
-    expect(result.message).toContain('only provides "@polyscript/dsl"');
+    expect(result.message).toContain('only provides "@poly/dsl"');
     expect(result.location?.line).toBe(2);
     expect(result.error).toStartWith("policies/evil.ts:2:");
   });
@@ -270,7 +270,7 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
   });
 
   it("returns { ok: false } with file:line:col and a code frame for invalid TypeScript syntax", () => {
-    const source = 'import { policy } from "@polyscript/dsl";\n\nconst broken = policy("x"\n  .description("oops";\n';
+    const source = 'import { policy } from "@poly/dsl";\n\nconst broken = policy("x"\n  .description("oops";\n';
     const result = evaluateDslInBrowser(source, { fileName: "policies/broken.ts" });
     expect(result.ok).toBe(false);
     if (result.ok) {
@@ -286,7 +286,7 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
 
   it("maps DSL runtime errors back to the TypeScript source line via the source map", () => {
     const source = [
-      'import { defineOrg, definePolicySet, policy } from "@polyscript/dsl";',
+      'import { defineOrg, definePolicySet, policy } from "@poly/dsl";',
       "",
       "const org = defineOrg({ scopes: { root: {} } });",
       "",
@@ -308,7 +308,7 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
   });
 
   it("reports a missing or non-PolicySpec default export", () => {
-    const missing = evaluateDslInBrowser('import { controls } from "@polyscript/dsl";\nexport const x = 1;\n');
+    const missing = evaluateDslInBrowser('import { controls } from "@poly/dsl";\nexport const x = 1;\n');
     expect(missing.ok).toBe(false);
     if (!missing.ok) {
       expect(missing.phase).toBe("export");
@@ -335,16 +335,16 @@ describe("evaluateDslInBrowser — sandbox and error reporting", () => {
 // ---------------------------------------------------------------------------------------------
 
 const WASM_DIR = path.join(import.meta.dir, "../public/wasm");
-const HAS_WASM = existsSync(path.join(WASM_DIR, "polyscript_wasm_bg.wasm"));
+const HAS_WASM = existsSync(path.join(WASM_DIR, "poly_wasm_bg.wasm"));
 
-async function loadEngine(): Promise<PolyscriptEngine> {
-  const glue = path.join(WASM_DIR, "polyscript_wasm.js");
-  const wasm = (await import(glue)) as PolyscriptWasmModule;
-  wasm.initSync({ module: readFileSync(path.join(WASM_DIR, "polyscript_wasm_bg.wasm")) });
-  return new PolyscriptEngine(wasm, repoText("schemas/snapshots/schema-pack.v1.json"));
+async function loadEngine(): Promise<PolyEngine> {
+  const glue = path.join(WASM_DIR, "poly_wasm.js");
+  const wasm = (await import(glue)) as PolyWasmModule;
+  wasm.initSync({ module: readFileSync(path.join(WASM_DIR, "poly_wasm_bg.wasm")) });
+  return new PolyEngine(wasm, repoText("schemas/snapshots/schema-pack.v1.json"));
 }
 
-describe.skipIf(!HAS_WASM)("presets through polyscript_wasm (requires `make wasm-build`)", () => {
+describe.skipIf(!HAS_WASM)("presets through poly_wasm (requires `make wasm-build`)", () => {
   for (const p of PRESETS.slice(0, 5)) {
     it(`${p.id} compiles with no errors, emits Terraform, and passes every ${p.conformance} vector`, async () => {
       const engine = await loadEngine();

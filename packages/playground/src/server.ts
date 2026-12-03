@@ -74,7 +74,7 @@ function resolvePort(raw: string | undefined): number {
   }
   const port = Number(raw);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`POLYSCRIPT_PLAYGROUND_PORT must be an integer in 0..65535, got ${JSON.stringify(raw)}`);
+    throw new Error(`POLY_PLAYGROUND_PORT must be an integer in 0..65535, got ${JSON.stringify(raw)}`);
   }
   return port;
 }
@@ -87,8 +87,8 @@ if (import.meta.main) {
   }
   const server = Bun.serve({
     hostname: "127.0.0.1",
-    port: resolvePort(process.env.POLYSCRIPT_PLAYGROUND_PORT),
+    port: resolvePort(process.env.POLY_PLAYGROUND_PORT),
     fetch: createStaticHandler(PUBLIC_DIR),
   });
-  console.log(`Polyscript playground  ->  http://127.0.0.1:${server.port}`);
+  console.log(`Poly playground  ->  http://127.0.0.1:${server.port}`);
 }

@@ -12,7 +12,7 @@ import type {
 /**
  * Runtime symbol branding valid {@link ScopeHandle} instances created by {@link defineOrg}.
  */
-export const SCOPE_HANDLE_SYMBOL: unique symbol = Symbol("@polyscript/dsl/ScopeHandle");
+export const SCOPE_HANDLE_SYMBOL: unique symbol = Symbol("@poly/dsl/ScopeHandle");
 
 /**
  * Strongly-typed, branded handle representing a logical scope declared in {@link defineOrg}.

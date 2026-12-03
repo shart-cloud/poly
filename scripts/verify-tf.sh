@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # Offline `tofu validate` gate (ticket v0.2-01).
 #
-# Compiles every Golden 5 spec with the `polyscript` CLI, then runs
+# Compiles every Golden 5 spec with the `poly` CLI, then runs
 # `tofu init -backend=false -plugin-dir=<mirror>` + `tofu validate -json` on every emitted
 # aws/, azure/, and gcp/ Terraform root, requiring 0 errors AND 0 warnings (deprecations
 # included) in each.
 #
 # Provider plugins come from a persistent local mirror (default `.cache/tf-plugins`, gitignored).
 # The mirror is hydrated from the registry only when it is incomplete or when
-# POLYSCRIPT_TF_HYDRATE=1; every later run is fully offline.
+# POLY_TF_HYDRATE=1; every later run is fully offline.
 #
 # Environment:
 #   TOFU                        OpenTofu executable (default: tofu)
-#   POLYSCRIPT_TF_PLUGIN_DIR    Plugin mirror directory (default: .cache/tf-plugins)
-#   POLYSCRIPT_TF_HYDRATE=1     Force re-hydrating the mirror (network)
-#   POLYSCRIPT_TF_KEEP=1        Keep the temporary work directory for inspection
+#   POLY_TF_PLUGIN_DIR    Plugin mirror directory (default: .cache/tf-plugins)
+#   POLY_TF_HYDRATE=1     Force re-hydrating the mirror (network)
+#   POLY_TF_KEEP=1        Keep the temporary work directory for inspection
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 TOFU="${TOFU:-tofu}"
-PLUGIN_DIR="${POLYSCRIPT_TF_PLUGIN_DIR:-$ROOT_DIR/.cache/tf-plugins}"
+PLUGIN_DIR="${POLY_TF_PLUGIN_DIR:-$ROOT_DIR/.cache/tf-plugins}"
 NOW="2026-12-02T00:00:00Z"
 PROVIDERS=(aws azurerm google)
 SPECS=(
@@ -45,9 +45,9 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 127
 fi
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/polyscript-verify-tf.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/poly-verify-tf.XXXXXX")"
 cleanup() {
-  if [[ "${POLYSCRIPT_TF_KEEP:-0}" == "1" ]]; then
+  if [[ "${POLY_TF_KEEP:-0}" == "1" ]]; then
     echo "    (kept work dir: $WORK_DIR)"
   else
     rm -rf "$WORK_DIR"
@@ -62,16 +62,16 @@ export TF_CLI_CONFIG_FILE="$WORK_DIR/tofurc"
 export TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
 unset TF_PLUGIN_CACHE_DIR TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_validate
 
-echo "==> Building polyscript CLI"
-cargo build --quiet -p polyscript-cli --bin polyscript
-POLYSCRIPT="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/polyscript"
+echo "==> Building poly CLI"
+cargo build --quiet -p poly-cli --bin poly
+POLY="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/poly"
 
 echo "==> Compiling ${#SPECS[@]} Golden specs (--now $NOW --emit tf)"
 for spec in "${SPECS[@]}"; do
   golden="$(basename "$(dirname "$spec")")"
-  if ! "$POLYSCRIPT" compile "$spec" --now "$NOW" --emit tf --out "$WORK_DIR/out/$golden" \
+  if ! "$POLY" compile "$spec" --now "$NOW" --emit tf --out "$WORK_DIR/out/$golden" \
     >"$WORK_DIR/compile-$golden.log" 2>&1; then
-    echo "error: polyscript compile failed for $spec" >&2
+    echo "error: poly compile failed for $spec" >&2
     cat "$WORK_DIR/compile-$golden.log" >&2
     exit 1
   fi
@@ -94,7 +94,7 @@ mirror_complete() {
   done
 }
 
-if [[ "${POLYSCRIPT_TF_HYDRATE:-0}" == "1" ]] || ! mirror_complete; then
+if [[ "${POLY_TF_HYDRATE:-0}" == "1" ]] || ! mirror_complete; then
   echo "==> Hydrating provider mirror $PLUGIN_DIR (network; one-time)"
   if ! command -v unzip >/dev/null 2>&1; then
     echo "error: \`unzip\` is required to hydrate the provider mirror" >&2
@@ -165,7 +165,7 @@ validate_root() {
 }
 
 # Roots are independent: validate them concurrently (bounded), then report in stable order.
-JOBS="${POLYSCRIPT_TF_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+JOBS="${POLY_TF_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 PIDS=()
 for root in "${ROOTS[@]}"; do
   while [[ "$(jobs -rp | wc -l)" -ge "$JOBS" ]]; do

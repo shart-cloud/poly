@@ -15,7 +15,7 @@ export class AwsGuardrails extends pulumi.ComponentResource {
   public readonly attachments: Readonly<Record<string, organizations.PolicyAttachment>>;
 
   constructor(name: string, bundle: AwsBundle, opts?: pulumi.ComponentResourceOptions) {
-    super("polyscript:aws:AwsGuardrails", name, {}, opts);
+    super("poly:aws:AwsGuardrails", name, {}, opts);
     const parent = { parent: this };
 
     const policies: Record<string, organizations.Policy> = {};

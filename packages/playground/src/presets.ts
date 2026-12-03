@@ -65,7 +65,7 @@ function orgBlock(options: {
   return lines.join("\n");
 }
 
-const RESTRICT_REGIONS = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const RESTRICT_REGIONS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: true })}
 
@@ -113,7 +113,7 @@ export default definePolicySet({
 });
 `;
 
-const BLOCK_PUBLIC_STORAGE = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const BLOCK_PUBLIC_STORAGE = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: true })}
 
@@ -143,7 +143,7 @@ export default definePolicySet({
 });
 `;
 
-const REQUIRE_TAGS = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const REQUIRE_TAGS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: false, awsOrgId: false })}
 
@@ -183,12 +183,12 @@ export default definePolicySet({
 });
 `;
 
-const REQUIRE_CMK = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const REQUIRE_CMK = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: false, awsOrgId: false })}
 
 // Golden 04 — AWS SCP on s3/ec2 KMS condition keys, an Azure *custom* Deny definition (the
-// built-in is Audit-only, and Polyscript never downgrades enforce -> audit), and a GCP
+// built-in is Audit-only, and Poly never downgrades enforce -> audit), and a GCP
 // Custom Org Policy constraint written in CEL.
 export default definePolicySet({
   org,
@@ -221,7 +221,7 @@ export default definePolicySet({
 });
 `;
 
-const PROTECT_AUDIT = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const PROTECT_AUDIT = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: true })}
 
@@ -257,11 +257,11 @@ export default definePolicySet({
 });
 `;
 
-const FAIL_CLOSED_DEMO = `import { defineOrg, definePolicySet, policy, controls } from "@polyscript/dsl";
+const FAIL_CLOSED_DEMO = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
 
 ${orgBlock({ sandbox: true, prod: false })}
 
-// Fail-closed demo: this spec is *meant* to be rejected. Polyscript never silently downgrades
+// Fail-closed demo: this spec is *meant* to be rejected. Poly never silently downgrades
 // or drops a guardrail — it refuses to emit a bundle and tells you exactly why.
 export default definePolicySet({
   org,

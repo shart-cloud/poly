@@ -88,7 +88,7 @@ jobs:
             echo "old_digest=${old_digest}"
             echo "new_digest=${new_digest}"
             echo "fetched_at=$(jq -r '.fetchedAtUtc' "${lock}")"
-            echo "summary<<POLYSCRIPT_EOF"
+            echo "summary<<POLY_EOF"
             echo "| Source | sha256 (old) | sha256 (new) |"
             echo "| --- | --- | --- |"
             jq -r --slurpfile old <(git show "HEAD:${lock}") '
@@ -98,7 +98,7 @@ jobs:
               | select($prev != $e.value.sha256)
               | "| `\($e.key)` | `\($prev[0:12])` | `\($e.value.sha256[0:12])` |"
             ' "${lock}"
-            echo "POLYSCRIPT_EOF"
+            echo "POLY_EOF"
           } >> "$GITHUB_OUTPUT"
           git diff --stat -- schemas/snapshots/
 

@@ -9,8 +9,8 @@
     "scps": [
       {
         "logicalId": "aws_scp_ou_ab12_prod0001_slot_0",
-        "name": "polyscript-ou-ab12-prod0001-0",
-        "description": "Polyscript managed SCP slot 0 for ou-ab12-prod0001",
+        "name": "poly-ou-ab12-prod0001-0",
+        "description": "Poly managed SCP slot 0 for ou-ab12-prod0001",
         "policyType": "SERVICE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsProdUsEu\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 417,
@@ -23,8 +23,8 @@
       },
       {
         "logicalId": "aws_scp_r_ab12_slot_0",
-        "name": "polyscript-r-ab12-0",
-        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "name": "poly-r-ab12-0",
+        "description": "Poly managed SCP slot 0 for r-ab12",
         "policyType": "SERVICE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobal\"},{\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]},\"StringNotEquals\":{\"aws:RequestedRegion\":[\"eu-west-1\",\"us-east-1\",\"us-west-2\"]}},\"Effect\":\"Deny\",\"NotAction\":[\"budgets:*\",\"ce:*\",\"cloudfront:*\",\"globalaccelerator:*\",\"iam:*\",\"organizations:*\",\"route53:*\",\"shield:*\",\"sts:*\",\"support:*\",\"waf:*\"],\"Resource\":\"*\",\"Sid\":\"RestrictRegionsGlobalAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 1031,

@@ -1,4 +1,4 @@
-# Canonical live upstream schema sources for `polyscript-schemas` (ADR 0003).
+# Canonical live upstream schema sources for `poly-schemas` (ADR 0003).
 # `make schemas-live` fetches these upstream truth documents, normalizes them into
 # `schemas/snapshots/schema-pack.v1.json`, and hard-fails compilation on any drift.
 

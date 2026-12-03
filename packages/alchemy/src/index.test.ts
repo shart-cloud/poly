@@ -12,7 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import {
   ALCHEMY_CAPABILITY_TABLE,
-  AlchemyPolyscriptGuardrails,
+  AlchemyPolyGuardrails,
   AwsGuardrails,
   AzureGuardrails,
   GcpGuardrails,
@@ -21,15 +21,15 @@ import {
   type GovernanceResourceKind,
   GovernanceDriverError,
   type GuardrailsError,
-  type PolyscriptGovernanceDrivers,
+  type PolyGovernanceDrivers,
   type ProvisionedGuardrails,
   mockPhysicalId,
   makeRecordingGovernanceLayer,
   POLICY_BUNDLE_VERSION,
   type PolicyBundle,
   PolicyBundleIntegrityError,
-  PolyscriptGuardrailProviders,
-  PolyscriptGuardrails,
+  PolyGuardrailProviders,
+  PolyGuardrails,
   type RecordedOperation,
   type RecordingGovernanceOptions,
 } from "./index.ts";
@@ -120,7 +120,7 @@ const runExit = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromiseExit(eff
 
 const provisionDirect = async (bundle: PolicyBundle, options: RecordingGovernanceOptions = {}) => {
   const recording = makeRecordingGovernanceLayer(options);
-  const exit = await runExit(PolyscriptGuardrails(bundle).pipe(Effect.provide(recording.layer)));
+  const exit = await runExit(PolyGuardrails(bundle).pipe(Effect.provide(recording.layer)));
   return { exit, operations: recording.operations() };
 };
 
@@ -154,10 +154,10 @@ describe("ALCHEMY_CAPABILITY_TABLE", () => {
 });
 
 // ---------------------------------------------------------------------------
-// PolyscriptGuardrails parity against the Golden 5 (Effect mock Layer)
+// PolyGuardrails parity against the Golden 5 (Effect mock Layer)
 // ---------------------------------------------------------------------------
 
-describe("PolyscriptGuardrails × Golden 5 (recording mock Layer)", () => {
+describe("PolyGuardrails × Golden 5 (recording mock Layer)", () => {
   for (const name of GOLDENS) {
     describe(name, () => {
       const bundle = loadGolden(name);
@@ -199,7 +199,7 @@ describe("PolyscriptGuardrails × Golden 5 (recording mock Layer)", () => {
 
       it("returns ProvisionedGuardrails keyed by StableLogicalId", async () => {
         const recording = makeRecordingGovernanceLayer();
-        const result = await run(PolyscriptGuardrails(bundle).pipe(Effect.provide(recording.layer)));
+        const result = await run(PolyGuardrails(bundle).pipe(Effect.provide(recording.layer)));
         expect(result.resources.map((r) => r.logicalId)).toEqual(expected.map((r) => r.logicalId));
         for (const want of expected) {
           expect(result.byLogicalId[want.logicalId]?.physicalId).toBe(mockPhysicalId(want.kind, want.logicalId));
@@ -228,7 +228,7 @@ describe("PolyscriptGuardrails × Golden 5 (recording mock Layer)", () => {
   it("per-cloud programs only touch their own driver", async () => {
     const bundle = loadGolden("02-block-public-storage");
     const programs: ReadonlyArray<
-      readonly [string, Effect.Effect<ProvisionedGuardrails, GuardrailsError, PolyscriptGovernanceDrivers>]
+      readonly [string, Effect.Effect<ProvisionedGuardrails, GuardrailsError, PolyGovernanceDrivers>]
     > = [
       ["aws", AwsGuardrails(bundle.aws)],
       ["azure", AzureGuardrails(bundle.azure)],
@@ -261,7 +261,7 @@ describe("error propagation", () => {
     const recording = makeRecordingGovernanceLayer({
       failWhen: (t) => (t.logicalId === failing ? "AuthorizationFailed (mock)" : undefined),
     });
-    const error = await run(Effect.flip(PolyscriptGuardrails(bundle).pipe(Effect.provide(recording.layer))));
+    const error = await run(Effect.flip(PolyGuardrails(bundle).pipe(Effect.provide(recording.layer))));
     expect(error).toBeInstanceOf(GovernanceDriverError);
     expect(error._tag).toBe("GovernanceDriverError");
     if (error._tag !== "GovernanceDriverError") throw new Error("unreachable");
@@ -282,7 +282,7 @@ describe("error propagation", () => {
       failWhen: (t) => (t.kind === "gcp.orgPolicy" ? "quota exceeded" : undefined),
     });
     const recovered = await run(
-      PolyscriptGuardrails(bundle).pipe(
+      PolyGuardrails(bundle).pipe(
         Effect.map(() => "provisioned"),
         Effect.catchTag("GovernanceDriverError", (e) => Effect.succeed(`recovered:${e.logicalId}`)),
         Effect.provide(recording.layer),
@@ -364,7 +364,7 @@ describe("error propagation", () => {
     it("preserves policyDefinitionReferenceIds verbatim in the exemption payload", async () => {
       const member = initiative.members[0]!.referenceId;
       const recording = makeRecordingGovernanceLayer();
-      await run(PolyscriptGuardrails(withExemption([member])).pipe(Effect.provide(recording.layer)));
+      await run(PolyGuardrails(withExemption([member])).pipe(Effect.provide(recording.layer)));
       const op = recording.operations().find((o) => o.kind === "azure.exemption");
       expect(op?.payload).toMatchObject({ policyDefinitionReferenceIds: [member] });
     });
@@ -372,7 +372,7 @@ describe("error propagation", () => {
     it("fails closed when a referenceId is not a member of the assigned initiative", async () => {
       const recording = makeRecordingGovernanceLayer();
       const error = await run(
-        Effect.flip(PolyscriptGuardrails(withExemption(["no_such_member"])).pipe(Effect.provide(recording.layer))),
+        Effect.flip(PolyGuardrails(withExemption(["no_such_member"])).pipe(Effect.provide(recording.layer))),
       );
       expect(error).toBeInstanceOf(PolicyBundleIntegrityError);
       expect(error.logicalId).toBe("az_exempt_member");
@@ -383,7 +383,7 @@ describe("error propagation", () => {
   for (const [label, mutate, logicalId] of integrityCases) {
     it(`fails closed with PolicyBundleIntegrityError before any driver call: ${label}`, async () => {
       const recording = makeRecordingGovernanceLayer();
-      const error = await run(Effect.flip(PolyscriptGuardrails(mutate(bundle)).pipe(Effect.provide(recording.layer))));
+      const error = await run(Effect.flip(PolyGuardrails(mutate(bundle)).pipe(Effect.provide(recording.layer))));
       expect(error).toBeInstanceOf(PolicyBundleIntegrityError);
       expect(error.logicalId).toBe(logicalId);
       expect(recording.operations()).toHaveLength(0);
@@ -392,11 +392,11 @@ describe("error propagation", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Real Alchemy engine (Plan.make + apply) with Polyscript providers
+// Real Alchemy engine (Plan.make + apply) with Poly providers
 // ---------------------------------------------------------------------------
 
 const emptyStack = (): StackSpec<undefined> => ({
-  name: "polyscript-guardrails",
+  name: "poly-guardrails",
   stage: "test",
   resources: {},
   bindings: {},
@@ -410,7 +410,7 @@ const deployThenDestroyViaAlchemy = async (bundle: PolicyBundle) => {
   const deployed = emptyStack();
   const destroyed = emptyStack();
   const program = Effect.gen(function* () {
-    const declared = yield* AlchemyPolyscriptGuardrails(bundle).pipe(Effect.provideService(Stack, deployed));
+    const declared = yield* AlchemyPolyGuardrails(bundle).pipe(Effect.provideService(Stack, deployed));
     yield* apply(yield* Plan.make(deployed)).pipe(Effect.provideService(Stack, deployed));
     const afterDeploy = recording.operations().length;
     yield* apply(yield* Plan.make(destroyed)).pipe(Effect.provideService(Stack, destroyed));
@@ -420,7 +420,7 @@ const deployThenDestroyViaAlchemy = async (bundle: PolicyBundle) => {
     Effect.provide(
       Layer.mergeAll(
         inMemoryState(),
-        Layer.provide(PolyscriptGuardrailProviders(), recording.layer),
+        Layer.provide(PolyGuardrailProviders(), recording.layer),
         Logger.layer([]), // silence Alchemy's apply/plan event log
       ),
     ),
@@ -430,7 +430,7 @@ const deployThenDestroyViaAlchemy = async (bundle: PolicyBundle) => {
   return { declared, deploy: all.slice(0, afterDeploy), destroy: all.slice(afterDeploy) };
 };
 
-describe("AlchemyPolyscriptGuardrails × Golden 5 (real Alchemy plan/apply, mock drivers)", () => {
+describe("AlchemyPolyGuardrails × Golden 5 (real Alchemy plan/apply, mock drivers)", () => {
   for (const name of GOLDENS) {
     it(`${name}: deploys 1:1 in dependency order and destroys children first`, async () => {
       const bundle = loadGolden(name);

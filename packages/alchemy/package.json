@@ -1,5 +1,5 @@
 {
-  "name": "@polyscript/alchemy",
+  "name": "@poly/alchemy",
   "version": "0.1.0",
   "type": "module",
   "exports": {

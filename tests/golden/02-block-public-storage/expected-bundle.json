@@ -9,8 +9,8 @@
     "scps": [
       {
         "logicalId": "aws_scp_r_ab12_slot_0",
-        "name": "polyscript-r-ab12-0",
-        "description": "Polyscript managed SCP slot 0 for r-ab12",
+        "name": "poly-r-ab12-0",
+        "description": "Poly managed SCP slot 0 for r-ab12",
         "policyType": "SERVICE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Action\":[\"s3:PutAccessPointPublicAccessBlock\",\"s3:PutAccountPublicAccessBlock\",\"s3:PutBucketPublicAccessBlock\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyDisableS3PublicAccessBlock\"},{\"Action\":[\"s3:PutAccessPointPublicAccessBlock\",\"s3:PutAccountPublicAccessBlock\",\"s3:PutBucketPublicAccessBlock\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyDisableS3PublicAccessBlockAfterWaiver\"},{\"Action\":[\"s3:PutBucketAcl\",\"s3:PutObjectAcl\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"StringEquals\":{\"s3:x-amz-acl\":[\"authenticated-read\",\"public-read\",\"public-read-write\"]},\"StringNotLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyS3PublicCannedAcl\"},{\"Action\":[\"s3:PutBucketAcl\",\"s3:PutObjectAcl\"],\"Condition\":{\"ArnNotLike\":{\"aws:PrincipalArn\":[\"arn:aws:iam::*:role/OrgBreakGlass*\"]},\"DateGreaterThan\":{\"aws:CurrentTime\":\"2027-06-01T00:00:00Z\"},\"StringEquals\":{\"s3:x-amz-acl\":[\"authenticated-read\",\"public-read\",\"public-read-write\"]},\"StringLike\":{\"aws:PrincipalOrgPaths\":[\"o-org1234567/r-ab12/ou-ab12-sand0002/*\"]}},\"Effect\":\"Deny\",\"Resource\":\"*\",\"Sid\":\"DenyS3PublicCannedAclAfterWaiver\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 1632,
@@ -28,8 +28,8 @@
     "rcps": [
       {
         "logicalId": "aws_rcp_r_ab12_slot_0",
-        "name": "polyscript-rcp-r-ab12-0",
-        "description": "Polyscript managed RCP slot 0 for r-ab12",
+        "name": "poly-rcp-r-ab12-0",
+        "description": "Poly managed RCP slot 0 for r-ab12",
         "policyType": "RESOURCE_CONTROL_POLICY",
         "documentJson": "{\"Statement\":[{\"Action\":[\"s3:*\"],\"Condition\":{\"BoolIfExists\":{\"aws:PrincipalIsAWSService\":\"false\"},\"StringNotEqualsIfExists\":{\"aws:PrincipalOrgID\":\"o-org1234567\"}},\"Effect\":\"Deny\",\"Principal\":\"*\",\"Resource\":\"*\",\"Sid\":\"EnforceS3OrgPerimeter\"}],\"Version\":\"2012-10-17\"}",
         "byteLen": 266,

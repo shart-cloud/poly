@@ -1,6 +1,6 @@
 /**
  * Typed, environment-agnostic facade over the `wasm-pack --target web` output of
- * `crates/polyscript-wasm`. The playground adds no compiler semantics of its own: every
+ * `crates/poly-wasm`. The playground adds no compiler semantics of its own: every
  * method is a JSON round-trip through a real WASM export.
  */
 
@@ -14,8 +14,8 @@ import {
   type WasmVersions,
 } from "./types.ts";
 
-/** Exports of `polyscript_wasm.js` (mirrors the generated `polyscript_wasm.d.ts`). */
-export interface PolyscriptWasmModule {
+/** Exports of `poly_wasm.js` (mirrors the generated `poly_wasm.d.ts`). */
+export interface PolyWasmModule {
   default(input?: { module_or_path: string | URL | Response | BufferSource }): Promise<unknown>;
   initSync(input: { module: BufferSource }): unknown;
   compile_json(
@@ -51,11 +51,11 @@ export interface CompileRequest {
   readonly lockfileJson?: string | undefined;
 }
 
-export class PolyscriptEngine {
-  readonly #wasm: PolyscriptWasmModule;
+export class PolyEngine {
+  readonly #wasm: PolyWasmModule;
   readonly #schemaPackJson: string;
 
-  constructor(wasm: PolyscriptWasmModule, schemaPackJson: string) {
+  constructor(wasm: PolyWasmModule, schemaPackJson: string) {
     this.#wasm = wasm;
     this.#schemaPackJson = schemaPackJson;
   }
@@ -86,9 +86,9 @@ export class PolyscriptEngine {
 }
 
 /** Browser loader: fetches the real `wasm-pack` JS glue + `.wasm` from the static server. */
-export async function loadWasmInBrowser(baseUrl = "/wasm/"): Promise<PolyscriptWasmModule> {
-  const glueUrl = new URL("polyscript_wasm.js", new URL(baseUrl, location.href)).href;
-  const wasm = (await import(glueUrl)) as PolyscriptWasmModule;
-  await wasm.default({ module_or_path: new URL("polyscript_wasm_bg.wasm", glueUrl) });
+export async function loadWasmInBrowser(baseUrl = "/wasm/"): Promise<PolyWasmModule> {
+  const glueUrl = new URL("poly_wasm.js", new URL(baseUrl, location.href)).href;
+  const wasm = (await import(glueUrl)) as PolyWasmModule;
+  await wasm.default({ module_or_path: new URL("poly_wasm_bg.wasm", glueUrl) });
   return wasm;
 }

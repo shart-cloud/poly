@@ -4,7 +4,7 @@ Status: done
 Wave: 1A
 Label: compiler
 Depends on: none
-Owns: `crates/polyscript-core/src/lowering/aws.rs`, `crates/polyscript-core/tests/aws_lowering.rs`, `tests/golden/05-org-edge-cases/expected-bundle.json`, `conformance/protect_audit_logging.json`
+Owns: `crates/poly-core/src/lowering/aws.rs`, `crates/poly-core/tests/aws_lowering.rs`, `tests/golden/05-org-edge-cases/expected-bundle.json`, `conformance/protect_audit_logging.json`
 
 ## Objective
 
@@ -12,7 +12,7 @@ Wire `AuditTarget::AuditLogSink` into AWS `ProtectAuditLogging` lowering so requ
 
 ## Contract Details
 
-- In `crates/polyscript-core/src/lowering/aws.rs`, map `AuditTarget::AuditLogSink` to `logs:DeleteLogGroup` and `logs:DeleteRetentionPolicy`.
+- In `crates/poly-core/src/lowering/aws.rs`, map `AuditTarget::AuditLogSink` to `logs:DeleteLogGroup` and `logs:DeleteRetentionPolicy`.
 - Update `tests/golden/05-org-edge-cases/expected-bundle.json` (which already declares `targets: ["cloud_trail", "activity_log", "audit_log_sink", "org_membership"]`) to include `logs:DeleteLogGroup` and `logs:DeleteRetentionPolicy` in `ProtectAuditLoggingAndOrg` (and recompute exact `byteLen`).
 - Add 2 behavioral vectors to `conformance/protect_audit_logging.json` (`aws-deny-delete-log-group` and `aws-allow-break-glass-delete-log-group`), updating any hardcoded total vector count in `conformance_oracle.rs` / `core_pipeline.rs` if needed — note: leave `conformance_oracle.rs` & `core_pipeline.rs` to parent review if outside `Owns:`!
 
@@ -24,7 +24,7 @@ Wire `AuditTarget::AuditLogSink` into AWS `ProtectAuditLogging` lowering so requ
 ## Verify
 
 ```bash
-cargo test -p polyscript-core --test aws_lowering && make verify
+cargo test -p poly-core --test aws_lowering && make verify
 ```
 
 ## Comments
@@ -34,5 +34,5 @@ cargo test -p polyscript-core --test aws_lowering && make verify
   - Golden 05 `expected-bundle.json` diff: in `aws_scp_r_ab12_slot_0`, both `ProtectAuditLoggingAndOrg` and `ProtectAuditLoggingAndOrgAfterWaiver` gain `logs:DeleteLogGroup` and `logs:DeleteRetentionPolicy` between the `cloudtrail:*` and `organizations:*` actions (canonical sort order). `byteLen` goes from 887 to 989, matching `documentJson.len()`. Nothing else changed.
   - `conformance/protect_audit_logging.json`: added `aws-deny-delete-log-group` (AdminUser → deny) and `aws-allow-break-glass-delete-log-group` (OrgBreakGlassAdmin → allow), after the other AWS vectors. The file now has 17 vectors.
   - `tests/aws_lowering.rs`: added `audit_log_sink_alone_denies_cloudwatch_logs_tampering_with_break_glass`, and changed the AWS vector total from 33 to 35.
-  - Parent follow-up (outside Owns): hardcoded total 62 → 64 in `polyscript-sim/tests/conformance_oracle.rs:28`, `polyscript-core/tests/core_pipeline.rs:798-799` **and `polyscript-cli/tests/cli_e2e.rs:324`** (fails now with left 64 / right 62).
-  - Verified: `cargo test -p polyscript-core --test aws_lowering` (16/16), `cargo clippy -p polyscript-core --all-targets -D warnings`, `cargo check -p polyscript-core --target wasm32-unknown-unknown`, `cargo test -p polyscript-emit-tf -p polyscript-wasm` all pass. `make verify` not run (the vector-count tests above fail until the parent updates them).
+  - Parent follow-up (outside Owns): hardcoded total 62 → 64 in `poly-sim/tests/conformance_oracle.rs:28`, `poly-core/tests/core_pipeline.rs:798-799` **and `poly-cli/tests/cli_e2e.rs:324`** (fails now with left 64 / right 62).
+  - Verified: `cargo test -p poly-core --test aws_lowering` (16/16), `cargo clippy -p poly-core --all-targets -D warnings`, `cargo check -p poly-core --target wasm32-unknown-unknown`, `cargo test -p poly-emit-tf -p poly-wasm` all pass. `make verify` not run (the vector-count tests above fail until the parent updates them).

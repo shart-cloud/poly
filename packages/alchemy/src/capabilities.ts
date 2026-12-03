@@ -2,8 +2,8 @@
  * Adapter capability table (ADR 0006).
  *
  * For each of the 9 `PolicyBundle` governance resource kinds, records whether
- * `@polyscript/alchemy` provisions it through a native Alchemy resource or
- * through a typed Polyscript custom Effect resource handler.
+ * `@poly/alchemy` provisions it through a native Alchemy resource or
+ * through a typed Poly custom Effect resource handler.
  *
  * Verified against the installed `alchemy@2.0.0-beta.87`: its `lib/` ships core
  * engine modules (Resource, Provider, Stack, State, ...) plus Cloudflare-style
@@ -46,7 +46,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "aws.scps",
     cloudObject: "AWS Organizations policy (SERVICE_CONTROL_POLICY)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.AWS.ServiceControlPolicy",
+    alchemyResourceType: "Poly.AWS.ServiceControlPolicy",
     driverService: "AwsGovernanceDriver",
     driverOperation: "createOrUpdateServiceControlPolicy",
     parents: [],
@@ -58,7 +58,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "aws.rcps",
     cloudObject: "AWS Organizations policy (RESOURCE_CONTROL_POLICY)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.AWS.ResourceControlPolicy",
+    alchemyResourceType: "Poly.AWS.ResourceControlPolicy",
     driverService: "AwsGovernanceDriver",
     driverOperation: "createOrUpdateResourceControlPolicy",
     parents: [],
@@ -70,7 +70,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "aws.attachments",
     cloudObject: "AWS Organizations policy attachment (Root / OU / Account target)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.AWS.PolicyAttachment",
+    alchemyResourceType: "Poly.AWS.PolicyAttachment",
     driverService: "AwsGovernanceDriver",
     driverOperation: "createOrUpdatePolicyAttachment",
     parents: ["aws.scp", "aws.rcp"],
@@ -82,7 +82,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "azure.customDefinitions",
     cloudObject: "Microsoft.Authorization/policyDefinitions (management group)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.Azure.PolicyDefinition",
+    alchemyResourceType: "Poly.Azure.PolicyDefinition",
     driverService: "AzureGovernanceDriver",
     driverOperation: "createOrUpdatePolicyDefinition",
     parents: [],
@@ -94,7 +94,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "azure.initiatives",
     cloudObject: "Microsoft.Authorization/policySetDefinitions (management group)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.Azure.PolicySetDefinition",
+    alchemyResourceType: "Poly.Azure.PolicySetDefinition",
     driverService: "AzureGovernanceDriver",
     driverOperation: "createOrUpdatePolicySetDefinition",
     parents: ["azure.customDefinition"],
@@ -106,7 +106,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "azure.assignments",
     cloudObject: "Microsoft.Authorization/policyAssignments",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.Azure.PolicyAssignment",
+    alchemyResourceType: "Poly.Azure.PolicyAssignment",
     driverService: "AzureGovernanceDriver",
     driverOperation: "createOrUpdatePolicyAssignment",
     parents: ["azure.customDefinition", "azure.initiative"],
@@ -118,7 +118,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "azure.exemptions",
     cloudObject: "Microsoft.Authorization/policyExemptions (management group)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.Azure.PolicyExemption",
+    alchemyResourceType: "Poly.Azure.PolicyExemption",
     driverService: "AzureGovernanceDriver",
     driverOperation: "createOrUpdatePolicyExemption",
     parents: ["azure.assignment"],
@@ -130,7 +130,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "gcp.customConstraints",
     cloudObject: "Org Policy API v2 custom constraint (organization)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.GCP.CustomConstraint",
+    alchemyResourceType: "Poly.GCP.CustomConstraint",
     driverService: "GcpGovernanceDriver",
     driverOperation: "createOrUpdateCustomConstraint",
     parents: [],
@@ -142,7 +142,7 @@ export const ALCHEMY_CAPABILITY_TABLE = [
     bundlePath: "gcp.orgPolicies",
     cloudObject: "Org Policy API v2 policy (organization / folder / project)",
     strategy: "custom-effect-resource",
-    alchemyResourceType: "Polyscript.GCP.OrgPolicy",
+    alchemyResourceType: "Poly.GCP.OrgPolicy",
     driverService: "GcpGovernanceDriver",
     driverOperation: "createOrUpdateOrgPolicy",
     parents: ["gcp.customConstraint"],

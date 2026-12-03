@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CompileOutput",
-  "description": "Top-level output returned by `polyscript-core::compile`.",
+  "description": "Top-level output returned by `poly-core::compile`.",
   "type": "object",
   "required": [
     "coverage",

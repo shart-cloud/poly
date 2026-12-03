@@ -1,5 +1,5 @@
 /**
- * Effect v4 governance driver services consumed by `@polyscript/alchemy`.
+ * Effect v4 governance driver services consumed by `@poly/alchemy`.
  *
  * Each driver is a thin, typed `createOrUpdate` / `delete` surface over one
  * cloud's org-governance API. Drivers receive `PolicyBundle` objects verbatim
@@ -146,30 +146,30 @@ export interface GcpGovernanceDriverShape {
 }
 
 export class AwsGovernanceDriver extends Context.Service<AwsGovernanceDriver, AwsGovernanceDriverShape>()(
-  "@polyscript/alchemy/AwsGovernanceDriver",
+  "@poly/alchemy/AwsGovernanceDriver",
 ) {}
 
 export class AzureGovernanceDriver extends Context.Service<
   AzureGovernanceDriver,
   AzureGovernanceDriverShape
->()("@polyscript/alchemy/AzureGovernanceDriver") {}
+>()("@poly/alchemy/AzureGovernanceDriver") {}
 
 export class GcpGovernanceDriver extends Context.Service<GcpGovernanceDriver, GcpGovernanceDriverShape>()(
-  "@polyscript/alchemy/GcpGovernanceDriver",
+  "@poly/alchemy/GcpGovernanceDriver",
 ) {}
 
-/** All three driver services required by `PolyscriptGuardrails`. */
-export type PolyscriptGovernanceDrivers = AwsGovernanceDriver | AzureGovernanceDriver | GcpGovernanceDriver;
+/** All three driver services required by `PolyGuardrails`. */
+export type PolyGovernanceDrivers = AwsGovernanceDriver | AzureGovernanceDriver | GcpGovernanceDriver;
 
 /** A `Layer` providing every governance driver. */
-export type PolyscriptGovernanceLayer<E = never, R = never> = Layer.Layer<PolyscriptGovernanceDrivers, E, R>;
+export type PolyGovernanceLayer<E = never, R = never> = Layer.Layer<PolyGovernanceDrivers, E, R>;
 
-/** Combine three driver implementations into one `PolyscriptGovernanceLayer`. */
-export const PolyscriptGovernanceLayer = (drivers: {
+/** Combine three driver implementations into one `PolyGovernanceLayer`. */
+export const PolyGovernanceLayer = (drivers: {
   readonly aws: AwsGovernanceDriverShape;
   readonly azure: AzureGovernanceDriverShape;
   readonly gcp: GcpGovernanceDriverShape;
-}): PolyscriptGovernanceLayer =>
+}): PolyGovernanceLayer =>
   Layer.mergeAll(
     Layer.succeed(AwsGovernanceDriver, drivers.aws),
     Layer.succeed(AzureGovernanceDriver, drivers.azure),
@@ -207,7 +207,7 @@ export interface RecordingGovernanceOptions {
 }
 
 export interface RecordingGovernance {
-  readonly layer: PolyscriptGovernanceLayer;
+  readonly layer: PolyGovernanceLayer;
   /** Successful driver calls, in order. */
   readonly operations: () => ReadonlyArray<RecordedOperation>;
 }
@@ -287,7 +287,7 @@ export const makeRecordingGovernanceLayer = (options: RecordingGovernanceOptions
       return Effect.void;
     });
 
-  const layer = PolyscriptGovernanceLayer({
+  const layer = PolyGovernanceLayer({
     aws: {
       createOrUpdateServiceControlPolicy: upsert("aws.scp"),
       createOrUpdateResourceControlPolicy: upsert("aws.rcp"),

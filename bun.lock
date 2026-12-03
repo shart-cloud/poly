@@ -3,14 +3,14 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "polyscript",
+      "name": "poly",
       "devDependencies": {
         "@types/bun": "^1.2.0",
         "typescript": "^5.8.0",
       },
     },
     "packages/alchemy": {
-      "name": "@polyscript/alchemy",
+      "name": "@poly/alchemy",
       "version": "0.1.0",
       "dependencies": {
         "alchemy": "2.0.0-beta.87",
@@ -18,11 +18,15 @@
       },
     },
     "packages/dsl": {
-      "name": "@polyscript/dsl",
+      "name": "@poly/dsl",
+      "version": "0.1.0",
+    },
+    "packages/playground": {
+      "name": "@poly/playground",
       "version": "0.1.0",
     },
     "packages/pulumi": {
-      "name": "@polyscript/pulumi",
+      "name": "@poly/pulumi",
       "version": "0.1.0",
       "dependencies": {
         "@pulumi/aws": "^7.55.0",
@@ -83,11 +87,13 @@
 
     "@oxc-project/types": ["@oxc-project/types@0.156.0", "", {}, "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="],
 
-    "@polyscript/alchemy": ["@polyscript/alchemy@workspace:packages/alchemy"],
+    "@poly/alchemy": ["@poly/alchemy@workspace:packages/alchemy"],
 
-    "@polyscript/dsl": ["@polyscript/dsl@workspace:packages/dsl"],
+    "@poly/dsl": ["@poly/dsl@workspace:packages/dsl"],
 
-    "@polyscript/pulumi": ["@polyscript/pulumi@workspace:packages/pulumi"],
+    "@poly/playground": ["@poly/playground@workspace:packages/playground"],
+
+    "@poly/pulumi": ["@poly/pulumi@workspace:packages/pulumi"],
 
     "@protobufjs/aspromise": ["@protobufjs/aspromise@1.1.2", "", {}, "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ=="],
 

@@ -432,40 +432,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
-name = "polyscript-cli"
+name = "poly-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "polyscript-core",
- "polyscript-emit-tf",
- "polyscript-ir",
- "polyscript-schemas",
- "polyscript-sim",
+ "poly-core",
+ "poly-emit-tf",
+ "poly-ir",
+ "poly-schemas",
+ "poly-sim",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "polyscript-core"
+name = "poly-core"
 version = "0.1.0"
 dependencies = [
- "polyscript-ir",
- "polyscript-sim",
+ "poly-ir",
+ "poly-sim",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "polyscript-emit-tf"
+name = "poly-emit-tf"
 version = "0.1.0"
 dependencies = [
- "polyscript-ir",
+ "poly-ir",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "polyscript-ir"
+name = "poly-ir"
 version = "0.1.0"
 dependencies = [
  "schemars",
@@ -474,11 +474,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "polyscript-schemas"
+name = "poly-schemas"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "polyscript-ir",
+ "poly-ir",
  "serde",
  "serde_json",
  "sha2",
@@ -487,22 +487,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "polyscript-sim"
+name = "poly-sim"
 version = "0.1.0"
 dependencies = [
- "polyscript-ir",
+ "poly-ir",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "polyscript-wasm"
+name = "poly-wasm"
 version = "0.1.0"
 dependencies = [
- "polyscript-core",
- "polyscript-emit-tf",
- "polyscript-ir",
- "polyscript-sim",
+ "poly-core",
+ "poly-emit-tf",
+ "poly-ir",
+ "poly-sim",
  "serde",
  "serde_json",
  "wasm-bindgen",

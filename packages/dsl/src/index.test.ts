@@ -212,7 +212,7 @@ const POLICY_SPEC_SCHEMA = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8")) as J
 // Test suite
 // ---------------------------------------------------------------------------
 
-describe("@polyscript/dsl", () => {
+describe("@poly/dsl", () => {
   it("builds a strongly-typed OrgHandle with flat and nested target declarations", () => {
     const org = defineOrg({
       breakGlass: {

@@ -231,7 +231,7 @@ export const planGcp = (gcp: GcpBundle): Effect.Effect<GuardrailPlan, PolicyBund
   });
 
 /** Full plan for a bundle, AWS → Azure → GCP, validated as one graph. */
-export const planPolyscriptGuardrails = (
+export const planPolyGuardrails = (
   bundle: PolicyBundle,
 ): Effect.Effect<GuardrailPlan, PolicyBundleIntegrityError> =>
   Effect.gen(function* () {
@@ -360,10 +360,10 @@ const anyDispatch: Dispatch<AwsGovernanceDriver | AzureGovernanceDriver | GcpGov
  * order. The whole bundle is validated before the first driver call, so an
  * integrity failure never leaves a partially provisioned org.
  */
-export const PolyscriptGuardrails = (
+export const PolyGuardrails = (
   bundle: PolicyBundle,
 ): Effect.Effect<
   ProvisionedGuardrails,
   GuardrailsError,
   AwsGovernanceDriver | AzureGovernanceDriver | GcpGovernanceDriver
-> => Effect.flatMap(planPolyscriptGuardrails(bundle), (plan) => provisionPlan(plan, anyDispatch));
+> => Effect.flatMap(planPolyGuardrails(bundle), (plan) => provisionPlan(plan, anyDispatch));
