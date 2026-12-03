@@ -950,12 +950,12 @@ fn v0_2_valid_parameters_pass_structural_validation() {
             block_storage_shared_keys: false,
         },
         ControlIntent::RestrictServices {
-            denied_services: vec!["rds".to_owned()],
+            denied_services: vec!["relational_database".to_owned()],
             allowed_services: vec![],
         },
         ControlIntent::RestrictServices {
             denied_services: vec![],
-            allowed_services: vec!["s3".to_owned()],
+            allowed_services: vec!["object_storage".to_owned()],
         },
         perimeter(&["o-org1234567"], &["C03abc123"]),
     ];
@@ -976,12 +976,15 @@ fn v0_2_capability_matrix_classifies_every_cloud() {
     use Fidelity::{PreventiveFull as Full, PreventivePartial as Partial, Unsupported};
 
     let obj = tls(vec![TlsService::ObjectStorage], None);
+    let obj_db = tls(vec![TlsService::ObjectStorage, TlsService::Database], None);
     let db = tls(vec![TlsService::Database], None);
     let api = tls(vec![TlsService::Api], None);
     assert_eq!(intent_fidelity(&obj, Cloud::Aws).0, Full);
     assert_eq!(intent_fidelity(&db, Cloud::Aws).0, Partial);
     assert_eq!(intent_fidelity(&obj, Cloud::Azure).0, Full);
-    assert_eq!(intent_fidelity(&api, Cloud::Azure).0, Partial);
+    assert_eq!(intent_fidelity(&obj_db, Cloud::Azure).0, Partial);
+    assert_eq!(intent_fidelity(&db, Cloud::Azure).0, Unsupported);
+    assert_eq!(intent_fidelity(&api, Cloud::Azure).0, Unsupported);
     assert_eq!(intent_fidelity(&db, Cloud::Gcp).0, Partial);
     assert_eq!(intent_fidelity(&obj, Cloud::Gcp).0, Unsupported);
     assert_eq!(intent_fidelity(&api, Cloud::Gcp).0, Unsupported);
@@ -1049,4 +1052,99 @@ fn v0_2_capability_matrix_classifies_every_cloud() {
             );
         }
     }
+}
+
+#[test]
+fn compiled_v0_2_controls_pass_all_55_multi_cloud_conformance_vectors() {
+    let pack = fixture_schema_pack();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let spec_raw = match std::fs::read_to_string(root.join("tests/v02-controls/spec-all-five.json"))
+    {
+        Ok(s) => s,
+        Err(e) => panic!("failed reading v02-controls spec: {e}"),
+    };
+    let full_spec: PolicySpec = match serde_json::from_str(&spec_raw) {
+        Ok(s) => s,
+        Err(e) => panic!("failed parsing v02-controls spec: {e}"),
+    };
+
+    // 1. All 5 controls compile together cleanly against live SchemaPack (0 errors, 0 drift).
+    let combined = compile(
+        &full_spec,
+        &pack,
+        &Lockfile::default(),
+        NOW,
+        &CompileOptions::default(),
+    );
+    let combined_errors: Vec<_> = combined
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        combined_errors.is_empty(),
+        "combined v0.2 spec must compile without errors: {combined_errors:#?}"
+    );
+    assert!(
+        combined.bundle.is_some(),
+        "combined v0.2 spec must emit a PolicyBundle"
+    );
+
+    // 2. Each of the 5 controls compiled individually passes 100% of its multi-cloud conformance suite.
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    for policy in &full_spec.policies {
+        let slug = match &policy.intent {
+            Some(intent) => intent.slug(),
+            None => panic!("v0.2 fixture policy `{}` missing intent", policy.id),
+        };
+        let single_spec = PolicySpec {
+            schema_version: full_spec.schema_version.clone(),
+            org: full_spec.org.clone(),
+            policies: vec![policy.clone()],
+        };
+        let out = compile(
+            &single_spec,
+            &pack,
+            &Lockfile::default(),
+            NOW,
+            &CompileOptions::default(),
+        );
+        let errors: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "v0.2 control `{slug}` compiled with errors: {errors:#?}"
+        );
+        let Some(bundle) = out.bundle else {
+            panic!("v0.2 control `{slug}` emitted no bundle");
+        };
+
+        let suite_path = root.join(format!("conformance/{slug}.json"));
+        let suite_raw = match std::fs::read_to_string(&suite_path) {
+            Ok(s) => s,
+            Err(e) => panic!("failed reading {}: {e}", suite_path.display()),
+        };
+        let suite: ConformanceSuite = match serde_json::from_str(&suite_raw) {
+            Ok(s) => s,
+            Err(e) => panic!("failed parsing {}: {e}", suite_path.display()),
+        };
+
+        for vector in &suite.vectors {
+            total += 1;
+            let res = polyscript_sim::evaluate_vector(&bundle, vector);
+            assert!(
+                res.passed,
+                "v0.2 conformance vector `{slug}/{}` FAILED: expected {:?}, got {:?}, unsimulated={:?}, trace={:#?}",
+                vector.id, res.expected, res.decision, res.unsimulated, res.trace
+            );
+            passed += 1;
+        }
+    }
+
+    assert_eq!(total, 55, "expected 55 multi-cloud v0.2 conformance vectors");
+    assert_eq!(passed, total);
 }

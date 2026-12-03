@@ -100,11 +100,18 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
         (ControlIntent::RequireTlsInTransit { services, .. }, Cloud::Azure) => {
             if object_storage_only(services) {
                 (Fidelity::PreventiveFull, None)
-            } else {
+            } else if services.contains(&TlsService::ObjectStorage) {
                 (
                     Fidelity::PreventivePartial,
                     Some(
                         "Azure Policy denies Storage Accounts without HTTPS-only / minimum TLS; database and generic API TLS settings are not yet covered by verified aliases.",
+                    ),
+                )
+            } else {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "Azure verified TLS aliases cover `object_storage` (`Microsoft.Storage/storageAccounts`) only; database and generic API TLS settings are not yet covered.",
                     ),
                 )
             }

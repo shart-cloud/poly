@@ -30,6 +30,7 @@ SPECS=(
   tests/golden/03-require-tags-on-create/spec.json
   tests/golden/04-require-cmk-encryption/spec.json
   tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json
+  tests/v02-controls/spec-all-five.json
 )
 
 if ! command -v "$TOFU" >/dev/null 2>&1; then

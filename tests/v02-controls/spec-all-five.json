@@ -1,0 +1,181 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "awsOrgId": "o-org1234567",
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [],
+      "gcpPrincipals": []
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [{ "kind": "root", "id": "r-ab12" }],
+          "azure": [{ "kind": "management_group", "id": "mg-root" }],
+          "gcp": [{ "kind": "organization", "id": "organizations/123456789" }]
+        }
+      },
+      "prod": {
+        "parent": "root",
+        "targets": {
+          "aws": [{ "kind": "ou", "id": "ou-ab12-prod0001" }],
+          "azure": [{ "kind": "management_group", "id": "mg-prod" }],
+          "gcp": [{ "kind": "folder", "id": "folders/987654321" }]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [{ "kind": "ou", "id": "ou-ab12-sand0002" }],
+          "azure": [{ "kind": "management_group", "id": "mg-sandbox" }],
+          "gcp": [{ "kind": "folder", "id": "folders/555666777" }]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "v02-require-tls-in-transit",
+      "description": "Require TLS >= 1.2 in transit across object storage and databases.",
+      "metadata": {
+        "frameworks": ["FINOS-CCC", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.2" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "require_tls_in_transit",
+        "services": ["object_storage", "database"],
+        "minTlsVersion": "1.2",
+        "enforceRcp": true
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "waive-sandbox-tls",
+          "scope": "sandbox",
+          "owner": "platform-security",
+          "reason": "Legacy sandbox demo site migration",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "v02-block-public-network",
+      "description": "Block public network exposure across VMs, databases, and IGWs.",
+      "metadata": {
+        "frameworks": ["FINOS-CCC", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.2" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "block_public_network",
+        "targets": ["compute_vm", "database", "internet_gateway"]
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "waive-sandbox-net",
+          "scope": "sandbox",
+          "owner": "platform-security",
+          "reason": "Temporary sandbox egress lab",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "v02-restrict-static-creds",
+      "description": "Block root usage, long-lived keys, and storage shared keys.",
+      "metadata": {
+        "frameworks": ["FINOS-CCC", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.2" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_static_credentials",
+        "blockRootUsage": true,
+        "blockLongLivedKeys": true,
+        "blockStorageSharedKeys": true
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "waive-sandbox-creds",
+          "scope": "sandbox",
+          "owner": "platform-security",
+          "reason": "Temporary sandbox migration key",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "v02-restrict-services",
+      "description": "Deny unapproved relational database services across clouds.",
+      "metadata": {
+        "frameworks": ["FINOS-CCC"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.2" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "restrict_services",
+        "deniedServices": ["relational_database"],
+        "allowedServices": []
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "waive-sandbox-svc",
+          "scope": "sandbox",
+          "owner": "platform-security",
+          "reason": "Sandbox DB prototyping",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "v02-enforce-data-perimeter",
+      "description": "Enforce organization identity and storage network data perimeter.",
+      "metadata": {
+        "frameworks": ["FINOS-CCC"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.2" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "enforce_data_perimeter",
+        "allowedOrgIds": ["o-org1234567"],
+        "allowedDomains": ["C03abc123"],
+        "services": [],
+        "requireSecureTransport": true
+      },
+      "escapeHatches": {},
+      "waivers": []
+    }
+  ]
+}

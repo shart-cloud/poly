@@ -1,6 +1,6 @@
 # PRD: Polyscript v0.2 Track 2 — Five New Preventive Controls
 
-Status: **In progress** (Wave 2A done: contracts, live schemas, DSL, capability matrix, conformance vectors)
+Status: **Done** (all 5 controls lowered across AWS, Azure, and GCP; 119/119 conformance vectors passing across all 10 controls; 17/17 Terraform roots passing offline `tofu validate` with 0 errors and 0 warnings)
 Milestone: `v0.2-controls`
 
 ## Goal
