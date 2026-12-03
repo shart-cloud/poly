@@ -1,0 +1,218 @@
+# Release pipeline (ticket v0.3-03).
+# A `v*` tag (or a manual dispatch naming an existing tag) re-runs `make verify`, builds the
+# `poly` CLI for Linux x86_64 + macOS arm64 and the static WASM playground, then publishes a
+# GitHub Release with every tarball plus SHA256SUMS.txt. Nothing is published unless verify passes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and release, e.g. v0.3.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+jobs:
+  verify:
+    name: make verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Install Rust stable (clippy, rustfmt, wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: verify
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile
+
+      - name: make verify
+        run: make verify
+
+  build-cli:
+    name: poly CLI (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: poly-linux-x86_64
+          - target: aarch64-apple-darwin
+            os: macos-14
+            asset: poly-darwin-aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: cargo build --release -p poly-cli --bin poly
+        run: cargo build --release --locked -p poly-cli --bin poly --target ${{ matrix.target }}
+
+      - name: Package ${{ matrix.asset }}.tar.gz
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="dist/${ASSET}"
+          mkdir -p "${stage}/schemas/snapshots"
+          cp "target/${TARGET}/release/poly" "${stage}/poly"
+          cp LICENSE README.md "${stage}/"
+          # The CLI resolves its default SchemaPack relative to the binary's directory.
+          cp schemas/snapshots/schema-pack.v1.json schemas/snapshots/schemas.lock.json "${stage}/schemas/snapshots/"
+          "${stage}/poly" --help >/dev/null
+          tar -C dist -czf "dist/${ASSET}.tar.gz" "${ASSET}"
+          tar -tzf "dist/${ASSET}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-playground:
+    name: static WASM playground
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Install Rust stable (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: playground
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile
+
+      - name: make wasm-build && make playground-export
+        run: make wasm-build && make playground-export OUT=dist/poly-playground
+
+      - name: Package poly-playground-static.tar.gz
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/poly-playground/
+          tar -C dist -czf dist/poly-playground-static.tar.gz poly-playground
+          tar -tzf dist/poly-playground-static.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poly-playground-static
+          path: dist/poly-playground-static.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: publish GitHub Release
+    needs: [build-cli, build-playground]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release
+        run: |
+          set -euo pipefail
+          ls -la
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: gh release create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prerelease=()
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "${RELEASE_TAG}" \
+            --verify-tag \
+            --title "Poly ${RELEASE_TAG}" \
+            --generate-notes \
+            "${prerelease[@]}" \
+            release/*.tar.gz release/SHA256SUMS.txt

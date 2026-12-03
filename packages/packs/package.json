@@ -1,11 +1,36 @@
 {
   "name": "@poly/packs",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.3.0",
+  "description": "Composable preventive baselines for Poly: FINOS Common Cloud Controls (CCC) and CIS Cloud Foundations packs built on @poly/dsl.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "poly",
+    "policy-as-code",
+    "guardrails",
+    "finos",
+    "ccc",
+    "cis-benchmark",
+    "compliance",
+    "baseline",
+    "aws",
+    "azure",
+    "gcp"
+  ],
+  "homepage": "https://github.com/shart-cloud/poly#readme",
+  "bugs": "https://github.com/shart-cloud/poly/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shart-cloud/poly.git",
+    "directory": "packages/packs"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
+  "files": [
+    "src",
+    "README.md"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json"

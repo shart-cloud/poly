@@ -1,11 +1,36 @@
 {
   "name": "@poly/dsl",
-  "version": "0.1.0",
+  "version": "0.3.0",
+  "description": "Strongly-typed fluent TypeScript DSL for Poly cloud-agnostic preventive guardrails: org scopes, 10 controls, waivers, and escape hatches emitting policy-spec.v1 JSON.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "poly",
+    "policy-as-code",
+    "guardrails",
+    "preventive-controls",
+    "aws-scp",
+    "azure-policy",
+    "gcp-org-policy",
+    "cloud-governance",
+    "dsl",
+    "typescript"
+  ],
+  "homepage": "https://github.com/shart-cloud/poly#readme",
+  "bugs": "https://github.com/shart-cloud/poly/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shart-cloud/poly.git",
+    "directory": "packages/dsl"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./eval": "./src/eval.ts"
   },
+  "files": [
+    "src",
+    "README.md"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json"

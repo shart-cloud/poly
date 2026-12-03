@@ -1,8 +1,14 @@
 # Poly
 
+[![CI](https://github.com/shart-cloud/poly/actions/workflows/ci.yml/badge.svg)](https://github.com/shart-cloud/poly/actions/workflows/ci.yml)
+[![Playground](https://img.shields.io/badge/playground-shart.cloud%2Fpoly-0ea5e9)](https://shart.cloud/poly)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 **Cloud-agnostic preventive policy compiler for AWS, Azure, and GCP.**
 
 Write organizational guardrails once in strongly-typed TypeScript (`@poly/dsl` & `@poly/packs`), compile them deterministically through a pure Sans-IO Rust + WebAssembly core against live-fetched upstream cloud schemas, simulate behavioral conformance offline, and emit native IaC for **Terraform/OpenTofu**, **Pulumi**, or **Alchemy.run**.
+
+> **Live playground:** Try all 10 controls, `@poly/packs` FINOS CCC baseline, Terraform emission, and 119 live-simulated vectors right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
 
 ```text
 @poly/dsl + @poly/packs (TypeScript)
@@ -78,14 +84,21 @@ const baseline = withScopeWaiver(
 export default definePolicySet({ org, policies: baseline.policies });
 ```
 
-Compile, simulate, and emit Terraform via the `poly` CLI:
+Compile, simulate, diff, check, and emit Terraform via the `poly` CLI (prebuilt Linux x86_64 and macOS arm64 binaries are attached to each [GitHub Release](https://github.com/shart-cloud/poly/releases); `cargo run -p poly-cli --` works from source):
 
 ```bash
 # Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON
-cargo run -p poly-cli -- compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist
+poly compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist
 
 # Run offline behavioral conformance vectors against a compiled bundle
-cargo run -p poly-cli -- simulate --bundle ./dist/policy-bundle.v1.json --suite conformance/block_public_storage.json
+poly simulate --bundle ./dist/policy-bundle.v1.json --suite conformance/block_public_storage.json
+
+# Semantic PolicyBundle diff (SCP/RCP statements + byte budgets, Azure Initiatives, GCP org policies)
+# plus behavioral ALLOW <-> DENY flips across the conformance suites (text | markdown | json)
+poly diff old/policy-bundle.v1.json new/policy-bundle.v1.json --suite conformance --format markdown
+
+# Day-2 health check: waivers expiring within 30 days + AWS SCP/RCP byte-budget headroom (--strict to fail CI)
+poly check policies.ts --now 2026-12-02T00:00:00Z --warn-expiring-days 30
 
 # Launch the interactive browser WASM playground (12 presets, 119 live conformance vectors)
 make playground
@@ -101,7 +114,7 @@ make playground
 | `crates/poly-sim` | Pure Sans-IO offline AWS IAM/SCP/RCP, Azure Policy, GCP Org Policy, and CEL conformance simulator |
 | `crates/poly-emit-tf` | Deterministic Terraform / OpenTofu JSON (`*.tf.json`) emitter consuming `PolicyBundle` only |
 | `crates/poly-wasm` | `wasm-bindgen` browser bridge for `@poly/playground` |
-| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `coverage`, `schemas fetch`) + executable architecture guardrails |
+| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `coverage`, `schemas fetch`) + executable architecture guardrails |
 | `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>` and call-site `sourceSpan` |
 | `packages/packs` | `@poly/packs` — composable FINOS CCC & CIS Cloud Foundations preventive baselines |
 | `packages/pulumi` | `@poly/pulumi` — Pulumi `PolyGuardrails` `ComponentResource` adapter |
@@ -119,3 +132,7 @@ make codegen         # Regenerate JSON Schemas & TypeScript IR types from poly-i
 ```
 
 See [SPEC.md](SPEC.md), [CONTEXT.md](CONTEXT.md), and [docs/adr/](docs/adr/) for full architecture and design decisions.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -1,10 +1,34 @@
 {
   "name": "@poly/pulumi",
-  "version": "0.1.0",
+  "version": "0.3.0",
+  "description": "Pulumi ComponentResource adapter that deploys a compiled Poly policy-bundle.v1.json as AWS SCPs/RCPs, Azure Policy, and GCP Org Policy.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "poly",
+    "pulumi",
+    "policy-as-code",
+    "guardrails",
+    "aws-scp",
+    "azure-policy",
+    "gcp-org-policy",
+    "cloud-governance",
+    "iac"
+  ],
+  "homepage": "https://github.com/shart-cloud/poly#readme",
+  "bugs": "https://github.com/shart-cloud/poly/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shart-cloud/poly.git",
+    "directory": "packages/pulumi"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
+  "files": [
+    "src",
+    "README.md"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test"
