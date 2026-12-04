@@ -21,6 +21,9 @@ export const CONFORMANCE_SUITES = Object.freeze([
   "restrict_static_credentials.json",
   "restrict_services.json",
   "enforce_data_perimeter.json",
+  "protect_kms_keys.json",
+  "require_imdsv2.json",
+  "harden_compute_runtime.json",
 ] as const);
 
 export interface Preset {
@@ -555,6 +558,129 @@ export default definePolicySet({
 });
 `;
 
+const PROTECT_KMS_KEYS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.7 — Prevent cryptographic key destruction / ransomware wipeout across all 3 clouds:
+// AWS KMS SCP (ScheduleKeyDeletion, DisableKey, DisableKeyRotation, PutKeyPolicy),
+// Azure Key Vault soft-delete + purge-protection Deny, GCP cloudkms.disableBeforeDestroy.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("protect-kms-keys")
+      .description("Prevent disabling, scheduling deletion of, or weakening cryptographic keys")
+      .metadata({
+        frameworks: ["SOC2-CC6.7", "PCI-DSS-3.6", "NIST-800-53-SC-12"],
+        owner: "cloud-sec@example.com",
+      })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .prevent(controls.protectKmsKeys({ protectKeyPolicy: true }))
+      .exempt(org.scopes.sandbox, {
+        id: "wv-sandbox-kms",
+        owner: "platform-sec@example.com",
+        reason: "Sandbox key lifecycle testing window",
+        until: "2027-06-01T00:00:00Z",
+      }),
+  ],
+});
+`;
+
+const REQUIRE_IMDSV2 = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.7 — Require IMDSv2 token-authenticated metadata on EC2 (blocks SSRF credential theft).
+// Honestly skipped on Azure (Metadata: true header) and GCP (Metadata-Flavor: Google) per ADR 0004.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("require-imdsv2")
+      .description("Require IMDSv2 with hop limit <= 2 on all EC2 instances")
+      .metadata({
+        frameworks: ["SOC2-CC6.1", "PCI-DSS-2.2", "NIST-800-53-CM-7"],
+        owner: "cloud-sec@example.com",
+      })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .onUnsupported("skip")
+      .prevent(controls.requireImdsv2({ maxHopLimit: 2 }))
+      .exempt(org.scopes.sandbox, {
+        id: "wv-sandbox-imds",
+        owner: "platform-sec@example.com",
+        reason: "Sandbox legacy AMI migration window",
+        until: "2027-06-01T00:00:00Z",
+      }),
+  ],
+});
+`;
+
+const HARDEN_COMPUTE_RUNTIME = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+${orgBlock({ sandbox: true })}
+
+// v0.7 — Harden compute runtime defaults across AWS, Azure, and GCP:
+// block default VPCs, block public disk/snapshot exports, and require Shielded VMs.
+export default definePolicySet({
+  org,
+  policies: [
+    policy("harden-compute-runtime")
+      .description("Harden compute defaults: no default VPCs, no public disk/snapshot exports, Shielded VMs")
+      .metadata({
+        frameworks: ["SOC2-CC6.6", "PCI-DSS-1.3", "NIST-800-53-CM-7"],
+        owner: "cloud-sec@example.com",
+      })
+      .in(org.scopes.root)
+      .clouds("aws", "azure", "gcp")
+      .onPartial("allow_with_warning")
+      .prevent(
+        controls.hardenComputeRuntime({
+          blockDefaultVpc: true,
+          blockPublicSnapshots: true,
+          requireShieldedVm: true,
+        }),
+      )
+      .exempt(org.scopes.sandbox, {
+        id: "wv-sandbox-compute",
+        owner: "platform-sec@example.com",
+        reason: "Sandbox compute testing window",
+        until: "2027-06-01T00:00:00Z",
+      }),
+  ],
+});
+`;
+
+const SOC2_AND_V07_CONTROLS = `import { defineOrg, definePolicySet } from "@poly/dsl";
+import { soc2Baseline, withScopeWaiver } from "@poly/packs";
+
+${orgBlock({ sandbox: true })}
+
+// Preset 17 — SOC 2 Type II baseline (@poly/packs) including the v0.7 controls:
+// protect_kms_keys, require_imdsv2, and harden_compute_runtime. Toggle --balance
+// in the toolbar to distribute AWS SCP headroom evenly across slots.
+const soc2 = withScopeWaiver(
+  soc2Baseline({
+    scope: org.scopes.root,
+    regions: ["us-east-1", "us-west-2", "eu-west-1"],
+    allowedDomains: ["C03abc123"],
+    maxImdsHopLimit: 2,
+  }),
+  org.scopes.sandbox,
+  {
+    id: "wv-sandbox-soc2",
+    owner: "platform-sec@example.com",
+    reason: "Sandbox experimentation window",
+    until: "2027-06-01T00:00:00Z",
+  },
+);
+
+export default definePolicySet({
+  org,
+  policies: soc2.policies,
+});
+`;
+
 export const PRESETS: readonly Preset[] = Object.freeze([
   {
     id: "01-restrict-regions",
@@ -673,6 +799,46 @@ export const PRESETS: readonly Preset[] = Object.freeze([
     conformance: null,
     golden: null,
     source: SUBSCRIPTIONS_AND_BREAKGLASS,
+  },
+  {
+    id: "14-protect-kms-keys",
+    title: "14 · Protect KMS keys",
+    summary:
+      "AWS KMS key-destruction SCP, Azure Key Vault deletion-protection Deny, GCP cloudkms.disableBeforeDestroy",
+    fileName: "policies/14-protect-kms-keys.ts",
+    conformance: "protect_kms_keys.json",
+    golden: null,
+    source: PROTECT_KMS_KEYS,
+  },
+  {
+    id: "15-require-imdsv2",
+    title: "15 · Require IMDSv2",
+    summary:
+      "AWS EC2 IMDSv2 + hop-limit SCP (honestly skipped on Azure/GCP per ADR 0004)",
+    fileName: "policies/15-require-imdsv2.ts",
+    conformance: "require_imdsv2.json",
+    golden: null,
+    source: REQUIRE_IMDSV2,
+  },
+  {
+    id: "16-harden-compute-runtime",
+    title: "16 · Harden compute runtime",
+    summary:
+      "AWS default-VPC/EBS-defaults SCP, Azure disk public-access Deny, GCP skipDefaultNetwork + Shielded VM",
+    fileName: "policies/16-harden-compute-runtime.ts",
+    conformance: "harden_compute_runtime.json",
+    golden: null,
+    source: HARDEN_COMPUTE_RUNTIME,
+  },
+  {
+    id: "17-soc2-and-v07-controls",
+    title: "17 · SOC 2 Type II baseline (@poly/packs)",
+    summary:
+      "soc2Baseline(...) with protect_kms_keys, require_imdsv2, and harden_compute_runtime (toggle --balance!)",
+    fileName: "policies/17-soc2-and-v07-controls.ts",
+    conformance: null,
+    golden: null,
+    source: SOC2_AND_V07_CONTROLS,
   },
 ]);
 

@@ -13,10 +13,10 @@ import type { ConformanceSuite } from "./types.ts";
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const REFERENCE_CLOCK = "2026-12-02T00:00:00Z";
 const AFTER_WAIVER_CLOCK = "2027-06-02T00:00:00Z";
-/** Every preset paired with a conformance suite: Golden 5 (01–05) + v0.2 controls (07–11). */
+/** Every preset paired with a conformance suite: Golden 5 (01–05) + v0.2 (07–11) + v0.7 (14–16). */
 const CONTROL_PRESETS = PRESETS.filter((p) => p.conformance !== null);
 const V02_PRESETS = PRESETS.filter((p) => /^(07|08|09|10|11)-/.test(p.id));
-const TOTAL_CONFORMANCE_VECTORS = 126;
+const TOTAL_CONFORMANCE_VECTORS = 182;
 
 function repoText(rel: string): string {
   return readFileSync(path.join(REPO_ROOT, rel), "utf8");
@@ -169,7 +169,7 @@ function lineOf(source: string, needle: string): number {
 // ---------------------------------------------------------------------------------------------
 
 describe("presets", () => {
-  it("ships thirteen presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
+  it("ships seventeen presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
       "01-restrict-regions",
       "02-block-public-storage",
@@ -184,6 +184,10 @@ describe("presets", () => {
       "11-enforce-data-perimeter",
       "12-finos-ccc-baseline",
       "13-v04-subscriptions-and-breakglass",
+      "14-protect-kms-keys",
+      "15-require-imdsv2",
+      "16-harden-compute-runtime",
+      "17-soc2-and-v07-controls",
     ]);
     expect(new Set(PRESETS.map((p) => p.fileName)).size).toBe(PRESETS.length);
     for (const p of PRESETS.slice(0, 5)) {
@@ -197,7 +201,7 @@ describe("presets", () => {
     expect(preset("03-require-tags").source).toMatch(/flip "skip" to "error"/);
   });
 
-  it("pairs all ten controls with a distinct conformance suite, and the UI loads every suite on disk", () => {
+  it("pairs all thirteen controls with a distinct conformance suite, and the UI loads every suite on disk", () => {
     expect(CONTROL_PRESETS.map((p) => p.id)).toEqual([
       "01-restrict-regions",
       "02-block-public-storage",
@@ -209,9 +213,12 @@ describe("presets", () => {
       "09-restrict-static-credentials",
       "10-restrict-services",
       "11-enforce-data-perimeter",
+      "14-protect-kms-keys",
+      "15-require-imdsv2",
+      "16-harden-compute-runtime",
     ]);
     const paired = CONTROL_PRESETS.map((p) => p.conformance ?? "");
-    expect(new Set(paired).size).toBe(10);
+    expect(new Set(paired).size).toBe(13);
     const onDisk = readdirSync(path.join(REPO_ROOT, "conformance")).filter((f) => f.endsWith(".json")).sort();
     const loaded: string[] = [...CONFORMANCE_SUITES].sort();
     expect(loaded).toEqual(onDisk);

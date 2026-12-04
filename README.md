@@ -8,7 +8,7 @@
 
 Write organizational guardrails once in strongly-typed TypeScript (`@poly/dsl` & `@poly/packs`), compile them deterministically through a pure Sans-IO Rust + WebAssembly core against live-fetched upstream cloud schemas, simulate behavioral conformance offline, and emit native IaC for **Terraform/OpenTofu**, **Pulumi**, or **Alchemy.run**.
 
-> **Live playground:** Try all 10 controls, `@poly/packs` FINOS CCC baseline, Terraform emission, balanced SCP packing, and 126 live-simulated vectors across 13 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
+> **Live playground:** Try all 13 controls, `@poly/packs` baselines (`startup`, `soc2`, `pciDss`, `hipaa`, `nist80053`, `cis`, `finosCcc`), Terraform emission, balanced SCP packing, and 182 live-simulated vectors across 17 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
 
 ```text
 @poly/dsl + @poly/packs (TypeScript)
@@ -31,20 +31,23 @@ poly-core (Sans-IO Rust / WASM) ◄── live upstream SchemaPack (AWS SAR, Azu
 - **Sticky (or Balanced) AWS SCP Packing & Azure Initiatives:** Automatically coalesces AWS SCP statements into deterministic `<= 5,120`-byte slots pinned in `policy.lock.json` (`poly compile --balance` / `poly check --balance` spread dense baselines least-loaded-first for even headroom), bundles co-scoped Azure policies into Initiatives assigned at `management_group` or `subscription` scope (member-level `policyDefinitionReferenceIds` exemptions), and enforces GCP hierarchy region-widening & constraint conflict merging.
 - **Pure Sans-IO Core + Browser Playground ([ADR 0001](docs/adr/0001-sans-io-rust-wasm-core.md)):** The exact same Rust compiler and simulator run natively in the `poly` CLI and in-browser via `poly-wasm` (`@poly/playground`).
 
-## Preventive Control Catalog (10 Controls)
+## Preventive Control Catalog (13 Controls)
 
 | Control | AWS (`poly-core`) | Azure (`poly-core`) | GCP (`poly-core`) |
 |---|---|---|---|
 | `restrict_regions` | SCP `aws:RequestedRegion` (global service carveout) | Built-in `Allowed locations` | Managed `gcp.resourceLocations` (hierarchy clamping) |
-| `block_public_storage` | SCP S3 Block Public Access + optional org-perimeter RCP | Built-in `Storage accounts should disable public network access` | Managed `storage.publicAccessPrevention` |
-| `require_tags_on_create` | SCP `aws:RequestTag` | Built-in `Require a tag` / `Require a tag and its value` | `unsupported` (fail-closed / explicit skip) |
+| `block_public_storage` | SCP S3 Block Public Access + `x-amz-grant-*` + optional org-perimeter RCP | Built-in `Storage accounts should disable public network access` | Managed `storage.publicAccessPrevention` |
+| `require_tags_on_create` | SCP `aws:RequestTag` | Built-in `Require a tag` / type-scoped custom `Indexed` Deny | `unsupported` (fail-closed / explicit skip) |
 | `require_cmk_encryption` | SCP KMS encryption enforcement on creation/write APIs | Custom Deny (`encryption.keySource == Microsoft.Keyvault`) | Custom Org Policy CEL (GCS Bucket, Cloud SQL) |
 | `protect_audit_logging` | SCP `cloudtrail:*` + `logs:Delete{LogGroup,RetentionPolicy}` | Custom Deny (`diagnosticSettings` / `ActivityLogAlerts`) | Custom Org Policy CEL (`logging/LogSink`) |
 | `require_tls_in_transit` | SCP `aws:SecureTransport` + `s3:TlsVersion` + optional RCP | Custom Deny (`supportsHttpsTrafficOnly` + `minimumTlsVersion`) | Custom Org Policy CEL (`sqladmin/Instance` `requireSsl`) |
 | `block_public_network` | SCP `ec2:{Create,Attach}InternetGateway` + `{Allocate,Associate}Address` | Built-in `Network interfaces should not have public IPs` | Managed `compute.vmExternalIpAccess` (`denyAll`) + `sql.restrictPublicIp` |
 | `restrict_static_credentials` | SCP root `ArnLike` (`arn:aws:iam::*:root`) + `iam:CreateAccessKey` | Custom Deny (`allowSharedKeyAccess`) | Managed `iam.disableServiceAccountKeyCreation` |
-| `restrict_services` | SCP `Action` (deny-list) or `NotAction` (allow-list), SAR-gated | Custom Deny on `type` (`in` / `notIn` / `like`) | Managed `gcp.restrictServiceUsage` |
+| `restrict_services` | SCP `Action` (deny-list) or `NotAction` (allow-list), SAR-gated | Custom Deny on `type` (`Indexed` allow-list / `All` deny-list) | Managed `gcp.restrictServiceUsage` |
 | `enforce_data_perimeter` | RCP `aws:PrincipalOrgID` (`PrincipalIsAWSService` safe) + TLS RCP | Custom Deny (`publicNetworkAccess` + `allowBlobPublicAccess`) | Managed `iam.allowedPolicyMemberDomains` |
+| `protect_kms_keys` | SCP `kms:{ScheduleKeyDeletion,DisableKey,DisableKeyRotation}` (+ `PutKeyPolicy`) | Built-in `Key vaults should have deletion protection enabled` (`Deny`) | Managed `cloudkms.disableBeforeDestroy` |
+| `require_imdsv2` | SCP `ec2:MetadataHttpTokens == required` + `MetadataHttpPutResponseHopLimit` | `unsupported` (IMDS header-gated natively) | `unsupported` (metadata header-gated natively) |
+| `harden_compute_runtime` | SCP `CreateDefaultVpc` + `Disable{SnapshotBlockPublicAccess,EbsEncryptionByDefault}` | Built-in `Managed disks should disable public network access` (`Deny`) | Managed `compute.{skipDefaultNetworkCreation,requireShieldedVm,disableSerialPortAccess}` |
 
 ## Installation
 
@@ -165,7 +168,7 @@ steps:
 | `crates/poly-wasm` | `wasm-bindgen` browser bridge for `@poly/playground` |
 | `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `import --cloud aws\|azure\|gcp`, `drift`, `coverage`, `schemas fetch`) + executable architecture guardrails |
 | `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>` and call-site `sourceSpan` |
-| `packages/packs` | `@poly/packs` — composable FINOS CCC & CIS Cloud Foundations preventive baselines |
+| `packages/packs` | `@poly/packs` — composable preventive baselines: `startupBaseline`, `soc2Baseline`, `pciDssBaseline`, `hipaaBaseline`, `nist80053Baseline`, `cisFoundationsBaseline`, and `finosCccBaseline` |
 | `packages/pulumi` | `@poly/pulumi` — Pulumi `PolyGuardrails` `ComponentResource` adapter |
 | `packages/alchemy` | `@poly/alchemy` — Alchemy.run v2 / Effect v4 provider adapter |
 | `packages/playground` | `@poly/playground` — zero-backend interactive WASM browser playground |
