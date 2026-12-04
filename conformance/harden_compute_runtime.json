@@ -1,0 +1,532 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "harden_compute_runtime",
+  "vectors": [
+    {
+      "id": "aws-deny-create-default-vpc",
+      "description": "Deny recreating the default VPC in a prod account",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:CreateDefaultVpc",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-disable-ebs-encryption-by-default",
+      "description": "Deny turning off account-level EBS encryption by default",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:DisableEbsEncryptionByDefault",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-disable-snapshot-block-public-access",
+      "description": "Deny turning off EBS snapshot block public access",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:DisableSnapshotBlockPublicAccess",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-create-custom-vpc",
+      "description": "Allow creating a custom (non-default) VPC",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:CreateVpc",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:vpc/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-enable-ebs-encryption-by-default",
+      "description": "Allow enabling EBS encryption by default",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:EnableEbsEncryptionByDefault",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-enable-snapshot-block-public-access",
+      "description": "Allow enabling snapshot block public access",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:EnableSnapshotBlockPublicAccess",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-create-default-vpc",
+      "description": "Allow OrgBreakGlass role to recreate the default VPC",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "ec2:CreateDefaultVpc",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow ec2:CreateDefaultVpc in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:CreateDefaultVpc",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny ec2:CreateDefaultVpc in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:CreateDefaultVpc",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-deny-managed-disk-public-network",
+      "description": "Deny a managed disk with public network access and AllowAll export",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "AllowAll",
+          "publicNetworkAccess": "Enabled",
+          "diskSizeGB": 128
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-managed-disk-defaults",
+      "description": "Deny a managed disk that leaves network access at the AllowAll default",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "diskSizeGB": 128
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-managed-disk-deny-all",
+      "description": "Allow a managed disk with networkAccessPolicy=DenyAll",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "DenyAll",
+          "diskSizeGB": 128
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-managed-disk-private-endpoint",
+      "description": "Allow a managed disk exported only via a private disk access",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "AllowPrivate",
+          "diskAccessId": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/diskAccesses/da",
+          "diskSizeGB": 128
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-managed-disk-public-network-disabled",
+      "description": "Allow a managed disk with publicNetworkAccess=Disabled",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "AllowAll",
+          "publicNetworkAccess": "Disabled"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-sandbox-waiver-before-expiry",
+      "description": "Allow a public managed disk in waived mg-sandbox before exemption expiresOn (2027-06-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "AllowAll"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-sandbox-waiver-after-expiry",
+      "description": "Deny a public managed disk in mg-sandbox after exemption expiresOn (2027-06-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Compute/disks",
+        "location": "eastus",
+        "properties": {
+          "networkAccessPolicy": "AllowAll"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-deny-default-network-creation",
+      "description": "Deny auto-creating the auto-mode `default` VPC network",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Network",
+        "method": "CREATE",
+        "resource": {
+          "name": "default",
+          "autoCreateSubnetworks": true
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-custom-mode-network",
+      "description": "Allow creating a custom-mode VPC network",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Network",
+        "method": "CREATE",
+        "resource": {
+          "name": "prod-vpc",
+          "autoCreateSubnetworks": false
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-unshielded-vm",
+      "description": "Deny creating a VM without Shielded VM options",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "legacy-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2"
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-vm-secure-boot-disabled",
+      "description": "Deny creating a VM with Secure Boot disabled",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "partial-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2",
+          "shieldedInstanceConfig": {
+            "enableSecureBoot": false,
+            "enableVtpm": true,
+            "enableIntegrityMonitoring": true
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-vm-serial-port-enabled",
+      "description": "Deny a Shielded VM that enables interactive serial port access",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "debug-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2",
+          "shieldedInstanceConfig": {
+            "enableSecureBoot": true,
+            "enableVtpm": true,
+            "enableIntegrityMonitoring": true
+          },
+          "metadata": {
+            "items": [
+              {
+                "key": "serial-port-enable",
+                "value": "TRUE"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-shielded-vm",
+      "description": "Allow a Shielded VM with serial port access disabled",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "app-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2",
+          "shieldedInstanceConfig": {
+            "enableSecureBoot": true,
+            "enableVtpm": true,
+            "enableIntegrityMonitoring": true
+          },
+          "metadata": {
+            "items": [
+              {
+                "key": "serial-port-enable",
+                "value": "FALSE"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-sandbox-waiver-before-expiry",
+      "description": "Allow an unshielded VM in waived sandbox folder before expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "sandbox-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2"
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-sandbox-waiver-after-expiry",
+      "description": "Deny an unshielded VM in sandbox folder after expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "compute.googleapis.com/Instance",
+        "method": "CREATE",
+        "resource": {
+          "name": "sandbox-vm",
+          "machineType": "zones/us-east1-b/machineTypes/e2-standard-2"
+        }
+      }
+    }
+  ]
+}

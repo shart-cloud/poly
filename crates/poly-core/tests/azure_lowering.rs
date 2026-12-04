@@ -2184,3 +2184,232 @@ fn require_tags_with_unknown_resource_type_fails_closed() {
     assert!(errs[0].message.contains("quantum_computer"));
     assert!(!errs[0].message.contains("`storage_bucket`,"));
 }
+
+// ---------------------------------------------------------------------------
+// v0.7 controls: protect_kms_keys, require_imdsv2, harden_compute_runtime
+// ---------------------------------------------------------------------------
+
+const KEYVAULT_DELETION_PROTECTION: &str = "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53";
+const COMPUTE_DISK_PUBLIC_NETWORK: &str = "8405fdab-1faf-48aa-b702-999c9c172094";
+
+fn kms_keys() -> ControlIntent {
+    ControlIntent::ProtectKmsKeys {
+        protect_key_policy: true,
+    }
+}
+
+fn harden(vpc: bool, snapshots: bool, shielded: bool) -> ControlIntent {
+    ControlIntent::HardenComputeRuntime {
+        block_default_vpc: vpc,
+        block_public_snapshots: snapshots,
+        require_shielded_vm: shielded,
+    }
+}
+
+/// Root-scoped policy with the sandbox waiver (`expiresAt` 2027-06-01) the v0.7 vectors assume.
+fn root_policy_with_sandbox_waiver(id: &str, intent: ControlIntent) -> PolicyDefinition {
+    let mut p = policy(id, &["root"], intent);
+    p.waivers.push(scope_waiver("wv-sandbox", "sandbox"));
+    p
+}
+
+fn assert_builtin_assignment(b: &PolicyBundle, guid: &str) -> AzureAssignment {
+    assert_eq!(b.azure.assignments.len(), 1, "{:#?}", b.azure);
+    let a = b.azure.assignments[0].clone();
+    match &a.policy_ref {
+        AzurePolicyRef::Builtin {
+            guid: g,
+            definition_id,
+        } => {
+            assert_eq!(g, guid);
+            assert_eq!(
+                definition_id,
+                &format!("/providers/Microsoft.Authorization/policyDefinitions/{guid}")
+            );
+        }
+        other => panic!("expected built-in {guid}, got {other:?}"),
+    }
+    assert_eq!(a.scope_id, "mg-root");
+    assert_eq!(
+        a.parameter_values.get("effect"),
+        Some(&json!({"value": "Deny"}))
+    );
+    assert!(b.azure.custom_definitions.is_empty(), "{:#?}", b.azure);
+    a
+}
+
+fn assert_sandbox_exemption(b: &PolicyBundle, assignment: &AzureAssignment) {
+    assert_eq!(b.azure.exemptions.len(), 1, "{:#?}", b.azure.exemptions);
+    let ex = &b.azure.exemptions[0];
+    assert_eq!(ex.scope_id, "mg-sandbox");
+    assert_eq!(ex.assignment_logical_id, assignment.logical_id);
+    assert_eq!(ex.expires_on, "2027-06-01T00:00:00Z");
+    assert!(ex.policy_definition_reference_ids.is_empty());
+}
+
+#[test]
+fn protect_kms_keys_assigns_keyvault_deletion_protection_builtin_and_passes_vectors() {
+    let (_, b) = compile_clean(
+        "kms",
+        vec![root_policy_with_sandbox_waiver("kms", kms_keys())],
+    );
+    let a = assert_builtin_assignment(&b, KEYVAULT_DELETION_PROTECTION);
+    assert_sandbox_exemption(&b, &a);
+    assert_azure_suite(&b, "protect_kms_keys", 7);
+}
+
+#[test]
+fn harden_compute_runtime_assigns_disk_public_network_builtin_and_passes_vectors() {
+    let (out, b) = compile_clean(
+        "harden",
+        vec![root_policy_with_sandbox_waiver(
+            "harden",
+            harden(true, true, true),
+        )],
+    );
+    let a = assert_builtin_assignment(&b, COMPUTE_DISK_PUBLIC_NETWORK);
+    assert_sandbox_exemption(&b, &a);
+    assert_azure_suite(&b, "harden_compute_runtime", 7);
+    // Default VPC / Shielded VM have no Azure equivalent: Pass 3 reports partial coverage.
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT
+                && d.cloud == Some(Cloud::Azure)),
+        "{:#?}",
+        out.diagnostics
+    );
+
+    // Snapshots-only is a full Azure lowering (no partial warning).
+    let (out, b) = compile_clean(
+        "harden-snapshots",
+        vec![policy("harden", &["root"], harden(false, true, false))],
+    );
+    assert_builtin_assignment(&b, COMPUTE_DISK_PUBLIC_NETWORK);
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT),
+        "{:#?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn v07_controls_share_one_initiative_and_pass_all_azure_vectors() {
+    let (_, b) = compile_clean(
+        "v07 combined",
+        vec![
+            root_policy_with_sandbox_waiver("kms", kms_keys()),
+            root_policy_with_sandbox_waiver("harden", harden(true, true, true)),
+        ],
+    );
+    assert_eq!(b.azure.initiatives.len(), 1, "{:#?}", b.azure);
+    let guids: BTreeSet<String> = b.azure.initiatives[0]
+        .members
+        .iter()
+        .filter_map(|m| match &m.policy_ref {
+            AzurePolicyRef::Builtin { guid, .. } => Some(guid.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        guids,
+        BTreeSet::from([
+            KEYVAULT_DELETION_PROTECTION.to_owned(),
+            COMPUTE_DISK_PUBLIC_NETWORK.to_owned()
+        ])
+    );
+    assert_eq!(b.azure.exemptions.len(), 2, "{:#?}", b.azure.exemptions);
+    assert_azure_suite(&b, "protect_kms_keys", 7);
+    assert_azure_suite(&b, "harden_compute_runtime", 7);
+}
+
+#[test]
+fn require_imdsv2_and_harden_without_snapshots_fail_closed_on_azure() {
+    assert_unsupported(
+        "imdsv2",
+        ControlIntent::RequireImdsv2 {
+            max_hop_limit: Some(1),
+        },
+    );
+    assert_unsupported("harden vpc+shielded", harden(true, false, true));
+}
+
+#[test]
+fn v07_builtins_missing_from_schema_pack_fail_with_schema_drift() {
+    for (key, intent) in [
+        ("keyvault_deletion_protection", kms_keys()),
+        (
+            "compute_disk_public_network_access",
+            harden(true, true, true),
+        ),
+    ] {
+        let mut pack = schema_pack();
+        pack.azure.builtins.remove(key);
+        let out = compile_with(&spec(vec![policy("p", &["prod"], intent)]), &pack);
+        assert!(out.bundle.is_none(), "{key}: must fail closed");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains(key)),
+            "{key}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn scope_and_principal_waiver_warns_once_that_exemption_covers_whole_scope() {
+    let mut p = policy("kms", &["root", "prod"], kms_keys());
+    p.waivers.push(Waiver {
+        id: "wv-sandbox-pipeline".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: Some("11111111-aaaa-bbbb-cccc-222222222222".to_owned()),
+        owner: "sec@example.com".to_owned(),
+        reason: "pipeline key rotation".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let out = compile_with(&spec(vec![p]), &schema_pack());
+    let b = bundle_of(&out, "scope+principal");
+
+    // The exemption is still emitted (scope-wide), and the widening is reported exactly once.
+    assert_eq!(b.azure.exemptions.len(), 1, "{:#?}", b.azure.exemptions);
+    assert_eq!(b.azure.exemptions[0].scope_id, "mg-sandbox");
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{:#?}", out.diagnostics);
+    let w = warnings[0];
+    assert_eq!(w.severity, poly_ir::DiagnosticSeverity::Warning);
+    assert_eq!(w.cloud, Some(Cloud::Azure));
+    assert_eq!(w.policy_id.as_deref(), Some("kms"));
+    assert_eq!(w.scope.as_deref(), Some("sandbox"));
+    assert!(w.message.contains("wv-sandbox-pipeline"), "{}", w.message);
+    assert!(
+        w.message.contains("11111111-aaaa-bbbb-cccc-222222222222"),
+        "{}",
+        w.message
+    );
+    assert!(
+        w.message.contains("cannot narrow by principal"),
+        "{}",
+        w.message
+    );
+    assert!(
+        w.message.contains("every principal in scope `sandbox`"),
+        "{}",
+        w.message
+    );
+
+    // A scope+principal waiver that lands nowhere (scope outside the policy) emits no warning.
+    let mut p = policy("kms", &["prod"], kms_keys());
+    p.waivers.push(Waiver {
+        id: "wv-elsewhere".to_owned(),
+        scope: Some("sandbox".to_owned()),
+        principal: Some("11111111-aaaa-bbbb-cccc-222222222222".to_owned()),
+        owner: "sec@example.com".to_owned(),
+        reason: "n/a".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let out = compile_with(&spec(vec![p]), &schema_pack());
+    assert!(waiver_warnings(&out).is_empty(), "{:#?}", out.diagnostics);
+}

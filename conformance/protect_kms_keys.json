@@ -1,0 +1,420 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "protect_kms_keys",
+  "vectors": [
+    {
+      "id": "aws-deny-schedule-key-deletion",
+      "description": "Deny kms:ScheduleKeyDeletion on a prod CMK",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:ScheduleKeyDeletion",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-disable-key",
+      "description": "Deny kms:DisableKey on a prod CMK",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:DisableKey",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-disable-key-rotation",
+      "description": "Deny kms:DisableKeyRotation on a prod CMK",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:DisableKeyRotation",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-put-key-policy",
+      "description": "Deny kms:PutKeyPolicy when protectKeyPolicy is enabled",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:PutKeyPolicy",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-encrypt",
+      "description": "Allow routine kms:Encrypt with a prod CMK",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:Encrypt",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-enable-key-rotation",
+      "description": "Allow kms:EnableKeyRotation (strengthening, not destructive)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:EnableKeyRotation",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-schedule-key-deletion",
+      "description": "Allow OrgBreakGlass role to schedule key deletion during incident response",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "kms:ScheduleKeyDeletion",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow kms:ScheduleKeyDeletion in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "kms:ScheduleKeyDeletion",
+        "resource": "arn:aws:kms:us-east-1:222233334444:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny kms:ScheduleKeyDeletion in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "kms:ScheduleKeyDeletion",
+        "resource": "arn:aws:kms:us-east-1:222233334444:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "azure-deny-key-vault-without-purge-protection",
+      "description": "Deny a Key Vault with soft delete but no purge protection",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": true,
+          "tenantId": "00000000-0000-0000-0000-000000000000"
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-key-vault-purge-protection-false",
+      "description": "Deny a Key Vault with enablePurgeProtection=false",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": true,
+          "enablePurgeProtection": false
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-key-vault-soft-delete-disabled",
+      "description": "Deny a Key Vault with enableSoftDelete=false",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": false,
+          "enablePurgeProtection": true
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-key-vault-with-deletion-protection",
+      "description": "Allow a Key Vault with soft delete and purge protection enabled",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": true,
+          "enablePurgeProtection": true,
+          "softDeleteRetentionInDays": 90
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-storage-account-unaffected",
+      "description": "Allow a Storage Account (not a Key Vault)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-prod"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.Storage/storageAccounts",
+        "location": "eastus",
+        "properties": {
+          "enablePurgeProtection": false
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-allow-sandbox-waiver-before-expiry",
+      "description": "Allow an unprotected Key Vault in waived mg-sandbox before exemption expiresOn (2027-06-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": true
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "azure-deny-sandbox-waiver-after-expiry",
+      "description": "Deny an unprotected Key Vault in mg-sandbox after exemption expiresOn (2027-06-01T00:00:00Z)",
+      "cloud": "azure",
+      "targetPath": [
+        "mg-root",
+        "mg-sandbox"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "azure_arm_resource",
+        "resourceType": "Microsoft.KeyVault/vaults",
+        "location": "eastus",
+        "properties": {
+          "enableSoftDelete": true
+        },
+        "tags": {}
+      }
+    },
+    {
+      "id": "gcp-deny-destroy-enabled-key-version",
+      "description": "Deny destroying an ENABLED Cloud KMS key version",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "cloudkms.googleapis.com/CryptoKeyVersion",
+        "method": "DELETE",
+        "resource": {
+          "name": "projects/prod-app/locations/us-east1/keyRings/app/cryptoKeys/data/cryptoKeyVersions/3",
+          "state": "ENABLED"
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-destroy-disabled-key-version",
+      "description": "Allow destroying a key version that was DISABLED first",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "cloudkms.googleapis.com/CryptoKeyVersion",
+        "method": "DELETE",
+        "resource": {
+          "name": "projects/prod-app/locations/us-east1/keyRings/app/cryptoKeys/data/cryptoKeyVersions/3",
+          "state": "DISABLED"
+        }
+      }
+    },
+    {
+      "id": "gcp-allow-sandbox-waiver-before-expiry",
+      "description": "Allow destroying an ENABLED key version in waived sandbox folder before expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "cloudkms.googleapis.com/CryptoKeyVersion",
+        "method": "DELETE",
+        "resource": {
+          "name": "projects/sandbox-demo/locations/us-east1/keyRings/demo/cryptoKeys/demo/cryptoKeyVersions/1",
+          "state": "ENABLED"
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-sandbox-waiver-after-expiry",
+      "description": "Deny destroying an ENABLED key version in sandbox folder after expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/111222333"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "cloudkms.googleapis.com/CryptoKeyVersion",
+        "method": "DELETE",
+        "resource": {
+          "name": "projects/sandbox-demo/locations/us-east1/keyRings/demo/cryptoKeys/demo/cryptoKeyVersions/1",
+          "state": "ENABLED"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,274 @@
+{
+  "schemaVersion": "conformance.v1",
+  "control": "require_imdsv2",
+  "vectors": [
+    {
+      "id": "aws-deny-run-instances-imdsv1",
+      "description": "Deny launching an instance with IMDSv1 (MetadataHttpTokens=optional)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "optional",
+          "ec2:MetadataHttpPutResponseHopLimit": 1
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-run-instances-tokens-unspecified",
+      "description": "Deny launching an instance that does not request IMDSv2 tokens",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-run-instances-imdsv2-hop-1",
+      "description": "Allow launching an IMDSv2-only instance with hop limit 1",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:MetadataHttpPutResponseHopLimit": 1
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-run-instances-imdsv2-hop-2",
+      "description": "Allow launching an IMDSv2-only instance at the maxHopLimit boundary (2)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:MetadataHttpPutResponseHopLimit": 2
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-run-instances-imdsv2-hop-3",
+      "description": "Deny launching an IMDSv2 instance whose hop limit 3 exceeds maxHopLimit 2",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:MetadataHttpPutResponseHopLimit": 3
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-run-instances-subnet-resource",
+      "description": "Allow the subnet resource of a RunInstances call (metadata keys only gate the instance ARN)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:subnet/subnet-0123456789abcdef0",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-modify-metadata-options-imdsv1",
+      "description": "Deny ModifyInstanceMetadataOptions downgrading a running instance to IMDSv1",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:ModifyInstanceMetadataOptions",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "optional"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-modify-metadata-options-imdsv2",
+      "description": "Allow ModifyInstanceMetadataOptions that keeps HttpTokens=required",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:ModifyInstanceMetadataOptions",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-describe-instances",
+      "description": "Allow read-only ec2:DescribeInstances",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:DescribeInstances",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-break-glass-run-instances-imdsv1",
+      "description": "Allow OrgBreakGlass role to launch an IMDSv1 recovery instance",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "optional",
+          "ec2:MetadataHttpPutResponseHopLimit": 1
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-sandbox-waiver-before-expiry",
+      "description": "Allow an IMDSv1 launch in waived sandbox OU before waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:222233334444:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444",
+          "ec2:MetadataHttpTokens": "optional",
+          "ec2:MetadataHttpPutResponseHopLimit": 1
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-sandbox-waiver-after-expiry",
+      "description": "Deny an IMDSv1 launch in sandbox OU after waiver expiresAt (2027-06-01T00:00:00Z)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-sand0002"
+      ],
+      "nowUtc": "2027-06-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::222233334444:role/SandboxDemo",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:222233334444:instance/*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444",
+          "ec2:MetadataHttpTokens": "optional",
+          "ec2:MetadataHttpPutResponseHopLimit": 1
+        },
+        "isRcpCheck": false
+      }
+    }
+  ]
+}

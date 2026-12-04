@@ -655,6 +655,26 @@ mod tests {
     }
 
     #[test]
+    fn numeric_operators_compare_hop_limits() {
+        // `ec2:MetadataHttpPutResponseHopLimit` arrives as a JSON number or a string.
+        assert!(eval_op("NumericGreaterThan", json!("2"), Some(json!(3))));
+        assert!(eval_op("NumericGreaterThan", json!("2"), Some(json!("3"))));
+        assert!(!eval_op("NumericGreaterThan", json!("2"), Some(json!(2))));
+        assert!(!eval_op("NumericGreaterThan", json!("2"), Some(json!(1))));
+        assert!(!eval_op("NumericGreaterThan", json!("2"), None));
+        assert!(eval_op(
+            "NumericGreaterThanEquals",
+            json!("2"),
+            Some(json!(2))
+        ));
+        assert!(eval_op("NumericLessThanEquals", json!("2"), Some(json!(2))));
+        assert!(eval_op("NumericEquals", json!("1"), Some(json!(1))));
+        assert!(eval_op("NumericNotEquals", json!("1"), Some(json!(2))));
+        assert!(!eval_op("NumericNotEquals", json!("1"), Some(json!("1"))));
+        assert!(evaluate_operator("NumericGreaterThan", &json!("2"), Some(&json!("x"))).is_err());
+    }
+
+    #[test]
     fn unknown_operators_are_unsimulated() {
         assert!(evaluate_operator("IpAddress", &json!("10.0.0.0/8"), None).is_err());
         assert!(evaluate_operator("NullIfExists", &json!("true"), None).is_err());

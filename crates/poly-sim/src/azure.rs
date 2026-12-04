@@ -14,7 +14,7 @@
 //!   `containsKey`, `notContainsKey`, `exists`, `less`, `lessOrEquals`, `greater`,
 //!   `greaterOrEquals`. String comparisons are case-insensitive, as in ARM.
 //! - `[*]` aliases evaluate the condition for every array element and AND the results.
-//! - Verified built-ins referenced by the Golden 5 and the v0.2 controls are simulated by their
+//! - Verified built-ins referenced by the Golden 5, v0.2 and v0.7 controls are simulated by their
 //!   published rules. Any other built-in GUID is reported as unsimulated (fail-closed).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +46,10 @@ pub const BUILTIN_STORAGE_HTTPS_ONLY_AUDIT: &str = "404c3081-a854-4457-ae30-26a9
 /// `Storage accounts should have the specified minimum TLS version` (`effect` defaults to
 /// `Audit`, `minimumTlsVersion` to `TLS1_2`).
 pub const BUILTIN_STORAGE_MIN_TLS_AUDIT: &str = "fe83a0eb-a853-422d-aac2-1bffd182c5d0";
+/// `Key vaults should have deletion protection enabled` (`effect` defaults to `Audit`).
+pub const BUILTIN_KEYVAULT_DELETION_PROTECTION: &str = "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53";
+/// `Managed disks should disable public network access` (`effect` defaults to `Audit`).
+pub const BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS: &str = "8405fdab-1faf-48aa-b702-999c9c172094";
 const STORAGE_ACCOUNTS: &str = "Microsoft.Storage/storageAccounts";
 
 /// Simulated ARM resource payload.
@@ -417,6 +421,41 @@ fn builtin_rule(guid: &str, params: &mut BTreeMap<String, Value>) -> Result<Valu
                         {"field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
                          "less": "[parameters('minimumTlsVersion')]"}
                     ]}
+                ]},
+                "then": {"effect": "[parameters('effect')]"}
+            })
+        }
+        // Published rule v2.1.0. Its pre-2019-09-01 `requestContext().apiVersion` branch (absent
+        // `enableSoftDelete` is non-compliant) is not simulated: current API versions make soft
+        // delete mandatory, so only an explicit `enableSoftDelete: false` violates it.
+        BUILTIN_KEYVAULT_DELETION_PROTECTION => {
+            default_param(params, "effect", json!("Audit"));
+            json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": "Microsoft.KeyVault/vaults"},
+                    {"field": "Microsoft.KeyVault/vaults/createMode", "notEquals": "recover"},
+                    {"anyOf": [
+                        {"field": "Microsoft.KeyVault/vaults/enableSoftDelete", "equals": "false"},
+                        {"field": "Microsoft.KeyVault/vaults/enablePurgeProtection",
+                         "exists": "false"},
+                        {"field": "Microsoft.KeyVault/vaults/enablePurgeProtection",
+                         "equals": "false"}
+                    ]}
+                ]},
+                "then": {"effect": "[parameters('effect')]"}
+            })
+        }
+        // Published rule v2.1.0: compliant when `networkAccessPolicy` is `DenyAll` /
+        // `AllowPrivate` or `publicNetworkAccess` is `Disabled`.
+        BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS => {
+            default_param(params, "effect", json!("Audit"));
+            json!({
+                "if": {"allOf": [
+                    {"field": "type", "equals": "Microsoft.Compute/disks"},
+                    {"field": "Microsoft.Compute/disks/networkAccessPolicy",
+                     "notIn": ["DenyAll", "AllowPrivate"]},
+                    {"field": "Microsoft.Compute/disks/publicNetworkAccess",
+                     "notEquals": "Disabled"}
                 ]},
                 "then": {"effect": "[parameters('effect')]"}
             })
@@ -920,6 +959,99 @@ mod tests {
                 &storage(&props, &tags)
             ),
             None
+        );
+    }
+
+    fn arm<'a>(
+        resource_type: &'a str,
+        properties: &'a Value,
+        tags: &'a BTreeMap<String, String>,
+    ) -> ArmResource<'a> {
+        ArmResource {
+            resource_type,
+            location: "eastus",
+            properties,
+            tags,
+        }
+    }
+
+    #[test]
+    fn keyvault_deletion_protection_builtin_requires_purge_protection() {
+        let tags = BTreeMap::new();
+        let deny = [("effect", json!("Deny"))];
+        let check = |props: Value, assigned: &[(&str, Value)]| {
+            builtin_effect(
+                BUILTIN_KEYVAULT_DELETION_PROTECTION,
+                assigned,
+                &arm("Microsoft.KeyVault/vaults", &props, &tags),
+            )
+        };
+        let denied = Some("Deny".to_owned());
+        assert_eq!(
+            check(
+                json!({"enableSoftDelete": true, "enablePurgeProtection": true}),
+                &deny
+            ),
+            None
+        );
+        assert_eq!(check(json!({"enablePurgeProtection": true}), &deny), None);
+        assert_eq!(check(json!({"enableSoftDelete": true}), &deny), denied);
+        assert_eq!(
+            check(
+                json!({"enableSoftDelete": false, "enablePurgeProtection": true}),
+                &deny
+            ),
+            denied
+        );
+        assert_eq!(
+            check(
+                json!({"enableSoftDelete": true, "enablePurgeProtection": false}),
+                &deny
+            ),
+            denied
+        );
+        assert_eq!(
+            check(
+                json!({"createMode": "recover", "enableSoftDelete": true}),
+                &deny
+            ),
+            None
+        );
+        assert_eq!(check(json!({}), &[]), Some("Audit".to_owned()));
+        let props = json!({});
+        assert_eq!(
+            builtin_effect(
+                BUILTIN_KEYVAULT_DELETION_PROTECTION,
+                &deny,
+                &storage(&props, &tags)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_disk_public_network_builtin_allows_private_disks() {
+        let tags = BTreeMap::new();
+        let deny = [("effect", json!("Deny"))];
+        let check = |props: Value| {
+            builtin_effect(
+                BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS,
+                &deny,
+                &arm("Microsoft.Compute/disks", &props, &tags),
+            )
+        };
+        let denied = Some("Deny".to_owned());
+        assert_eq!(check(json!({"networkAccessPolicy": "AllowAll"})), denied);
+        assert_eq!(check(json!({})), denied);
+        assert_eq!(check(json!({"networkAccessPolicy": "DenyAll"})), None);
+        assert_eq!(check(json!({"networkAccessPolicy": "AllowPrivate"})), None);
+        assert_eq!(
+            check(json!({"networkAccessPolicy": "AllowAll", "publicNetworkAccess": "Disabled"})),
+            None
+        );
+        assert_eq!(
+            check(json!({"networkAccessPolicy": "AllowAll", "publicNetworkAccess": "Enabled"})),
+            denied
         );
     }
 

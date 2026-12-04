@@ -45,6 +45,11 @@ pub const BUILTIN_KEY_REQUIRE_TAG: &str = "require_tag_deny";
 pub const BUILTIN_KEY_REQUIRE_TAG_AND_VALUE: &str = "require_tag_and_value_deny";
 /// SchemaPack catalog key: `Network interfaces should not have public IPs` (Deny, no params).
 pub const BUILTIN_KEY_NETWORK_PUBLIC_IP_NIC_DENY: &str = "network_public_ip_nic_deny";
+/// SchemaPack catalog key: `Key vaults should have deletion protection enabled` (`effect`).
+pub const BUILTIN_KEY_KEYVAULT_DELETION_PROTECTION: &str = "keyvault_deletion_protection";
+/// SchemaPack catalog key: `Managed disks should disable public network access` (`effect`).
+pub const BUILTIN_KEY_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS: &str =
+    "compute_disk_public_network_access";
 /// SchemaPack catalog key of the Audit-only CMK built-in (referenced in custom definition docs).
 const BUILTIN_KEY_STORAGE_CMK_AUDIT: &str = "storage_cmk_audit";
 /// Audit-default built-ins superseded by custom Deny definitions (referenced in descriptions).
@@ -586,6 +591,38 @@ fn lower_policy(
                 rule,
                 BTreeMap::new(),
             )]
+        }
+        ControlIntent::ProtectKmsKeys { .. } => {
+            // `protectKeyPolicy` is AWS-only; the built-in requires soft delete + purge protection.
+            let mut params = BTreeMap::new();
+            params.insert("effect".to_owned(), json!({ "value": "Deny" }));
+            cx.builtin(BUILTIN_KEY_KEYVAULT_DELETION_PROTECTION, None, params)
+                .into_iter()
+                .collect()
+        }
+        ControlIntent::RequireImdsv2 { .. } => {
+            cx.unsupported(
+                intent.slug(),
+                "Azure IMDS is header-gated natively and has no IMDSv1/v2 Azure Policy alias",
+            );
+            Vec::new()
+        }
+        ControlIntent::HardenComputeRuntime {
+            block_public_snapshots,
+            ..
+        } => {
+            if !*block_public_snapshots {
+                cx.unsupported(
+                    intent.slug(),
+                    "only `blockPublicSnapshots` maps to an Azure Deny built-in (managed disk public network access)",
+                );
+                return Vec::new();
+            }
+            let mut params = BTreeMap::new();
+            params.insert("effect".to_owned(), json!({ "value": "Deny" }));
+            cx.builtin(BUILTIN_KEY_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS, None, params)
+                .into_iter()
+                .collect()
         }
     }
 }
@@ -1194,7 +1231,9 @@ fn is_within(org: &OrgGraph, scope: &str, ancestor: &str) -> bool {
 /// exemption must sit at or below its assignment's scope); a waiver on a descendant scope
 /// exempts every Azure target bound to that descendant. A Management Group can never sit
 /// beneath a subscription in ARM, so such pairs are reported `W_WAIVER_NOT_ENFORCEABLE` and the
-/// assignment stays fully enforced (fail-closed).
+/// assignment stays fully enforced (fail-closed). A waiver naming both a scope and a principal
+/// still exempts the whole scope (Azure Policy Exemptions cannot narrow by principal), which is
+/// reported `W_WAIVER_NOT_ENFORCEABLE` (de-duplicated across targets by `lower_azure`).
 fn exemptions_for(
     org: &OrgGraph,
     policy: &PolicyDefinition,
@@ -1216,6 +1255,7 @@ fn exemptions_for(
         let Some(node) = org.scopes.get(w_scope) else {
             continue;
         };
+        let emitted_before = out.len();
         for target in &node.targets.azure {
             if w_scope == logical_scope && target != assignment_target {
                 continue;
@@ -1235,6 +1275,19 @@ fn exemptions_for(
                 continue;
             }
             out.push((waiver.clone(), target.clone()));
+        }
+        if let Some(principal) = &waiver.principal
+            && out.len() > emitted_before
+        {
+            diagnostics.push(waiver_not_enforceable(
+                policy,
+                Some(w_scope),
+                waiver,
+                format!(
+                    "waiver `{}` on policy `{}` names principal `{principal}`, but Azure Policy Exemptions cannot narrow by principal; the exemption applies to every principal in scope `{w_scope}`",
+                    waiver.id, policy.id
+                ),
+            ));
         }
     }
     out

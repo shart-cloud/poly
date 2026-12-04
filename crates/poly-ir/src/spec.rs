@@ -259,6 +259,30 @@ pub enum ControlIntent {
         #[serde(default = "default_true")]
         require_secure_transport: bool,
     },
+    /// Prevent cryptographic key destruction, disabling, or deletion-protection bypass.
+    #[serde(rename_all = "camelCase")]
+    ProtectKmsKeys {
+        /// AWS only: additionally deny `kms:PutKeyPolicy` by non-break-glass principals.
+        #[serde(default)]
+        protect_key_policy: bool,
+    },
+    /// Require IMDSv2 token-authenticated instance metadata (prevents SSRF credential theft).
+    #[serde(rename_all = "camelCase")]
+    RequireImdsv2 {
+        /// Optional maximum PUT response hop limit (`ec2:MetadataHttpPutResponseHopLimit`, e.g. 1 or 2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hop_limit: Option<u32>,
+    },
+    /// Harden compute runtime defaults: block default VPCs, public snapshots/disk export, and require Shielded VMs.
+    #[serde(rename_all = "camelCase")]
+    HardenComputeRuntime {
+        #[serde(default = "default_true")]
+        block_default_vpc: bool,
+        #[serde(default = "default_true")]
+        block_public_snapshots: bool,
+        #[serde(default = "default_true")]
+        require_shielded_vm: bool,
+    },
 }
 
 const fn default_true() -> bool {
@@ -279,10 +303,13 @@ impl ControlIntent {
             Self::RestrictStaticCredentials { .. } => "restrict_static_credentials",
             Self::RestrictServices { .. } => "restrict_services",
             Self::EnforceDataPerimeter { .. } => "enforce_data_perimeter",
+            Self::ProtectKmsKeys { .. } => "protect_kms_keys",
+            Self::RequireImdsv2 { .. } => "require_imdsv2",
+            Self::HardenComputeRuntime { .. } => "harden_compute_runtime",
         }
     }
 
-    /// All canonical control slugs (Golden 5 + v0.2 preventive controls; used by architecture guardrails).
+    /// All canonical control slugs (Golden 5 + v0.2 + v0.7 preventive controls; used by architecture guardrails).
     pub const ALL_SLUGS: &'static [&'static str] = &[
         "restrict_regions",
         "block_public_storage",
@@ -294,6 +321,9 @@ impl ControlIntent {
         "restrict_static_credentials",
         "restrict_services",
         "enforce_data_perimeter",
+        "protect_kms_keys",
+        "require_imdsv2",
+        "harden_compute_runtime",
     ];
 }
 

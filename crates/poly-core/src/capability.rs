@@ -283,6 +283,103 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
                 "Azure Policy enforces a Storage network/public-blob perimeter; Entra ID cross-tenant access settings live outside ARM Policy and are not covered.",
             ),
         ),
+
+        (ControlIntent::ProtectKmsKeys { .. }, Cloud::Aws | Cloud::Azure | Cloud::Gcp) => {
+            (Fidelity::PreventiveFull, None)
+        }
+
+        (ControlIntent::RequireImdsv2 { .. }, Cloud::Aws) => (Fidelity::PreventiveFull, None),
+        (ControlIntent::RequireImdsv2 { .. }, Cloud::Azure) => (
+            Fidelity::Unsupported,
+            Some(
+                "Azure IMDS already requires the `Metadata: true` request header natively and has no IMDSv1/v2 ARM Policy toggle.",
+            ),
+        ),
+        (ControlIntent::RequireImdsv2 { .. }, Cloud::Gcp) => (
+            Fidelity::Unsupported,
+            Some(
+                "GCP Compute Engine metadata server requires the `Metadata-Flavor: Google` header natively and has no IMDSv1/v2 Org Policy constraint.",
+            ),
+        ),
+
+        (
+            ControlIntent::HardenComputeRuntime {
+                block_default_vpc,
+                block_public_snapshots,
+                require_shielded_vm,
+            },
+            Cloud::Aws,
+        ) => {
+            if !*block_default_vpc && !*block_public_snapshots {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "AWS SCP has no Shielded VM equivalent; enable `blockDefaultVpc` and/or `blockPublicSnapshots` for AWS.",
+                    ),
+                )
+            } else if *require_shielded_vm {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "AWS SCP denies default VPC creation, disabling EBS encryption-by-default, and disabling snapshot block-public-access; Shielded VM boot integrity is GCP-specific.",
+                    ),
+                )
+            } else {
+                (Fidelity::PreventiveFull, None)
+            }
+        }
+        (
+            ControlIntent::HardenComputeRuntime {
+                block_default_vpc,
+                block_public_snapshots,
+                require_shielded_vm,
+            },
+            Cloud::Azure,
+        ) => {
+            if !*block_public_snapshots {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "Azure built-in compute runtime hardening covers managed disk public-export blocking (`blockPublicSnapshots`); default VPC and GCP Shielded VM constraints have no direct Azure ARM Policy equivalent.",
+                    ),
+                )
+            } else if !*block_default_vpc && !*require_shielded_vm {
+                (Fidelity::PreventiveFull, None)
+            } else {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "Azure Policy denies managed disks with public network access/export enabled; default VPC blocking and GCP Shielded VM enforcement are not covered.",
+                    ),
+                )
+            }
+        }
+        (
+            ControlIntent::HardenComputeRuntime {
+                block_default_vpc,
+                block_public_snapshots,
+                require_shielded_vm,
+            },
+            Cloud::Gcp,
+        ) => {
+            if !*block_default_vpc && !*require_shielded_vm {
+                (
+                    Fidelity::Unsupported,
+                    Some(
+                        "GCP Org Policy covers `blockDefaultVpc` (`compute.skipDefaultNetworkCreation`) and `requireShieldedVm` (`compute.requireShieldedVm` + `compute.disableSerialPortAccess`); snapshot export blocking has no single boolean Org Policy constraint.",
+                    ),
+                )
+            } else if *block_public_snapshots {
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "GCP Org Policy enforces `compute.skipDefaultNetworkCreation`, `compute.requireShieldedVm`, and `compute.disableSerialPortAccess`; EBS-style snapshot public-block settings do not apply directly.",
+                    ),
+                )
+            } else {
+                (Fidelity::PreventiveFull, None)
+            }
+        }
     }
 }
 

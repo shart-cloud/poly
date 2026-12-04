@@ -718,11 +718,34 @@ fn validate_v02_intents(org: &OrgGraph, pol: &PolicyDefinition, diags: &mut Vec<
                 );
             }
         }
+        ControlIntent::RequireImdsv2 {
+            max_hop_limit: Some(limit),
+        } if !(1..=64).contains(limit) => fail(
+            None,
+            format!(
+                "policy `{id}` require_imdsv2 `maxHopLimit` {limit} is outside the AWS IMDSv2 hop limit range 1..=64"
+            ),
+            "Set `maxHopLimit` between 1 and 64 (1 for hosts, 2 for containers), or omit it.",
+        ),
+        ControlIntent::HardenComputeRuntime {
+            block_default_vpc: false,
+            block_public_snapshots: false,
+            require_shielded_vm: false,
+        } => fail(
+            None,
+            format!(
+                "policy `{id}` harden_compute_runtime disables every hardening flag and would enforce nothing"
+            ),
+            "Enable at least one of `blockDefaultVpc`, `blockPublicSnapshots`, or `requireShieldedVm`.",
+        ),
         ControlIntent::RestrictRegions { .. }
         | ControlIntent::BlockPublicStorage { .. }
         | ControlIntent::RequireTagsOnCreate { .. }
         | ControlIntent::RequireCmkEncryption { .. }
-        | ControlIntent::ProtectAuditLogging { .. } => {}
+        | ControlIntent::ProtectAuditLogging { .. }
+        | ControlIntent::ProtectKmsKeys { .. }
+        | ControlIntent::RequireImdsv2 { .. }
+        | ControlIntent::HardenComputeRuntime { .. } => {}
     }
 }
 

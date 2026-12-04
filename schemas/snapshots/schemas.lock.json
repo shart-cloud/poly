@@ -1,155 +1,167 @@
 {
   "schemaPackVersion": "schema-pack.v1",
-  "fetchedAtUtc": "2026-12-03T01:00:54Z",
-  "digestSha256": "a31e921cb663b42f807ca9c91d9f110494226e074824fe3f510be97dc30e1ace",
+  "fetchedAtUtc": "2026-12-04T17:14:30Z",
+  "digestSha256": "ef50c5574af8ac9c93f9862f90e867abee29d3034fa5110db7510285cdc07555",
   "sources": {
     "aws:sar:cloudtrail": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/cloudtrail/cloudtrail.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "7570cfabe312e81a93c7330c4fec9fe5dec93e2140c8d635891979a9f3bae2a5",
       "etag": "\"5d8b014bf9bacdfc9dd4277c73835256\""
     },
     "aws:sar:ec2": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/ec2/ec2.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
-      "sha256": "05b9a2b48f2687bf774af007b85c6c31282be20f8785dbf9abc43b8f14255cc5",
-      "etag": "\"6d6e7400e847869fce2efd940ab50944\""
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "549dde1de2383e0e2b7173c59915e3fa103c69854a9b47dec2b313afe397c720",
+      "etag": "\"4d4a8202e2f593c5d68e857aa22575ac\""
     },
     "aws:sar:iam": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/iam/iam.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "c0454cd1fdb21c71935e07df1682de219824d927eb299722980590669549537c",
       "etag": "\"cae2c05dfc10b17f8f366a1bfe3a1f68\""
     },
     "aws:sar:index": {
       "url": "https://servicereference.us-east-1.amazonaws.com/",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
-      "sha256": "20f6945ee590963800fd73ce479802f88c6af3c7aaa824597cbcb1eca9f0dfbd",
-      "etag": "\"f340efb10108af4d279c317e39d4827a\""
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "fb469436b9141571d78cc77a25978b46e736d64bfc9ea657fbd3373dc0bc2d33",
+      "etag": "\"00f96f05f5802a97896b54e7cc8a558f\""
     },
     "aws:sar:kms": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/kms/kms.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "8b6fbeb7814c23d6d5c67ab48ac793e9fce6133ca3fb50ee8b9b195081cfa649",
       "etag": "\"a1362245b37771b388c55a6675d525bd\""
     },
     "aws:sar:logs": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/logs/logs.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "3c39d1980daecdcd70b6facfcde895c6018266cedd5de3fa7ecc1f2b883cd31a",
       "etag": "\"425c2b8bcfb643a6b363c5fa608c3907\""
     },
     "aws:sar:organizations": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/organizations/organizations.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "6c0148990368583f9c9b9f45a9b893b310c0512633a707ce9e52274428797a50",
       "etag": "\"7bde2bb06fce2be6db68fa06ad8d13de\""
     },
     "aws:sar:rds": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/rds/rds.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
-      "sha256": "3f64082e12c73ac6434729594c8b7934a67f129ed4a661dd412b333f4fc9cb21",
-      "etag": "\"8f3dbadcd8ea27291e876c5e35ccfd4c\""
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "3d82117b4672f619d8f08e0387741a2c3424432feef903ddaa4cb134223d9742",
+      "etag": "\"b5db88f7b1db71c53438b33cba8ec0ad\""
     },
     "aws:sar:s3": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/s3/s3.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "7cf5d48bf27da21c242c2a4f389ff874b9d526f8c431a58791d8f8112d661ccb",
       "etag": "\"22745048126d3b30b8a37e1d05db5a9f\""
     },
     "aws:sar:sts": {
       "url": "https://servicereference.us-east-1.amazonaws.com/v1/sts/sts.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "7678b7c6ad69c28b0edcead0a8c6f07667c583076f3eae75eaac23fc495bd91e",
       "etag": "\"d35f95ca8b2b496ccaf268dceef82460\""
     },
     "azure:builtin:activity_log_administrative_audit": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Monitoring/ActivityLog_AdministrativeOperations_Audit.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "7c332abb25c373debfaca70dc6474d159c838211dcd10d99a309ea25bc9f7647",
       "etag": "W/\"19d715215e170cb6e83a282d6d664ead37463c735178a44d01edc7fa9c134c95\""
     },
     "azure:builtin:allowed_locations": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/General/AllowedLocations_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "2efaecfe7bb1ed7302c5bbcc58d9d9ed984933abe12561d6c7d550b37ec2ab20",
       "etag": "W/\"37b031a5064ad29470465d35c7f7402524bdf498aa80d4a020a1c717a12a635d\""
     },
     "azure:builtin:allowed_locations_rg": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/General/ResourceGroupAllowedLocations_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "7d13cef3e035f938754036b52564ee61d8675112cb8ec5638bc03a79e79daa60",
       "etag": "W/\"cac8a6710e3f459b307b531129e4551cb1100ec6dd2f194ada06c0739ee30eb5\""
     },
+    "azure:builtin:compute_disk_public_network_access": {
+      "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Compute/Disks_ExportLimitNetworkAccess_Audit.json",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "9c0909a1eda9bebd702e7af145a4789c8d99da610a9c6aab3f1a0eceffb8a111",
+      "etag": "W/\"f4364294f22ed2235ab1f5ccce8c31841fe345f66f238d96bd3bc0cb1b539107\""
+    },
+    "azure:builtin:keyvault_deletion_protection": {
+      "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Key Vault/Recoverable_Audit.json",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "e91b9bbc62d05a3532e9ab4e3cf43ebf4257a43f18e71c5fd7000b313828fe7b",
+      "etag": "W/\"0f2ac802fdff3cdb53cee6c61c13c575e3caab1715e360139b65dfd64fbfb3ad\""
+    },
     "azure:builtin:network_public_ip_nic_deny": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Network/NetworkPublicIPNic_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "141b8055e609abd29e2a38914c28d8cef51e7e1aed3dabf4c45b6ee978f198a5",
       "etag": "W/\"79d60bf802ebfdede2179be02dbb8fcae202c5c5c4e83730ec0ba0e36fc7a680\""
     },
     "azure:builtin:require_tag_and_value_deny": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Tags/RequireTagAndValue_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "f222ccab00af58c3c1c54fe705c1492b37888f2c890a1d89de930e600dc6b192",
       "etag": "W/\"bc7282d2913be390a2e19263695c34d314d59795909e5ddffc9566ce3173cfd1\""
     },
     "azure:builtin:require_tag_deny": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Tags/RequireTag_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "6c6b68e13319ab67a9bf5e938ce7ec51441e279369e914ac2f5c7412871320db",
       "etag": "W/\"35d9755c94317d5f3366e0acfd4d28def1520c624005f408ae4cb93701ba8e6a\""
     },
     "azure:builtin:storage_allow_shared_key_audit": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StorageAccountAllowSharedKeyAccess_Audit.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "e6347af450b17b7bcd08ba1c945c0be94ba2b2994bf7c84b00a704c6407b20f6",
       "etag": "W/\"b30ca15b0e843ceafabeb45701621013af653757dfc217504d58dfe860e19751\""
     },
     "azure:builtin:storage_blob_encryption_deny": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StorageBlobEncryption_Deny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "d5ed2a33acdf0548326cc32707668c9494f7e4fd15c121521fa5d37ebbc70d77",
       "etag": "W/\"5412954820e539d5783aaad576b0250f442ad4ae43c04bf5d9aa7b613a3b13bb\""
     },
     "azure:builtin:storage_cmk_audit": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StorageAccountCustomerManagedKeyEnabled_Audit.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "c5302d2cee88b7fdfff1bbae49ed50ffff4e180ade0f5c02799ddadbfe8b7805",
       "etag": "W/\"87391c92630d772692e22350ed8855f1c2cdc281d2a97da076a4b0554a104796\""
     },
     "azure:builtin:storage_disable_public_blob_modify": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StorageAccountDisablePublicBlobAccess_Modify.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "5b0888673ad5d16f5d2a12e34e334ecba6cd399b4eaf238a716c20307a950d9f",
       "etag": "W/\"cbd1f6633dad941d7afcd6fe89ff745b489b8085b2cb4edd465d6fa6abfc5812\""
     },
     "azure:builtin:storage_https_only_audit": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/Storage_AuditForHTTPSEnabled_Audit.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "dafed20a9e1d68bf0022209bbbd6b9523b63e033dd7b12ea04ddda06781212e6",
       "etag": "W/\"f029e310befede11a6f18cb8f56463db57fceaf07e03b38869d94bcdf1821a46\""
     },
     "azure:builtin:storage_min_tls_audit": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StorageAccountMinimumTLSVersion_Audit.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "f4b43b51ec8d8482dff2cdaf3125b230f57c9b44a1fe7afb496873946db3aa6c",
       "etag": "W/\"8f0b2d8e70308538642e2d4921e443f9a5979537560d01ab0931b044f250bb16\""
     },
     "azure:builtin:storage_public_network_access_deny": {
       "url": "https://raw.githubusercontent.com/Azure/azure-policy/master/built-in-policies/policyDefinitions/Storage/StoragePublicNetworkAccess_AuditDeny.json",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
       "sha256": "20919e46e52d0fbbf82bd4191db1f67165f35747938d5a0bd3a35699ed857ae1",
       "etag": "W/\"252b2552f155caa7243cf3eacdc24bd452e33cbf0913e817f547623ab7f306bc\""
     },
     "gcp:org_policy:custom": {
       "url": "https://cloud.google.com/resource-manager/docs/organization-policy/custom-constraint-supported-services",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
-      "sha256": "5a4d7a05ff957913502873bd8e40cf710e10df4fbb7cfc2d4546cbb66f2a5b7f"
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "0ee8e8c1ac3befeeecb61790fc308ac0e55fecb6c20d1342e39329243564d1de"
     },
     "gcp:org_policy:managed": {
       "url": "https://cloud.google.com/resource-manager/docs/organization-policy/org-policy-constraints",
-      "fetchedAtUtc": "2026-12-03T01:00:54Z",
-      "sha256": "9ecab72ecb316c76c262a13468d51c97220895b0e290bbcb188a7b913d48ed8e"
+      "fetchedAtUtc": "2026-12-04T17:14:30Z",
+      "sha256": "3cc11bc3e2859ca5f984de6e253b851361a0982cf72e400474ae10e5a5276108"
     }
   }
 }

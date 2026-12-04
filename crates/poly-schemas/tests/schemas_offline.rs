@@ -122,7 +122,7 @@ custom_constraints_doc = "https://mock.gcp/custom.html"
     );
     responses.insert(
         "https://mock.gcp/managed.html".to_owned(),
-        "gcp.resourceLocations storage.publicAccessPrevention storage.uniformBucketLevelAccess compute.vmExternalIpAccess iam.disableServiceAccountKeyCreation gcp.restrictServiceUsage iam.allowedPolicyMemberDomains sql.restrictPublicIp".to_owned(),
+        "gcp.resourceLocations storage.publicAccessPrevention storage.uniformBucketLevelAccess compute.vmExternalIpAccess iam.disableServiceAccountKeyCreation gcp.restrictServiceUsage iam.allowedPolicyMemberDomains sql.restrictPublicIp cloudkms.disableBeforeDestroy compute.skipDefaultNetworkCreation compute.requireShieldedVm compute.disableSerialPortAccess".to_owned(),
     );
     responses.insert(
         "https://mock.gcp/custom.html".to_owned(),

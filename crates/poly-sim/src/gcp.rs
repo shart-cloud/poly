@@ -17,7 +17,9 @@
 //!   member customer ID). `in:` / `under:` values on the latter three are unsimulated.
 //! - Managed boolean constraints with a simulation hook: `storage.publicAccessPrevention`,
 //!   `storage.uniformBucketLevelAccess`, `sql.restrictPublicIp` and
-//!   `iam.disableServiceAccountKeyCreation`.
+//!   `iam.disableServiceAccountKeyCreation`, `cloudkms.disableBeforeDestroy`,
+//!   `compute.skipDefaultNetworkCreation`, `compute.requireShieldedVm` and
+//!   `compute.disableSerialPortAccess`.
 //! - Anything else is reported as unsimulated (fail-closed).
 
 use std::collections::BTreeSet;
@@ -41,6 +43,13 @@ pub const DISABLE_SA_KEY_CREATION: &str = "constraints/iam.disableServiceAccount
 pub const VM_EXTERNAL_IP_ACCESS: &str = "constraints/compute.vmExternalIpAccess";
 pub const RESTRICT_SERVICE_USAGE: &str = "constraints/gcp.restrictServiceUsage";
 pub const ALLOWED_POLICY_MEMBER_DOMAINS: &str = "constraints/iam.allowedPolicyMemberDomains";
+pub const KMS_DISABLE_BEFORE_DESTROY: &str = "constraints/cloudkms.disableBeforeDestroy";
+pub const SKIP_DEFAULT_NETWORK_CREATION: &str = "constraints/compute.skipDefaultNetworkCreation";
+pub const REQUIRE_SHIELDED_VM: &str = "constraints/compute.requireShieldedVm";
+pub const DISABLE_SERIAL_PORT_ACCESS: &str = "constraints/compute.disableSerialPortAccess";
+const CRYPTO_KEY_VERSION: &str = "cloudkms.googleapis.com/CryptoKeyVersion";
+const COMPUTE_NETWORK: &str = "compute.googleapis.com/Network";
+const DELETE: &[&str] = &["DELETE"];
 const BUCKET: &str = "storage.googleapis.com/Bucket";
 const SQL_INSTANCE: &str = "sqladmin.googleapis.com/Instance";
 const SERVICE_ACCOUNT_KEY: &str = "iam.googleapis.com/ServiceAccountKey";
@@ -298,6 +307,10 @@ fn managed_boolean_violation(
         UNIFORM_BUCKET_LEVEL_ACCESS => bucket_uniform_access,
         SQL_RESTRICT_PUBLIC_IP => sql_public_ip,
         DISABLE_SA_KEY_CREATION => service_account_key_creation,
+        KMS_DISABLE_BEFORE_DESTROY => kms_destroy_requires_disabled,
+        SKIP_DEFAULT_NETWORK_CREATION => default_network_creation,
+        REQUIRE_SHIELDED_VM => shielded_vm_required,
+        DISABLE_SERIAL_PORT_ACCESS => serial_port_access,
         _ => return None,
     };
     Some(hook(request))
@@ -373,6 +386,76 @@ fn service_account_key_creation(request: &GcpRequest<'_>) -> Result<Option<Strin
     Ok(Some(format!(
         "service account key creation with keyType {key_type:?} (only SYSTEM_MANAGED is permitted)"
     )))
+}
+
+/// Destroying a `CryptoKeyVersion` (modelled as `DELETE`) requires it to be `DISABLED` first.
+fn kms_destroy_requires_disabled(request: &GcpRequest<'_>) -> Result<Option<String>, String> {
+    if !request.is(CRYPTO_KEY_VERSION, DELETE) {
+        return Ok(None);
+    }
+    let state = request.resource.get("state").and_then(Value::as_str);
+    Ok(
+        (!state.is_some_and(|s| s.eq_ignore_ascii_case("DISABLED"))).then(|| {
+            format!("CryptoKeyVersion destroy while state is {state:?}; it must be DISABLED first")
+        }),
+    )
+}
+
+/// The project-bootstrap default network is an auto-mode VPC named `default`; the constraint
+/// skips creating it. Custom networks (any other name or custom-mode subnets) are unaffected.
+fn default_network_creation(request: &GcpRequest<'_>) -> Result<Option<String>, String> {
+    if !request.is(COMPUTE_NETWORK, CREATE) {
+        return Ok(None);
+    }
+    let name = request.resource.get("name").and_then(Value::as_str);
+    let auto = request
+        .resource
+        .get("autoCreateSubnetworks")
+        .and_then(Value::as_bool);
+    Ok((name == Some("default") && auto != Some(false))
+        .then(|| "creation of the auto-mode `default` VPC network is skipped".to_owned()))
+}
+
+/// New VMs must enable Secure Boot, vTPM and Integrity Monitoring (`shieldedInstanceConfig`).
+fn shielded_vm_required(request: &GcpRequest<'_>) -> Result<Option<String>, String> {
+    if !request.is(COMPUTE_INSTANCE, CREATE) {
+        return Ok(None);
+    }
+    let config = request.resource.get("shieldedInstanceConfig");
+    let missing: Vec<&str> = [
+        "enableSecureBoot",
+        "enableVtpm",
+        "enableIntegrityMonitoring",
+    ]
+    .into_iter()
+    .filter(|flag| config.and_then(|c| c.get(*flag)).and_then(Value::as_bool) != Some(true))
+    .collect();
+    Ok((!missing.is_empty())
+        .then(|| format!("Shielded VM option(s) not enabled: {}", missing.join(", "))))
+}
+
+/// Instance metadata `serial-port-enable` set to `true` / `1` enables interactive serial access.
+fn serial_port_access(request: &GcpRequest<'_>) -> Result<Option<String>, String> {
+    if !request.is(COMPUTE_INSTANCE, CREATE_OR_UPDATE) {
+        return Ok(None);
+    }
+    let items = match request
+        .resource
+        .get("metadata")
+        .and_then(|m| m.get("items"))
+    {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items,
+        Some(other) => return Err(format!("metadata.items must be an array, got {other}")),
+    };
+    let enabled = items.iter().any(|item| {
+        item.get("key").and_then(Value::as_str) == Some("serial-port-enable")
+            && item
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    });
+    Ok(enabled.then(|| "instance metadata enables `serial-port-enable`".to_owned()))
 }
 
 /// `(policy value, request value) -> matches` for one managed list constraint.
@@ -736,6 +819,67 @@ mod tests {
             Some(Err(e)) => panic!("{e}"),
             None => panic!("no hook for {constraint}"),
         }
+    }
+
+    #[test]
+    fn v07_compute_and_kms_hooks() {
+        let destroy = |state: &str| json!({"name": "k/1", "state": state});
+        let enabled = destroy("ENABLED");
+        let disabled = destroy("DISABLED");
+        let kms = |method: &str, r: &Value| {
+            boolean(
+                KMS_DISABLE_BEFORE_DESTROY,
+                &request(CRYPTO_KEY_VERSION, method, r),
+            )
+        };
+        assert!(kms("DELETE", &enabled).is_some());
+        assert!(kms("DELETE", &disabled).is_none());
+        assert!(kms("UPDATE", &enabled).is_none());
+
+        let net = |r: &Value| {
+            boolean(
+                SKIP_DEFAULT_NETWORK_CREATION,
+                &request(COMPUTE_NETWORK, "CREATE", r),
+            )
+        };
+        assert!(net(&json!({"name": "default", "autoCreateSubnetworks": true})).is_some());
+        assert!(net(&json!({"name": "default"})).is_some());
+        assert!(net(&json!({"name": "prod-vpc", "autoCreateSubnetworks": false})).is_none());
+
+        let shielded = json!({"shieldedInstanceConfig": {"enableSecureBoot": true,
+            "enableVtpm": true, "enableIntegrityMonitoring": true}});
+        let partial = json!({"shieldedInstanceConfig": {"enableSecureBoot": false,
+            "enableVtpm": true, "enableIntegrityMonitoring": true}});
+        let vm = |method: &str, r: &Value| {
+            boolean(REQUIRE_SHIELDED_VM, &request(COMPUTE_INSTANCE, method, r))
+        };
+        assert!(vm("CREATE", &shielded).is_none());
+        assert!(vm("CREATE", &partial).is_some());
+        assert!(vm("CREATE", &json!({})).is_some());
+        assert!(vm("UPDATE", &partial).is_none());
+
+        let serial = |value: &str| json!({"metadata": {"items": [{"key": "serial-port-enable", "value": value}]}});
+        let port = |r: &Value| {
+            boolean(
+                DISABLE_SERIAL_PORT_ACCESS,
+                &request(COMPUTE_INSTANCE, "CREATE", r),
+            )
+        };
+        assert!(port(&serial("TRUE")).is_some());
+        assert!(port(&serial("1")).is_some());
+        assert!(port(&serial("false")).is_none());
+        assert!(port(&json!({})).is_none());
+        assert!(
+            managed_boolean_violation(
+                DISABLE_SERIAL_PORT_ACCESS,
+                &request(
+                    COMPUTE_INSTANCE,
+                    "CREATE",
+                    &json!({"metadata": {"items": 3}})
+                )
+            )
+            .is_some_and(|r| r.is_err())
+        );
     }
 
     #[test]

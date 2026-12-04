@@ -1008,6 +1008,151 @@ fn lower_enforce_data_perimeter(
 }
 
 // ---------------------------------------------------------------------------
+// v0.7 preventive controls
+// ---------------------------------------------------------------------------
+
+/// Fail closed (`E_SCHEMA_DRIFT`) unless every action / condition key is in the live SCP catalog.
+fn validate_scp_catalog(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    actions: &[&str],
+    keys: &[&str],
+) -> Result<(), Box<Diagnostic>> {
+    for action in actions {
+        if let Err(msg) = ctx.schemas.validate_aws_action(action, false) {
+            return err(schema_drift(policy, msg));
+        }
+    }
+    for key in keys {
+        if let Err(msg) = ctx.schemas.validate_aws_condition_key(key, false) {
+            return err(schema_drift(policy, msg));
+        }
+    }
+    Ok(())
+}
+
+/// KMS key-destruction actions denied by `protect_kms_keys` (`kms:PutKeyPolicy` is opt-in).
+const KMS_DESTRUCTION_ACTIONS: [&str; 3] = [
+    "kms:DisableKey",
+    "kms:DisableKeyRotation",
+    "kms:ScheduleKeyDeletion",
+];
+const KMS_PUT_KEY_POLICY: &str = "kms:PutKeyPolicy";
+
+fn lower_protect_kms_keys(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    protect_key_policy: bool,
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let mut actions: Vec<&str> = KMS_DESTRUCTION_ACTIONS.to_vec();
+    if protect_key_policy {
+        actions.push(KMS_PUT_KEY_POLICY);
+    }
+    validate_scp_catalog(ctx, policy, &actions, &[])?;
+    Ok(PolicyStatements {
+        scp: vec![raw(
+            "DenyKmsKeyDestruction",
+            deny(str_array(actions), false, Map::new()),
+        )],
+        rcp: Vec::new(),
+    })
+}
+
+const KEY_IMDS_TOKENS: &str = "ec2:MetadataHttpTokens";
+const KEY_IMDS_HOP_LIMIT: &str = "ec2:MetadataHttpPutResponseHopLimit";
+/// `ec2:MetadataHttp*` keys are only present on the instance resource of `ec2:RunInstances`.
+const EC2_INSTANCE_RESOURCE: &str = "arn:aws:ec2:*:*:instance/*";
+
+fn lower_require_imdsv2(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    max_hop_limit: Option<u32>,
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let mut keys = vec![KEY_IMDS_TOKENS];
+    if max_hop_limit.is_some() {
+        keys.push(KEY_IMDS_HOP_LIMIT);
+    }
+    validate_scp_catalog(
+        ctx,
+        policy,
+        &["ec2:RunInstances", "ec2:ModifyInstanceMetadataOptions"],
+        &keys,
+    )?;
+    let tokens_not_required = || {
+        condition(vec![(
+            "StringNotEquals",
+            KEY_IMDS_TOKENS.to_owned(),
+            text("required"),
+        )])
+    };
+    let mut out = PolicyStatements::default();
+    out.scp.push(raw(
+        "DenyImdsV1RunInstances",
+        deny_on_resources(
+            str_array(["ec2:RunInstances"]),
+            false,
+            text(EC2_INSTANCE_RESOURCE),
+            tokens_not_required(),
+        ),
+    ));
+    out.scp.push(raw(
+        "DenyImdsV1ModifyOptions",
+        deny(
+            str_array(["ec2:ModifyInstanceMetadataOptions"]),
+            false,
+            tokens_not_required(),
+        ),
+    ));
+    if let Some(limit) = max_hop_limit {
+        out.scp.push(raw(
+            "DenyImdsHopLimitExceeded",
+            deny_on_resources(
+                str_array(["ec2:RunInstances"]),
+                false,
+                text(EC2_INSTANCE_RESOURCE),
+                condition(vec![(
+                    "NumericGreaterThan",
+                    KEY_IMDS_HOP_LIMIT.to_owned(),
+                    Value::String(limit.to_string()),
+                )]),
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Snapshot / EBS account-default weakening actions denied by `blockPublicSnapshots`.
+const EBS_DEFAULT_WEAKENING_ACTIONS: [&str; 2] = [
+    "ec2:DisableEbsEncryptionByDefault",
+    "ec2:DisableSnapshotBlockPublicAccess",
+];
+
+/// `require_shielded_vm` has no AWS SCP equivalent; the capability matrix reports it as partial.
+fn lower_harden_compute_runtime(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    block_default_vpc: bool,
+    block_public_snapshots: bool,
+) -> Result<PolicyStatements, Box<Diagnostic>> {
+    let mut out = PolicyStatements::default();
+    if block_default_vpc {
+        validate_scp_catalog(ctx, policy, &["ec2:CreateDefaultVpc"], &[])?;
+        out.scp.push(raw(
+            "DenyCreateDefaultVpc",
+            deny(str_array(["ec2:CreateDefaultVpc"]), false, Map::new()),
+        ));
+    }
+    if block_public_snapshots {
+        validate_scp_catalog(ctx, policy, &EBS_DEFAULT_WEAKENING_ACTIONS, &[])?;
+        out.scp.push(raw(
+            "DenyDisableSnapshotAndEbsDefaults",
+            deny(str_array(EBS_DEFAULT_WEAKENING_ACTIONS), false, Map::new()),
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Escape hatches
 // ---------------------------------------------------------------------------
 
@@ -1169,6 +1314,20 @@ fn lower_policy(
             services,
             *require_secure_transport,
         )?,
+        ControlIntent::ProtectKmsKeys { protect_key_policy } => {
+            lower_protect_kms_keys(ctx, policy, *protect_key_policy)?
+        }
+        ControlIntent::RequireImdsv2 { max_hop_limit } => {
+            lower_require_imdsv2(ctx, policy, *max_hop_limit)?
+        }
+        // `require_shielded_vm` is GCP-only.
+        ControlIntent::HardenComputeRuntime {
+            block_default_vpc,
+            block_public_snapshots,
+            ..
+        } => {
+            lower_harden_compute_runtime(ctx, policy, *block_default_vpc, *block_public_snapshots)?
+        }
     };
 
     // Fail closed (ADR 0004): an approved AWS item must never lower to nothing.

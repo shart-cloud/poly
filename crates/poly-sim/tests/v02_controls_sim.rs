@@ -1,6 +1,9 @@
-//! v0.2 control simulation hooks: every Azure / GCP vector of the five v0.2 conformance suites
-//! runs against hand-built bundles that use the new Azure built-ins and GCP managed
-//! constraints, plus edge cases for effects, inheritance, reset and time-bound rules.
+//! v0.2 / v0.7 control simulation hooks: every Azure / GCP vector of the five v0.2 conformance
+//! suites, and every vector of the three v0.7 suites (`protect_kms_keys`, `require_imdsv2`,
+//! `harden_compute_runtime`), runs against hand-built bundles that use the new SCP condition
+//! operators, Azure built-ins and GCP managed constraints, plus edge cases for effects,
+//! inheritance, reset and time-bound rules. (`poly-core` tests run the same suites against the
+//! *compiled* bundles.)
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,13 +18,15 @@ use poly_ir::{
     PolicyBundle,
 };
 use poly_sim::azure::{
+    BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS, BUILTIN_KEYVAULT_DELETION_PROTECTION,
     BUILTIN_NETWORK_PUBLIC_IP_NIC_DENY, BUILTIN_STORAGE_ALLOW_SHARED_KEY_AUDIT,
     BUILTIN_STORAGE_DISABLE_PUBLIC_NETWORK, BUILTIN_STORAGE_HTTPS_ONLY_AUDIT,
     BUILTIN_STORAGE_MIN_TLS_AUDIT,
 };
 use poly_sim::gcp::{
-    ALLOWED_POLICY_MEMBER_DOMAINS, DISABLE_SA_KEY_CREATION, RESTRICT_SERVICE_USAGE,
-    SQL_RESTRICT_PUBLIC_IP, VM_EXTERNAL_IP_ACCESS,
+    ALLOWED_POLICY_MEMBER_DOMAINS, DISABLE_SA_KEY_CREATION, DISABLE_SERIAL_PORT_ACCESS,
+    KMS_DISABLE_BEFORE_DESTROY, REQUIRE_SHIELDED_VM, RESTRICT_SERVICE_USAGE,
+    SKIP_DEFAULT_NETWORK_CREATION, SQL_RESTRICT_PUBLIC_IP, VM_EXTERNAL_IP_ACCESS,
 };
 use poly_sim::{SimResult, evaluate_vector};
 
@@ -742,4 +747,335 @@ fn unmodelled_shapes_fail_closed() {
         &vm("prod-vm", true, NOW),
         "no simulation hook for managed constraint",
     );
+}
+
+// ---------------------------------------------------------------------------
+// v0.7 controls: protect_kms_keys, require_imdsv2, harden_compute_runtime
+// ---------------------------------------------------------------------------
+
+const BREAK_GLASS: &str = "arn:aws:iam::*:role/OrgBreakGlass*";
+const SANDBOX_ORG_PATH: &str = "o-org1234567/r-ab12/ou-ab12-sand0002/*";
+const SANDBOX_FOLDER: &str = "folders/111222333";
+const V07_EXPIRY: &str = "2027-06-01T00:00:00Z";
+
+/// A lowered SCP statement in its guarded form: the main `Deny` excludes break-glass and the
+/// sandbox OU, and its `AfterWaiver` twin re-applies to the sandbox OU once the waiver expires.
+fn guarded(sid: &str, actions: &[&str], resource: &str, condition: Value) -> [Value; 2] {
+    let mut main = condition.clone();
+    main["ArnNotLike"] = json!({"aws:PrincipalArn": [BREAK_GLASS]});
+    main["StringNotLike"] = json!({"aws:PrincipalOrgPaths": [SANDBOX_ORG_PATH]});
+    let mut after = condition;
+    after["ArnNotLike"] = json!({"aws:PrincipalArn": [BREAK_GLASS]});
+    after["StringLike"] = json!({"aws:PrincipalOrgPaths": [SANDBOX_ORG_PATH]});
+    after["DateGreaterThan"] = json!({"aws:CurrentTime": V07_EXPIRY});
+    let stmt = |sid: String, cond: Value| {
+        json!({"Sid": sid, "Effect": "Deny", "Action": actions, "Resource": resource,
+               "Condition": cond})
+    };
+    [
+        stmt(sid.to_owned(), main),
+        stmt(format!("{sid}AfterWaiver"), after),
+    ]
+}
+
+/// One root-attached SCP slot holding `statements`.
+fn with_root_scp(bundle: &mut PolicyBundle, statements: Vec<Value>) {
+    let document = json!({"Version": "2012-10-17", "Statement": statements}).to_string();
+    bundle.aws = from(json!({
+        "scps": [{
+            "logicalId": "aws_scp_r_ab12_slot_0", "name": "poly-r-ab12-0",
+            "description": "v0.7", "policyType": "SERVICE_CONTROL_POLICY",
+            "documentJson": document, "byteLen": document.len(),
+            "sourcePolicyIds": ["v07"], "statementIds": []
+        }],
+        "rcps": [],
+        "attachments": [{
+            "logicalId": "aws_attach_r_ab12_scp_0", "policyLogicalId": "aws_scp_r_ab12_slot_0",
+            "targetId": "r-ab12", "policyType": "SERVICE_CONTROL_POLICY"
+        }]
+    }));
+}
+
+/// Direct built-in assignment at `mg-root` plus the sandbox waiver's exemption.
+fn with_azure_builtin(bundle: &mut PolicyBundle, logical_id: &str, guid: &str) {
+    bundle
+        .azure
+        .assignments
+        .push(builtin(logical_id, "mg-root", guid, deny_effect()));
+    bundle.azure.exemptions.push(from(json!({
+        "logicalId": format!("{logical_id}_exempt"), "name": format!("{logical_id}-exempt"),
+        "scopeId": "mg-sandbox", "assignmentLogicalId": logical_id, "category": "Waiver",
+        "expiresOn": V07_EXPIRY, "description": "sandbox waiver", "waiverId": "wv-sandbox"
+    })));
+}
+
+/// Org-level `enforce: true` plus the sandbox folder's time-bound waiver override.
+fn with_waived_constraint(bundle: &mut PolicyBundle, constraint: &str) {
+    let id = constraint.replace(['/', '.'], "_");
+    bundle.gcp.org_policies.push(enforce(&id, constraint));
+    bundle.gcp.org_policies.push(org_policy(
+        &format!("{id}_sandbox"),
+        SANDBOX_FOLDER,
+        constraint,
+        json!([
+            {"conditionCel": format!("request.time < timestamp('{V07_EXPIRY}')"), "enforce": false},
+            {"enforce": true}
+        ]),
+    ));
+}
+
+fn tokens_not_required() -> Value {
+    json!({"StringNotEquals": {"ec2:MetadataHttpTokens": "required"}})
+}
+
+/// Hand-built bundle carrying all three v0.7 controls on every cloud (mirrors the lowering).
+fn v07_bundle() -> PolicyBundle {
+    let mut b = empty_bundle();
+    let instance = "arn:aws:ec2:*:*:instance/*";
+    let mut scp = Vec::new();
+    scp.extend(guarded(
+        "DenyKmsKeyDestruction",
+        &[
+            "kms:DisableKey",
+            "kms:DisableKeyRotation",
+            "kms:PutKeyPolicy",
+            "kms:ScheduleKeyDeletion",
+        ],
+        "*",
+        json!({}),
+    ));
+    scp.extend(guarded(
+        "DenyImdsV1RunInstances",
+        &["ec2:RunInstances"],
+        instance,
+        tokens_not_required(),
+    ));
+    scp.extend(guarded(
+        "DenyImdsV1ModifyOptions",
+        &["ec2:ModifyInstanceMetadataOptions"],
+        "*",
+        tokens_not_required(),
+    ));
+    scp.extend(guarded(
+        "DenyImdsHopLimitExceeded",
+        &["ec2:RunInstances"],
+        instance,
+        json!({"NumericGreaterThan": {"ec2:MetadataHttpPutResponseHopLimit": "2"}}),
+    ));
+    scp.extend(guarded(
+        "DenyCreateDefaultVpc",
+        &["ec2:CreateDefaultVpc"],
+        "*",
+        json!({}),
+    ));
+    scp.extend(guarded(
+        "DenyDisableSnapshotAndEbsDefaults",
+        &[
+            "ec2:DisableEbsEncryptionByDefault",
+            "ec2:DisableSnapshotBlockPublicAccess",
+        ],
+        "*",
+        json!({}),
+    ));
+    with_root_scp(&mut b, scp);
+    with_azure_builtin(&mut b, "az_kv", BUILTIN_KEYVAULT_DELETION_PROTECTION);
+    with_azure_builtin(
+        &mut b,
+        "az_disk",
+        BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS,
+    );
+    for constraint in [
+        KMS_DISABLE_BEFORE_DESTROY,
+        SKIP_DEFAULT_NETWORK_CREATION,
+        REQUIRE_SHIELDED_VM,
+        DISABLE_SERIAL_PORT_ACCESS,
+    ] {
+        with_waived_constraint(&mut b, constraint);
+    }
+    b
+}
+
+#[test]
+fn every_v07_vector_passes_against_a_hand_built_bundle() {
+    let bundle = v07_bundle();
+    let expected_counts = [
+        ("protect_kms_keys", 20),
+        ("require_imdsv2", 12),
+        ("harden_compute_runtime", 24),
+    ];
+    let mut failures = String::new();
+    let mut total = 0;
+    for (control, count) in expected_counts {
+        let suite = suite(control);
+        assert_eq!(suite.control, control);
+        assert_eq!(
+            suite.vectors.len(),
+            count,
+            "{control}: vector count changed"
+        );
+        for vector in &suite.vectors {
+            let result = evaluate_vector(&bundle, vector);
+            assert!(
+                result.unsimulated.is_empty(),
+                "{control}/{}: {}",
+                vector.id,
+                result.failure_report()
+            );
+            failures.push_str(&result.failure_report());
+            total += 1;
+        }
+    }
+    assert!(failures.is_empty(), "v0.7 vector failures:\n{failures}");
+    assert_eq!(total, 56);
+}
+
+#[test]
+fn v07_suites_cover_every_supported_cloud_with_deny_allow_and_waiver_vectors() {
+    for (control, clouds) in [
+        (
+            "protect_kms_keys",
+            &[Cloud::Aws, Cloud::Azure, Cloud::Gcp][..],
+        ),
+        ("require_imdsv2", &[Cloud::Aws][..]),
+        (
+            "harden_compute_runtime",
+            &[Cloud::Aws, Cloud::Azure, Cloud::Gcp][..],
+        ),
+    ] {
+        let suite = suite(control);
+        for cloud in clouds {
+            let of_cloud: Vec<_> = suite.vectors.iter().filter(|v| v.cloud == *cloud).collect();
+            for (needle, expected) in [
+                ("-deny-", ExpectedDecision::Deny),
+                ("-allow-", ExpectedDecision::Allow),
+                ("sandbox-waiver-before-expiry", ExpectedDecision::Allow),
+                ("sandbox-waiver-after-expiry", ExpectedDecision::Deny),
+            ] {
+                assert!(
+                    of_cloud
+                        .iter()
+                        .any(|v| v.id.contains(needle) && v.expected == expected),
+                    "{control}/{cloud:?}: no `{needle}` {expected:?} vector"
+                );
+            }
+        }
+        if *clouds == [Cloud::Aws] {
+            assert!(suite.vectors.iter().all(|v| v.cloud == Cloud::Aws));
+        }
+    }
+}
+
+#[test]
+fn imds_hop_limit_is_compared_numerically() {
+    let mut b = empty_bundle();
+    let mut scp = Vec::new();
+    scp.extend(guarded(
+        "DenyImdsHopLimitExceeded",
+        &["ec2:RunInstances"],
+        "arn:aws:ec2:*:*:instance/*",
+        json!({"NumericGreaterThan": {"ec2:MetadataHttpPutResponseHopLimit": "2"}}),
+    ));
+    with_root_scp(&mut b, scp);
+    let launch = |hop: Value| -> ConformanceVector {
+        from(json!({
+            "id": "hop", "description": "hop limit", "cloud": "aws",
+            "targetPath": ["r-ab12", "ou-ab12-prod0001"], "nowUtc": "2026-12-02T00:00:00Z",
+            "expected": "deny",
+            "input": {"kind": "aws_api_call",
+                      "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+                      "action": "ec2:RunInstances",
+                      "resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+                      "context": {"ec2:MetadataHttpPutResponseHopLimit": hop},
+                      "isRcpCheck": false}
+        }))
+    };
+    // "10" > "2" numerically even though it sorts lower as a string.
+    assert_eq!(decision(&b, &launch(json!(10))), ExpectedDecision::Deny);
+    assert_eq!(decision(&b, &launch(json!("10"))), ExpectedDecision::Deny);
+    assert_eq!(decision(&b, &launch(json!(2))), ExpectedDecision::Allow);
+    assert_eq!(decision(&b, &launch(json!(1))), ExpectedDecision::Allow);
+    // A non-numeric hop limit cannot be compared: fail closed as unsimulated.
+    let result = evaluate_vector(&b, &launch(json!("two")));
+    assert!(!result.unsimulated.is_empty(), "{:#?}", result.trace);
+}
+
+#[test]
+fn v07_azure_builtins_default_to_audit_and_allow() {
+    let mut b = empty_bundle();
+    b.azure.assignments = vec![
+        builtin(
+            "kv",
+            "mg-root",
+            BUILTIN_KEYVAULT_DELETION_PROTECTION,
+            json!({}),
+        ),
+        builtin(
+            "disk",
+            "mg-root",
+            BUILTIN_COMPUTE_DISK_PUBLIC_NETWORK_ACCESS,
+            json!({}),
+        ),
+    ];
+    for (resource_type, props) in [
+        (
+            "Microsoft.KeyVault/vaults",
+            json!({"enableSoftDelete": false}),
+        ),
+        (
+            "Microsoft.Compute/disks",
+            json!({"networkAccessPolicy": "AllowAll"}),
+        ),
+    ] {
+        let result = evaluate_vector(&b, &azure_vector(resource_type, props));
+        assert_eq!(result.decision, ExpectedDecision::Allow, "{resource_type}");
+        assert!(result.unsimulated.is_empty());
+        assert!(
+            trace_contains(&result, "effect `Audit` is not preventive"),
+            "{:#?}",
+            result.trace
+        );
+    }
+}
+
+#[test]
+fn v07_gcp_constraints_apply_only_to_their_resource_types() {
+    let mut b = empty_bundle();
+    for constraint in [
+        KMS_DISABLE_BEFORE_DESTROY,
+        SKIP_DEFAULT_NETWORK_CREATION,
+        REQUIRE_SHIELDED_VM,
+        DISABLE_SERIAL_PORT_ACCESS,
+    ] {
+        b.gcp
+            .org_policies
+            .push(enforce(&constraint.replace(['/', '.'], "_"), constraint));
+    }
+    let now = "2026-12-02T00:00:00Z";
+    // Updating an unshielded VM is out of scope for requireShieldedVm (CREATE only).
+    let update = gcp_vector(
+        "UPDATE",
+        "compute.googleapis.com/Instance",
+        json!({"name": "vm"}),
+        now,
+    );
+    assert_eq!(decision(&b, &update), ExpectedDecision::Allow);
+    // Enabling the serial port on an existing VM is denied.
+    let serial = gcp_vector(
+        "UPDATE",
+        "compute.googleapis.com/Instance",
+        json!({"name": "vm", "metadata": {"items": [{"key": "serial-port-enable", "value": "1"}]}}),
+        now,
+    );
+    assert_eq!(decision(&b, &serial), ExpectedDecision::Deny);
+    // Disabling (not destroying) a key version is always allowed.
+    let disable = gcp_vector(
+        "UPDATE",
+        "cloudkms.googleapis.com/CryptoKeyVersion",
+        json!({"name": "k/1", "state": "DISABLED"}),
+        now,
+    );
+    assert_eq!(decision(&b, &disable), ExpectedDecision::Allow);
+    // Without the constraints bound, the same violations are allowed.
+    let unbound = empty_bundle();
+    assert_eq!(decision(&unbound, &serial), ExpectedDecision::Allow);
 }

@@ -452,6 +452,80 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Prevent cryptographic key destruction, disabling, or deletion-protection bypass.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "protect_kms_keys"
+              ]
+            },
+            "protectKeyPolicy": {
+              "description": "AWS only: additionally deny `kms:PutKeyPolicy` by non-break-glass principals.",
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Require IMDSv2 token-authenticated instance metadata (prevents SSRF credential theft).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "require_imdsv2"
+              ]
+            },
+            "maxHopLimit": {
+              "description": "Optional maximum PUT response hop limit (`ec2:MetadataHttpPutResponseHopLimit`, e.g. 1 or 2).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Harden compute runtime defaults: block default VPCs, public snapshots/disk export, and require Shielded VMs.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "blockDefaultVpc": {
+              "default": true,
+              "type": "boolean"
+            },
+            "blockPublicSnapshots": {
+              "default": true,
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "harden_compute_runtime"
+              ]
+            },
+            "requireShieldedVm": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         }
       ]
     },

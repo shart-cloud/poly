@@ -55,6 +55,10 @@ const SQL_RESTRICT_PUBLIC_IP: &str = "constraints/sql.restrictPublicIp";
 const DISABLE_SA_KEY_CREATION: &str = "constraints/iam.disableServiceAccountKeyCreation";
 const RESTRICT_SERVICE_USAGE: &str = "constraints/gcp.restrictServiceUsage";
 const ALLOWED_POLICY_MEMBER_DOMAINS: &str = "constraints/iam.allowedPolicyMemberDomains";
+const KMS_DISABLE_BEFORE_DESTROY: &str = "constraints/cloudkms.disableBeforeDestroy";
+const SKIP_DEFAULT_NETWORK_CREATION: &str = "constraints/compute.skipDefaultNetworkCreation";
+const REQUIRE_SHIELDED_VM: &str = "constraints/compute.requireShieldedVm";
+const DISABLE_SERIAL_PORT_ACCESS: &str = "constraints/compute.disableSerialPortAccess";
 const METHODS_CREATE_UPDATE: &[&str] = &["CREATE", "UPDATE"];
 const METHODS_UPDATE_DELETE: &[&str] = &["UPDATE", "DELETE"];
 /// GCP limits custom constraint IDs (`custom.<id>`) to 70 characters in total.
@@ -538,7 +542,63 @@ fn lower_policy(
                 },
             ))
         }
+        ControlIntent::ProtectKmsKeys { .. } => {
+            enforced_managed(ctx, pol, &[KMS_DISABLE_BEFORE_DESTROY])
+        }
+        ControlIntent::RequireImdsv2 { .. } => Err(unsupported(
+            &pol.id,
+            "the GCE metadata server is header-gated natively (`Metadata-Flavor: Google`) and has no IMDSv1/v2 Org Policy constraint",
+        )),
+        ControlIntent::HardenComputeRuntime {
+            block_default_vpc,
+            require_shielded_vm,
+            ..
+        } => {
+            let mut constraints: Vec<&str> = Vec::new();
+            if *block_default_vpc {
+                constraints.push(SKIP_DEFAULT_NETWORK_CREATION);
+            }
+            if *require_shielded_vm {
+                constraints.extend([REQUIRE_SHIELDED_VM, DISABLE_SERIAL_PORT_ACCESS]);
+            }
+            if constraints.is_empty() {
+                return Err(unsupported(
+                    &pol.id,
+                    "GCP enforces `harden_compute_runtime` only via `blockDefaultVpc` (compute.skipDefaultNetworkCreation) and `requireShieldedVm` (compute.requireShieldedVm + compute.disableSerialPortAccess)",
+                ));
+            }
+            enforced_managed(ctx, pol, &constraints)
+        }
     }
+}
+
+/// `enforce: true` bindings for managed boolean constraints, each verified against the live
+/// SchemaPack up front (`E_SCHEMA_DRIFT`) so a retired constraint fails closed at lowering.
+fn enforced_managed(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    constraints: &[&str],
+) -> Result<PolicyLowering, Box<Diagnostic>> {
+    let mut out = PolicyLowering::default();
+    for constraint in constraints {
+        if let Err(msg) = ctx.schemas.validate_gcp_managed_constraint(constraint) {
+            return Err(Box::new(Diagnostic {
+                code: DiagnosticCode::E_SCHEMA_DRIFT,
+                severity: DiagnosticSeverity::Error,
+                policy_id: Some(pol.id.clone()),
+                cloud: Some(Cloud::Gcp),
+                scope: None,
+                source_span: pol.source_span.clone(),
+                message: format!("policy `{}`: {msg}", pol.id),
+                remediation: Some(
+                    "Refresh the SchemaPack (`make schemas-live`) so `gcp.managedConstraints` lists the constraint."
+                        .to_owned(),
+                ),
+            }));
+        }
+        out.bindings.push(((*constraint).to_owned(), enforced()));
+    }
+    Ok(out)
 }
 
 fn lower_block_public_network(

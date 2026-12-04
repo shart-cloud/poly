@@ -230,6 +230,29 @@ fn sample_spec() -> PolicySpec {
                     require_secure_transport: true,
                 },
             ),
+            simple_policy(
+                "protect-kms-keys",
+                "root",
+                ControlIntent::ProtectKmsKeys {
+                    protect_key_policy: true,
+                },
+            ),
+            simple_policy(
+                "require-imdsv2",
+                "root",
+                ControlIntent::RequireImdsv2 {
+                    max_hop_limit: Some(2),
+                },
+            ),
+            simple_policy(
+                "harden-compute-runtime",
+                "root",
+                ControlIntent::HardenComputeRuntime {
+                    block_default_vpc: true,
+                    block_public_snapshots: true,
+                    require_shielded_vm: true,
+                },
+            ),
         ],
     }
 }

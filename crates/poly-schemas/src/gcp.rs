@@ -47,6 +47,22 @@ pub fn required_managed_constraints() -> Vec<(&'static str, GcpConstraintKind)> 
             GcpConstraintKind::List,
         ),
         ("constraints/sql.restrictPublicIp", GcpConstraintKind::Boolean),
+        (
+            "constraints/cloudkms.disableBeforeDestroy",
+            GcpConstraintKind::Boolean,
+        ),
+        (
+            "constraints/compute.skipDefaultNetworkCreation",
+            GcpConstraintKind::Boolean,
+        ),
+        (
+            "constraints/compute.requireShieldedVm",
+            GcpConstraintKind::Boolean,
+        ),
+        (
+            "constraints/compute.disableSerialPortAccess",
+            GcpConstraintKind::Boolean,
+        ),
     ]
 }
 

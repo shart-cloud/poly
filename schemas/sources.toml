@@ -45,6 +45,8 @@ network_public_ip_nic_deny = "built-in-policies/policyDefinitions/Network/Networ
 storage_allow_shared_key_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountAllowSharedKeyAccess_Audit.json"
 storage_min_tls_audit = "built-in-policies/policyDefinitions/Storage/StorageAccountMinimumTLSVersion_Audit.json"
 storage_https_only_audit = "built-in-policies/policyDefinitions/Storage/Storage_AuditForHTTPSEnabled_Audit.json"
+keyvault_deletion_protection = "built-in-policies/policyDefinitions/Key Vault/Recoverable_Audit.json"
+compute_disk_public_network_access = "built-in-policies/policyDefinitions/Compute/Disks_ExportLimitNetworkAccess_Audit.json"
 
 [gcp.org_policy]
 description = "GCP Organization Policy managed constraints and Custom Org Policy supported resource schemas"

@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -1707,4 +1708,205 @@ fn gcp_scope_waiver_on_list_constraint_warns_but_boolean_scope_waiver_does_not()
         "{:#?}",
         out.diagnostics
     );
+}
+
+// ---------------------------------------------------------------------------
+// v0.7 controls: protect_kms_keys, require_imdsv2, harden_compute_runtime
+// ---------------------------------------------------------------------------
+
+const KMS_DISABLE_BEFORE_DESTROY: &str = "constraints/cloudkms.disableBeforeDestroy";
+const SKIP_DEFAULT_NETWORK: &str = "constraints/compute.skipDefaultNetworkCreation";
+const REQUIRE_SHIELDED_VM: &str = "constraints/compute.requireShieldedVm";
+const DISABLE_SERIAL_PORT: &str = "constraints/compute.disableSerialPortAccess";
+const SANDBOX_FOLDER: &str = "folders/111222333";
+const V07_WAIVER_EXPIRY: &str = "2027-06-01T00:00:00Z";
+
+/// Golden-05-shaped GCP org (sandbox bound to `folders/111222333`, as the v0.7 vectors assume).
+fn v07_spec(policies: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "schemaVersion": "policy-spec.v1",
+        "org": {
+            "breakGlass": {
+                "gcpPrincipals": ["serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"]
+            },
+            "scopes": {
+                "root": { "targets": { "gcp": [{ "kind": "organization", "id": ORG }] } },
+                "prod": { "parent": "root", "targets": { "gcp": [{ "kind": "folder", "id": PROD_FOLDER }] } },
+                "sandbox": { "parent": "root", "targets": { "gcp": [{ "kind": "folder", "id": SANDBOX_FOLDER }] } }
+            }
+        },
+        "policies": policies
+    }))
+    .expect("valid v0.7 GCP PolicySpec")
+}
+
+fn v07_policy(id: &str, intent: Value) -> Value {
+    json!({
+        "id": id, "scopes": ["root"], "clouds": ["gcp"], "intent": intent,
+        "onPartial": "allow_with_warning",
+        "waivers": [waiver("sandbox", V07_WAIVER_EXPIRY)]
+    })
+}
+
+fn assert_gcp_vectors(bundle: &PolicyBundle, control: &str, expected: usize) {
+    let suite = gcp_suite(control);
+    assert_eq!(suite.vectors.len(), expected, "{control}: GCP vector count");
+    let report = evaluate_suite(bundle, &suite);
+    assert!(
+        report.all_passed(),
+        "{control}:\n{}",
+        report.failure_report()
+    );
+    assert_eq!(report.passed, expected, "{control}");
+}
+
+#[test]
+fn protect_kms_keys_enforces_disable_before_destroy_with_sandbox_waiver() {
+    let out = compile_spec(&v07_spec(json!([v07_policy(
+        "kms",
+        json!({ "kind": "protect_kms_keys", "protectKeyPolicy": true })
+    )])));
+    let bundle = assert_clean(&out, "kms");
+    assert_eq!(
+        assert_single_rule(org_policy(&bundle, ORG, KMS_DISABLE_BEFORE_DESTROY)).enforce,
+        Some(true)
+    );
+    assert_waiver_override(
+        org_policy(&bundle, SANDBOX_FOLDER, KMS_DISABLE_BEFORE_DESTROY),
+        V07_WAIVER_EXPIRY,
+    );
+    assert!(bundle.gcp.custom_constraints.is_empty());
+    assert_gcp_vectors(&bundle, "protect_kms_keys", 4);
+}
+
+#[test]
+fn harden_compute_runtime_enforces_network_shielded_vm_and_serial_port_constraints() {
+    let out = compile_spec(&v07_spec(json!([v07_policy(
+        "harden",
+        json!({ "kind": "harden_compute_runtime" })
+    )])));
+    let bundle = assert_clean(&out, "harden");
+    for constraint in [
+        SKIP_DEFAULT_NETWORK,
+        REQUIRE_SHIELDED_VM,
+        DISABLE_SERIAL_PORT,
+    ] {
+        let op = org_policy(&bundle, ORG, constraint);
+        assert_eq!(assert_single_rule(op).enforce, Some(true), "{constraint}");
+        assert_eq!(op.source_policy_ids, ["harden"]);
+        assert_waiver_override(
+            org_policy(&bundle, SANDBOX_FOLDER, constraint),
+            V07_WAIVER_EXPIRY,
+        );
+    }
+    assert_eq!(bundle.gcp.org_policies.len(), 6, "{:#?}", bundle.gcp);
+    // `blockPublicSnapshots` has no GCP constraint: Pass 3 reports partial coverage.
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT && d.cloud == Some(Cloud::Gcp)),
+        "{:#?}",
+        out.diagnostics
+    );
+    assert_gcp_vectors(&bundle, "harden_compute_runtime", 8);
+}
+
+#[test]
+fn harden_compute_runtime_emits_only_enabled_gcp_constraints() {
+    let constraints = |intent: Value| -> BTreeSet<String> {
+        let out = compile_spec(&v07_spec(json!([intent_policy("harden", "prod", intent)])));
+        assert_clean(&out, "harden subset")
+            .gcp
+            .org_policies
+            .iter()
+            .map(|p| p.constraint_name.clone())
+            .collect()
+    };
+    assert_eq!(
+        constraints(
+            json!({ "kind": "harden_compute_runtime", "blockDefaultVpc": true,
+                            "blockPublicSnapshots": false, "requireShieldedVm": false })
+        ),
+        BTreeSet::from([SKIP_DEFAULT_NETWORK.to_owned()])
+    );
+    assert_eq!(
+        constraints(
+            json!({ "kind": "harden_compute_runtime", "blockDefaultVpc": false,
+                            "blockPublicSnapshots": false, "requireShieldedVm": true })
+        ),
+        BTreeSet::from([
+            REQUIRE_SHIELDED_VM.to_owned(),
+            DISABLE_SERIAL_PORT.to_owned()
+        ])
+    );
+    // Snapshots-only has nothing GCP can enforce: fail closed.
+    let out = compile_spec(&v07_spec(json!([intent_policy(
+        "harden",
+        "prod",
+        json!({ "kind": "harden_compute_runtime", "blockDefaultVpc": false,
+                "blockPublicSnapshots": true, "requireShieldedVm": false })
+    )])));
+    assert_fails_with(
+        &out,
+        DiagnosticCode::E_UNSUPPORTED_CONTROL,
+        "snapshots only",
+    );
+}
+
+#[test]
+fn require_imdsv2_is_unsupported_on_gcp() {
+    let out = compile_spec(&v07_spec(json!([intent_policy(
+        "imds",
+        "prod",
+        json!({ "kind": "require_imdsv2", "maxHopLimit": 1 })
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_UNSUPPORTED_CONTROL, "imdsv2");
+}
+
+#[test]
+fn v07_controls_compile_together_and_pass_every_gcp_vector() {
+    let out = compile_spec(&v07_spec(json!([
+        v07_policy("kms", json!({ "kind": "protect_kms_keys" })),
+        v07_policy("harden", json!({ "kind": "harden_compute_runtime" }))
+    ])));
+    let bundle = assert_clean(&out, "v07 combined");
+    assert_eq!(bundle.gcp.org_policies.len(), 8, "{:#?}", bundle.gcp);
+    assert_gcp_vectors(&bundle, "protect_kms_keys", 4);
+    assert_gcp_vectors(&bundle, "harden_compute_runtime", 8);
+}
+
+#[test]
+fn v07_managed_constraints_missing_from_schema_pack_fail_with_schema_drift() {
+    for (constraint, intent) in [
+        (
+            KMS_DISABLE_BEFORE_DESTROY,
+            json!({ "kind": "protect_kms_keys" }),
+        ),
+        (
+            SKIP_DEFAULT_NETWORK,
+            json!({ "kind": "harden_compute_runtime" }),
+        ),
+        (
+            DISABLE_SERIAL_PORT,
+            json!({ "kind": "harden_compute_runtime" }),
+        ),
+    ] {
+        let mut pack = schema_pack();
+        pack.gcp.managed_constraints.remove(constraint);
+        let out = compile(
+            &v07_spec(json!([intent_policy("p", "prod", intent)])),
+            &pack,
+            &Lockfile::default(),
+            NOW,
+            &CompileOptions::default(),
+        );
+        assert_fails_with(&out, DiagnosticCode::E_SCHEMA_DRIFT, constraint);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains(constraint)),
+            "{constraint}: {:#?}",
+            out.diagnostics
+        );
+    }
 }

@@ -2192,3 +2192,428 @@ fn balanced_packing_keeps_small_bundles_and_respects_max_slots() {
     assert_eq!(bundle.aws.scps[0].statement_ids.len(), 3);
     assert_eq!(bundle.aws.scps[1].statement_ids.len(), 3);
 }
+
+// ---------------------------------------------------------------------------
+// v0.7 preventive controls: protect_kms_keys, require_imdsv2, harden_compute_runtime
+// ---------------------------------------------------------------------------
+
+/// `(control slug, intent)` specs that exercise every AWS vector in the v0.7 suites.
+fn v07_controls() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "protect_kms_keys",
+            json!({"kind": "protect_kms_keys", "protectKeyPolicy": true}),
+        ),
+        (
+            "require_imdsv2",
+            json!({"kind": "require_imdsv2", "maxHopLimit": 2}),
+        ),
+        (
+            "harden_compute_runtime",
+            json!({"kind": "harden_compute_runtime"}),
+        ),
+    ]
+}
+
+fn sids(bundle: &PolicyBundle) -> Vec<String> {
+    scp_statements(bundle)
+        .iter()
+        .filter_map(|s| s["Sid"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn assert_compile_error(spec: &PolicySpec, code: DiagnosticCode, needle: &str) {
+    let out = compile_default(spec);
+    assert!(out.bundle.is_none(), "{needle}: must fail closed");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == code && d.is_error() && d.message.contains(needle)),
+        "{needle}: expected {code:?}: {:#?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn v07_controls_compile_cleanly_with_break_glass_and_waiver_exclusions() {
+    for (control, intent) in v07_controls() {
+        let bundle = compile_v02(control, intent);
+        assert!(bundle.aws.rcps.is_empty(), "{control}: SCP-only control");
+        let stmts = scp_statements(&bundle);
+        assert!(!stmts.is_empty(), "{control}");
+        for s in &stmts {
+            assert_eq!(s["Effect"], "Deny", "{control}: {s}");
+            assert!(
+                s["Condition"]["ArnNotLike"]["aws:PrincipalArn"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(BREAK_GLASS)),
+                "{control}: {s} lacks break-glass exclusion"
+            );
+        }
+        // Every main statement has a sandbox-waiver `AfterWaiver` twin.
+        let ids = sids(&bundle);
+        for id in ids.iter().filter(|s| !s.contains("AfterWaiver")) {
+            assert!(
+                ids.iter()
+                    .any(|other| other.starts_with(id.as_str()) && other.contains("AfterWaiver")),
+                "{control}: `{id}` has no AfterWaiver statement in {ids:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn all_v07_aws_conformance_vectors_pass_against_compiled_bundles() {
+    let mut total = 0usize;
+    for (control, intent) in v07_controls() {
+        let bundle = compile_v02(control, intent);
+        let mut suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
+        suite.vectors.retain(|v| v.cloud == Cloud::Aws);
+        assert!(!suite.vectors.is_empty(), "{control}: no AWS vectors");
+        let report = evaluate_suite(&bundle, &suite);
+        assert!(
+            report.all_passed(),
+            "{control}:\n{}",
+            report.failure_report()
+        );
+        assert_eq!(report.passed, suite.vectors.len(), "{control}");
+        total += report.passed;
+    }
+    assert_eq!(
+        total, 30,
+        "expected all 30 v0.7 AWS vectors to be simulated"
+    );
+}
+
+#[test]
+fn v07_controls_compile_together_in_one_spec() {
+    let mut spec = v02_spec("placeholder", json!({"kind": "protect_kms_keys"}));
+    let template = spec.policies[0].clone();
+    spec.policies = v07_controls()
+        .into_iter()
+        .map(|(control, intent)| {
+            let mut p = template.clone();
+            p.id = control.replace('_', "-");
+            p.intent = Some(serde_json::from_value(intent).unwrap());
+            p
+        })
+        .collect();
+    let out = compile_default(&spec);
+    let bundle = assert_clean(&out, "v07 combined");
+    // Unconditional `Resource: "*"` denies with identical exclusions coalesce across policies,
+    // so assert on the denied action set rather than on Sids.
+    let actions: BTreeSet<String> = scp_statements(&bundle)
+        .iter()
+        .flat_map(|s| s["Action"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect();
+    for action in [
+        "kms:ScheduleKeyDeletion",
+        "kms:DisableKey",
+        "kms:DisableKeyRotation",
+        "kms:PutKeyPolicy",
+        "ec2:RunInstances",
+        "ec2:ModifyInstanceMetadataOptions",
+        "ec2:CreateDefaultVpc",
+        "ec2:DisableSnapshotBlockPublicAccess",
+        "ec2:DisableEbsEncryptionByDefault",
+    ] {
+        assert!(actions.contains(action), "missing {action} in {actions:?}");
+    }
+    assert!(
+        sids(&bundle)
+            .iter()
+            .any(|s| s == "DenyImdsHopLimitExceeded")
+    );
+    for (control, _) in v07_controls() {
+        let mut suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
+        suite.vectors.retain(|v| v.cloud == Cloud::Aws);
+        let report = evaluate_suite(&bundle, &suite);
+        assert!(
+            report.all_passed(),
+            "{control}:\n{}",
+            report.failure_report()
+        );
+    }
+}
+
+#[test]
+fn protect_kms_keys_denies_destruction_and_optionally_key_policy() {
+    let bundle = compile_v02(
+        "protect_kms_keys",
+        json!({"kind": "protect_kms_keys", "protectKeyPolicy": true}),
+    );
+    let scps = scp_statements(&bundle);
+    let main = stmt(&scps, "DenyKmsKeyDestruction");
+    assert_eq!(
+        main["Action"],
+        json!([
+            "kms:DisableKey",
+            "kms:DisableKeyRotation",
+            "kms:PutKeyPolicy",
+            "kms:ScheduleKeyDeletion"
+        ])
+    );
+    assert_eq!(main["Resource"], "*");
+    assert_eq!(
+        main["Condition"]["StringNotLike"]["aws:PrincipalOrgPaths"],
+        json!([format!("{ORG_ID}/r-ab12/ou-ab12-sand0002/*")])
+    );
+    let after = stmt(&scps, "DenyKmsKeyDestructionAfterWaiver");
+    assert_eq!(
+        after["Condition"]["DateGreaterThan"]["aws:CurrentTime"],
+        SANDBOX_WAIVER_EXPIRY
+    );
+
+    let default = compile_v02("protect_kms_keys", json!({"kind": "protect_kms_keys"}));
+    let scps = scp_statements(&default);
+    assert_eq!(
+        stmt(&scps, "DenyKmsKeyDestruction")["Action"],
+        json!([
+            "kms:DisableKey",
+            "kms:DisableKeyRotation",
+            "kms:ScheduleKeyDeletion"
+        ])
+    );
+    let put_policy = aws_vector(
+        "put-key-policy-allowed-by-default",
+        "ou-ab12-prod0001",
+        "allow",
+        "arn:aws:iam::111122223333:role/AppDeployer",
+        "kms:PutKeyPolicy",
+        json!({}),
+        false,
+    );
+    assert_vectors(&default, "kms default", vec![put_policy]);
+}
+
+#[test]
+fn require_imdsv2_scopes_run_instances_to_instance_arns_and_gates_hop_limit() {
+    let bundle = compile_v02(
+        "require_imdsv2",
+        json!({"kind": "require_imdsv2", "maxHopLimit": 2}),
+    );
+    let scps = scp_statements(&bundle);
+    let run = stmt(&scps, "DenyImdsV1RunInstances");
+    assert_eq!(run["Action"], json!(["ec2:RunInstances"]));
+    assert_eq!(run["Resource"], "arn:aws:ec2:*:*:instance/*");
+    assert_eq!(
+        run["Condition"]["StringNotEquals"],
+        json!({"ec2:MetadataHttpTokens": "required"})
+    );
+    let modify = stmt(&scps, "DenyImdsV1ModifyOptions");
+    assert_eq!(
+        modify["Action"],
+        json!(["ec2:ModifyInstanceMetadataOptions"])
+    );
+    assert_eq!(modify["Resource"], "*");
+    assert_eq!(
+        modify["Condition"]["StringNotEquals"],
+        json!({"ec2:MetadataHttpTokens": "required"})
+    );
+    let hop = stmt(&scps, "DenyImdsHopLimitExceeded");
+    assert_eq!(hop["Action"], json!(["ec2:RunInstances"]));
+    assert_eq!(hop["Resource"], "arn:aws:ec2:*:*:instance/*");
+    assert_eq!(
+        hop["Condition"]["NumericGreaterThan"],
+        json!({"ec2:MetadataHttpPutResponseHopLimit": "2"})
+    );
+
+    // Without `maxHopLimit` only the two token statements (plus waiver twins) are emitted.
+    let no_hop = compile_v02("require_imdsv2", json!({"kind": "require_imdsv2"}));
+    let ids = sids(&no_hop);
+    assert!(
+        ids.iter()
+            .all(|s| !s.starts_with("DenyImdsHopLimitExceeded")),
+        "{ids:?}"
+    );
+    // Any hop limit is accepted when no maximum is configured.
+    let hop_8 = aws_vector(
+        "hop-8-unrestricted",
+        "ou-ab12-prod0001",
+        "allow",
+        "arn:aws:iam::111122223333:role/AppDeployer",
+        "ec2:RunInstances",
+        json!({"ec2:MetadataHttpTokens": "required", "ec2:MetadataHttpPutResponseHopLimit": 8}),
+        false,
+    );
+    let mut instance_hop_8 = hop_8.clone();
+    if let poly_ir::SimInput::AwsApiCall { resource, .. } = &mut instance_hop_8.input {
+        *resource = "arn:aws:ec2:us-east-1:111122223333:instance/*".to_owned();
+    }
+    assert_vectors(&no_hop, "imdsv2 no hop", vec![instance_hop_8.clone()]);
+    instance_hop_8.expected = poly_ir::ExpectedDecision::Deny;
+    assert_vectors(&bundle, "imdsv2 hop 2", vec![instance_hop_8]);
+}
+
+#[test]
+fn require_imdsv2_rejects_hop_limits_outside_aws_range() {
+    for (hop, ok) in [(0, false), (1, true), (64, true), (65, false)] {
+        let spec = v02_spec(
+            "imds",
+            json!({"kind": "require_imdsv2", "maxHopLimit": hop}),
+        );
+        if ok {
+            assert_clean(&compile_default(&spec), &format!("hop {hop}"));
+        } else {
+            assert_compile_error(&spec, DiagnosticCode::E_INVALID_SPEC, "maxHopLimit");
+        }
+    }
+}
+
+#[test]
+fn harden_compute_runtime_emits_only_enabled_aws_statements() {
+    // The two unconditional `Resource: "*"` denies share their exclusions and are coalesced
+    // by the packer under the first Sid, so assert on the denied action sets.
+    let denied = |intent: Value| -> (BTreeSet<String>, Vec<String>) {
+        let bundle = compile_v02("harden_compute_runtime", intent);
+        let stmts = scp_statements(&bundle);
+        for s in &stmts {
+            assert_eq!(s["Resource"], "*", "{s}");
+        }
+        let actions = stmts
+            .iter()
+            .flat_map(|s| s["Action"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        (actions, sids(&bundle))
+    };
+    let set =
+        |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+
+    let (all, ids) = denied(json!({"kind": "harden_compute_runtime"}));
+    assert_eq!(
+        all,
+        set(&[
+            "ec2:CreateDefaultVpc",
+            "ec2:DisableEbsEncryptionByDefault",
+            "ec2:DisableSnapshotBlockPublicAccess"
+        ])
+    );
+    assert!(ids.iter().any(|s| s == "DenyCreateDefaultVpc"), "{ids:?}");
+
+    let (vpc_only, ids) = denied(json!({"kind": "harden_compute_runtime",
+        "blockDefaultVpc": true, "blockPublicSnapshots": false, "requireShieldedVm": false}));
+    assert_eq!(vpc_only, set(&["ec2:CreateDefaultVpc"]));
+    assert!(
+        ids.iter().all(|s| s.starts_with("DenyCreateDefaultVpc")),
+        "{ids:?}"
+    );
+
+    let (snapshots_only, ids) = denied(json!({"kind": "harden_compute_runtime",
+        "blockDefaultVpc": false, "blockPublicSnapshots": true, "requireShieldedVm": false}));
+    assert_eq!(
+        snapshots_only,
+        set(&[
+            "ec2:DisableEbsEncryptionByDefault",
+            "ec2:DisableSnapshotBlockPublicAccess"
+        ])
+    );
+    assert!(
+        ids.iter()
+            .all(|s| s.starts_with("DenyDisableSnapshotAndEbsDefaults")),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn harden_compute_runtime_shielded_vm_only_fails_closed_on_aws() {
+    let out = compile_default(&v02_spec(
+        "shielded-only",
+        json!({"kind": "harden_compute_runtime", "blockDefaultVpc": false,
+               "blockPublicSnapshots": false, "requireShieldedVm": true}),
+    ));
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL && d.is_error()),
+        "{:#?}",
+        out.diagnostics
+    );
+    assert_compile_error(
+        &v02_spec(
+            "all-off",
+            json!({"kind": "harden_compute_runtime", "blockDefaultVpc": false,
+                   "blockPublicSnapshots": false, "requireShieldedVm": false}),
+        ),
+        DiagnosticCode::E_INVALID_SPEC,
+        "harden_compute_runtime",
+    );
+}
+
+#[test]
+fn v07_controls_fail_closed_with_schema_drift_when_catalog_lacks_actions_or_keys() {
+    let cases: [(&str, Value, &str, Option<&str>); 3] = [
+        (
+            "kms",
+            json!({"kind": "protect_kms_keys"}),
+            "kms:DisableKeyRotation",
+            None,
+        ),
+        (
+            "imds",
+            json!({"kind": "require_imdsv2", "maxHopLimit": 1}),
+            "ec2:ModifyInstanceMetadataOptions",
+            Some("ec2:MetadataHttpPutResponseHopLimit"),
+        ),
+        (
+            "harden",
+            json!({"kind": "harden_compute_runtime"}),
+            "ec2:CreateDefaultVpc",
+            None,
+        ),
+    ];
+    for (id, intent, action, key) in cases {
+        let service = action.split(':').next().unwrap();
+        let mut pack = schema_pack();
+        pack.aws
+            .services
+            .get_mut(service)
+            .unwrap()
+            .actions
+            .remove(action);
+        let out = compile(
+            &v02_spec(id, intent.clone()),
+            &pack,
+            &Lockfile::default(),
+            NOW,
+            &CompileOptions::default(),
+        );
+        assert!(
+            out.bundle.is_none(),
+            "{id}: must fail closed without {action}"
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains(action)),
+            "{id}: {:#?}",
+            out.diagnostics
+        );
+        if let Some(key) = key {
+            let mut pack = schema_pack();
+            pack.aws
+                .services
+                .get_mut(service)
+                .unwrap()
+                .condition_keys
+                .remove(key);
+            let out = compile(
+                &v02_spec(id, intent),
+                &pack,
+                &Lockfile::default(),
+                NOW,
+                &CompileOptions::default(),
+            );
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains(key)),
+                "{id}: {:#?}",
+                out.diagnostics
+            );
+        }
+    }
+}
