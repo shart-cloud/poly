@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use poly_ir::{CompileOutput, Diagnostic, DiagnosticCode, PolicyBundle};
+use poly_ir::{AwsPolicyType, CompileOutput, Diagnostic, DiagnosticCode, PolicyBundle};
 use poly_wasm::{
-    compile_json, emit_terraform_json, simulate_json, validate_bundle_json, versions_json,
+    compile_json, compile_json_with_options, emit_terraform_json, simulate_json,
+    validate_bundle_json, versions_json,
 };
 use serde_json::Value;
 
@@ -89,6 +90,97 @@ fn compile_json_is_byte_identical_to_native_core_compile() {
     let bundle = compile_golden_02();
     assert_eq!(bundle.schema_version, poly_ir::POLICY_BUNDLE_VERSION);
     assert_eq!(bundle.coverage.entries.len(), 3);
+}
+
+/// Per-slot `(byte_len, statement_ids)` of the SCPs a FINOS CCC baseline compile packs onto
+/// its single AWS root target (10 controls -> dense SCPs).
+fn finos_scp_slots(balance_aws_scps: bool) -> Vec<(usize, Vec<String>)> {
+    let raw = compile_json_with_options(
+        &repo_file("tests/v02-controls/spec-finos-ccc-baseline.json"),
+        &schema_pack(),
+        "",
+        NOW,
+        false,
+        balance_aws_scps,
+    );
+    let output: CompileOutput =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("CompileOutput ({e}): {raw}"));
+    assert!(
+        !output.diagnostics.iter().any(Diagnostic::is_error),
+        "{:#?}",
+        output.diagnostics
+    );
+    let bundle = output
+        .bundle
+        .unwrap_or_else(|| panic!("FINOS CCC baseline compiles to a bundle"));
+    bundle
+        .aws
+        .scps
+        .iter()
+        .filter(|doc| doc.policy_type == AwsPolicyType::ServiceControlPolicy)
+        .map(|doc| (doc.byte_len, doc.statement_ids.clone()))
+        .collect()
+}
+
+#[test]
+fn compile_json_with_options_defaults_match_compile_json() {
+    let spec = repo_file("tests/golden/02-block-public-storage/spec.json");
+    assert_eq!(
+        compile_json_with_options(&spec, &schema_pack(), "", NOW, false, false),
+        compile_json(&spec, &schema_pack(), "", NOW, false),
+        "balance_aws_scps = false is exactly the legacy compile_json"
+    );
+    assert_envelope(
+        &compile_json_with_options("{", &schema_pack(), "", NOW, false, true),
+        "spec_json",
+    );
+}
+
+#[test]
+fn compile_json_with_options_balance_spreads_dense_scps_evenly_across_slots() {
+    const SCP_MAX_BYTES: usize = 5_120;
+    let first_fit_slots = finos_scp_slots(false);
+    let balanced_slots = finos_scp_slots(true);
+    let statements = |slots: &[(usize, Vec<String>)]| {
+        let mut ids: Vec<String> = slots.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        statements(&balanced_slots),
+        statements(&first_fit_slots),
+        "balancing only redistributes the same SCP statements"
+    );
+    let first_fit: Vec<usize> = first_fit_slots.iter().map(|(bytes, _)| *bytes).collect();
+    let balanced: Vec<usize> = balanced_slots.iter().map(|(bytes, _)| *bytes).collect();
+
+    assert!(
+        first_fit.len() >= 2,
+        "baseline needs several SCP slots: {first_fit:?}"
+    );
+    assert_eq!(
+        balanced.len(),
+        first_fit.len(),
+        "balancing never adds slots: {first_fit:?} -> {balanced:?}"
+    );
+
+    let spread = |slots: &[usize]| {
+        slots.iter().max().copied().unwrap_or(0) - slots.iter().min().copied().unwrap_or(0)
+    };
+    let first_fit_max = first_fit.iter().max().copied().unwrap_or(0);
+    let balanced_max = balanced.iter().max().copied().unwrap_or(0);
+    assert!(
+        first_fit_max * 10 > SCP_MAX_BYTES * 9,
+        "first-fit fills slot 0 past 90%: {first_fit:?}"
+    );
+    assert!(
+        balanced_max * 10 <= SCP_MAX_BYTES * 8,
+        "balanced keeps every slot at or below 80%: {balanced:?}"
+    );
+    assert!(
+        spread(&balanced) < spread(&first_fit),
+        "balanced slots are more even: {first_fit:?} -> {balanced:?}"
+    );
 }
 
 #[test]
@@ -243,8 +335,5 @@ fn versions_json_reports_contract_versions() {
         versions["schemaPack"],
         Value::from(poly_ir::SCHEMA_PACK_VERSION)
     );
-    assert_eq!(
-        versions["poly"],
-        Value::from(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(versions["poly"], Value::from(env!("CARGO_PKG_VERSION")));
 }

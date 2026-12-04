@@ -28,10 +28,16 @@
         </div>
       </div>
 
-      <label class="check" title="Ignore lockfile slot assignments and re-pack SCP/RCP statements from scratch">
-        <input id="repack" type="checkbox" />
-        <code>--repack</code>
-      </label>
+      <div class="toggles" role="group" aria-label="Packing options">
+        <label class="check" title="Ignore lockfile slot assignments and re-pack SCP/RCP statements from scratch">
+          <input id="repack" type="checkbox" />
+          <code>--repack</code>
+        </label>
+        <label class="check" title="Balance SCPs: spread AWS SCP/RCP statements evenly across slots instead of filling slot 0 to the 5,120-byte ceiling first">
+          <input id="balance" type="checkbox" />
+          <code>--balance</code>
+        </label>
+      </div>
 
       <div class="topbar__spacer"></div>
       <span id="compile-status" class="status dim"></span>

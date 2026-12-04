@@ -6,6 +6,7 @@ import type { PolicySpec } from "../../dsl/src/index.ts";
 import { DSL_MODULE_ID, evaluateDslInBrowser, PACKS_MODULE_ID, type DslResult, type DslSuccess } from "./dsl-runner.ts";
 import { PolyEngine, type PolyWasmModule } from "./engine.ts";
 import { CONFORMANCE_SUITES, findPreset, PRESETS, type Preset } from "./presets.ts";
+import { AWS_POLICY_BYTE_LIMIT } from "./render.ts";
 import { runSimulation } from "./simulator.ts";
 import type { ConformanceSuite } from "./types.ts";
 
@@ -168,7 +169,7 @@ function lineOf(source: string, needle: string): number {
 // ---------------------------------------------------------------------------------------------
 
 describe("presets", () => {
-  it("ships twelve presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
+  it("ships thirteen presets with unique ids, conformance suites for 01–05, and the golden fixtures they mirror", () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
       "01-restrict-regions",
       "02-block-public-storage",
@@ -182,6 +183,7 @@ describe("presets", () => {
       "10-restrict-services",
       "11-enforce-data-perimeter",
       "12-finos-ccc-baseline",
+      "13-v04-subscriptions-and-breakglass",
     ]);
     expect(new Set(PRESETS.map((p) => p.fileName)).size).toBe(PRESETS.length);
     for (const p of PRESETS.slice(0, 5)) {
@@ -316,6 +318,35 @@ describe("evaluateDslInBrowser — 12 FINOS CCC baseline via @poly/packs", () =>
       expect(def.sourceSpan).toBeUndefined();
     }
     expect(`${result.specJson}\n`).toBe(repoText(p.golden ?? ""));
+  });
+});
+
+describe("evaluateDslInBrowser — 13 v0.4 subscriptions & break-glass", () => {
+  it("evaluates to a schema-valid spec with protectAwsRoleCreation, an Azure subscription, and a principal waiver", () => {
+    const p = preset("13-v04-subscriptions-and-breakglass");
+    expect(p.conformance).toBeNull();
+    const { spec } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    expect(validate(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, spec)).toEqual([]);
+
+    expect(spec.org.breakGlass.protectAwsRoleCreation).toBe(true);
+    expect(spec.org.scopes.payments?.targets.azure).toEqual([
+      { kind: "subscription", id: "00000000-1111-2222-3333-444444444444" },
+    ]);
+
+    const tags = spec.policies.find((d) => d.id === "v04-payments-require-tags");
+    expect(tags?.intent).toMatchObject({
+      kind: "require_tags_on_create",
+      resourceTypes: ["storage_bucket", "compute_vm"],
+    });
+
+    const cmk = spec.policies.find((d) => d.id === "v04-payments-require-cmk");
+    expect(cmk?.clouds).toEqual(["aws", "azure", "gcp"]);
+    expect(cmk?.waivers?.map((w) => [w.principal, w.scope ?? null])).toEqual([
+      ["arn:aws:iam::444455556666:role/PaymentsMigration", null],
+    ]);
+    for (const def of spec.policies) {
+      expect(def.sourceSpan).toEqual({ file: p.fileName, line: lineOf(p.source, `policy("${def.id}")`), col: 5 });
+    }
   });
 });
 
@@ -625,5 +656,99 @@ describe.skipIf(!HAS_WASM)("presets through poly_wasm (requires `make wasm-build
       expect(compiled.value.bundle ?? null).toBeNull();
       expect(compiled.value.diagnostics.map((d) => d.code)).toContain("E_UNSUPPORTED_CONTROL");
     }
+  });
+
+  it("13-v04-subscriptions-and-breakglass compiles cleanly and surfaces v0.4 break-glass, subscription, and waiver honesty", async () => {
+    const engine = await loadEngine();
+    const p = preset("13-v04-subscriptions-and-breakglass");
+    const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    const compiled = engine.compile({ specJson, nowUtc: REFERENCE_CLOCK, repack: false });
+    if (!compiled.ok) {
+      throw new Error(compiled.error.message);
+    }
+    const { diagnostics, bundle } = compiled.value;
+    expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    if (!bundle) {
+      throw new Error("expected a bundle");
+    }
+
+    // breakGlass.protectAwsRoleCreation -> ProtectBreakGlassRoles SCP statement.
+    const scpStatements = (bundle.aws.scps ?? []).flatMap((doc) => doc.statementIds);
+    expect(scpStatements.some((sid) => sid.includes("ProtectBreakGlassRoles"))).toBe(true);
+    expect((bundle.aws.scps ?? []).some((doc) => doc.documentJson.includes("ProtectBreakGlassRoles"))).toBe(true);
+
+    // Type-scoped requireTagsOnCreate -> custom mode "Indexed" Azure definitions.
+    const tagDefs = (bundle.azure.customDefinitions ?? []).filter((d) => d.logicalId.includes("require_tags"));
+    expect(tagDefs.length).toBeGreaterThan(0);
+    for (const def of tagDefs) {
+      expect(def.mode).toBe("Indexed");
+      const rule = JSON.stringify(def.policyRule);
+      expect(rule).toContain("Microsoft.Storage/storageAccounts");
+      expect(rule).toContain("Microsoft.Compute/virtualMachines");
+    }
+
+    // Azure kind: "subscription" -> azurerm_subscription_policy_assignment in Terraform.
+    const tf = engine.emitTerraform(bundle);
+    if (!tf.ok) {
+      throw new Error(tf.error.message);
+    }
+    const azure = JSON.parse(tf.value.azureTfJson ?? "{}") as { resource?: Record<string, Record<string, unknown>> };
+    const subscriptionAssignments = Object.values(azure.resource?.azurerm_subscription_policy_assignment ?? {});
+    expect(subscriptionAssignments.length).toBeGreaterThan(0);
+    expect(JSON.stringify(subscriptionAssignments)).toContain("00000000-1111-2222-3333-444444444444");
+
+    // Principal-only waiver: AWS applies it (ArnNotLike), Azure and GCP report it honestly.
+    const notEnforceable = diagnostics.filter((d) => d.code === "W_WAIVER_NOT_ENFORCEABLE");
+    expect(notEnforceable.map((d) => `${d.policyId}/${d.cloud}`).sort()).toEqual([
+      "v04-payments-require-cmk/azure",
+      "v04-payments-require-cmk/gcp",
+    ]);
+    for (const d of notEnforceable) {
+      expect(d.severity).toBe("warning");
+      expect(d.sourceSpan).toEqual({ file: p.fileName, line: lineOf(p.source, 'policy("v04-payments-require-cmk")'), col: 5 });
+    }
+    expect((bundle.aws.scps ?? []).some((doc) => doc.documentJson.includes("role/PaymentsMigration"))).toBe(true);
+  });
+
+  it("12-finos-ccc-baseline with balance: true keeps every AWS SCP slot at or below 80% of 5,120 bytes", async () => {
+    const engine = await loadEngine();
+    const p = preset("12-finos-ccc-baseline");
+    const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    const slotBytes = (balance: boolean): number[] => {
+      const compiled = engine.compile({ specJson, nowUtc: REFERENCE_CLOCK, repack: false, balance });
+      if (!compiled.ok) {
+        throw new Error(compiled.error.message);
+      }
+      expect(compiled.value.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+      return (compiled.value.bundle?.aws.scps ?? []).map((doc) => doc.byteLen);
+    };
+    const firstFit = slotBytes(false);
+    const balanced = slotBytes(true);
+    expect(firstFit[0] ?? 0).toBeGreaterThan(0.9 * AWS_POLICY_BYTE_LIMIT);
+    expect(balanced.length).toBe(firstFit.length);
+    for (const bytes of balanced) {
+      expect(bytes).toBeLessThanOrEqual(0.8 * AWS_POLICY_BYTE_LIMIT);
+    }
+  });
+
+  it("falls back to compile_json when the WASM module predates compile_json_with_options", async () => {
+    const real = await loadEngine();
+    const glue = path.join(WASM_DIR, "poly_wasm.js");
+    const wasm = (await import(glue)) as PolyWasmModule;
+    // Only the v0.4 exports — no compile_json_with_options.
+    const legacy: PolyWasmModule = {
+      default: wasm.default,
+      initSync: wasm.initSync,
+      compile_json: wasm.compile_json,
+      emit_terraform_json: wasm.emit_terraform_json,
+      simulate_json: wasm.simulate_json,
+      validate_bundle_json: wasm.validate_bundle_json,
+      versions_json: wasm.versions_json,
+    };
+    const engine = new PolyEngine(legacy, repoText("schemas/snapshots/schema-pack.v1.json"));
+    const p = preset("02-block-public-storage");
+    const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    const request = { specJson, nowUtc: REFERENCE_CLOCK, repack: false };
+    expect(engine.compile({ ...request, balance: true })).toEqual(real.compile(request));
   });
 });

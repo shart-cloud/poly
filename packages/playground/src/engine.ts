@@ -25,6 +25,15 @@ export interface PolyWasmModule {
     nowUtc: string,
     repack: boolean,
   ): string;
+  /** `compile_json` + `--balance`; optional so older builds and test mocks still type-check. */
+  compile_json_with_options?(
+    specJson: string,
+    schemaPackJson: string,
+    lockfileJson: string,
+    nowUtc: string,
+    repack: boolean,
+    balanceAwsScps: boolean,
+  ): string;
   emit_terraform_json(bundleJson: string): string;
   simulate_json(bundleJson: string, suiteJson: string): string;
   validate_bundle_json(bundleJson: string, schemaPackJson: string): string;
@@ -68,6 +77,8 @@ export interface CompileRequest {
   readonly specJson: string;
   readonly nowUtc: string;
   readonly repack: boolean;
+  /** Spread AWS SCP statements evenly across slots (`poly compile --balance`). Defaults to false. */
+  readonly balance?: boolean | undefined;
   readonly lockfileJson?: string | undefined;
 }
 
@@ -85,14 +96,23 @@ export class PolyEngine {
   }
 
   compile(request: CompileRequest): BridgeResult<CompileOutput> {
+    const lockfileJson = request.lockfileJson ?? "";
+    const withOptions = this.#wasm.compile_json_with_options;
+    if (withOptions) {
+      return guarded<CompileOutput>("compile_json_with_options", () =>
+        withOptions.call(
+          this.#wasm,
+          request.specJson,
+          this.#schemaPackJson,
+          lockfileJson,
+          request.nowUtc,
+          request.repack,
+          request.balance ?? false,
+        ),
+      );
+    }
     return guarded<CompileOutput>("compile_json", () =>
-      this.#wasm.compile_json(
-        request.specJson,
-        this.#schemaPackJson,
-        request.lockfileJson ?? "",
-        request.nowUtc,
-        request.repack,
-      ),
+      this.#wasm.compile_json(request.specJson, this.#schemaPackJson, lockfileJson, request.nowUtc, request.repack),
     );
   }
 

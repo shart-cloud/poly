@@ -46,6 +46,7 @@ const els = {
   preset: select("preset"),
   clock: input("clock"),
   repack: input("repack"),
+  balance: input("balance"),
   compile: $("compile") as HTMLButtonElement,
   shortcut: $("shortcut"),
   status: $("compile-status"),
@@ -324,7 +325,12 @@ function compileNow(): void {
 
   const nowUtc = currentClock();
   const compileStarted = performance.now();
-  const compiled = engine.compile({ specJson: evaluated.specJson, nowUtc, repack: els.repack.checked });
+  const compiled = engine.compile({
+    specJson: evaluated.specJson,
+    nowUtc,
+    repack: els.repack.checked,
+    balance: els.balance.checked,
+  });
   const compileMs = performance.now() - compileStarted;
 
   if (!compiled.ok) {
@@ -428,6 +434,7 @@ function wireEvents(): void {
     });
   }
   els.repack.addEventListener("change", compileNow);
+  els.balance.addEventListener("change", compileNow);
   els.override.addEventListener("change", compileNow);
   els.suite.addEventListener("change", compileNow);
 
@@ -484,7 +491,7 @@ async function fetchText(url: string): Promise<string> {
   return res.text();
 }
 
-/** Shareable initial state: `?tab=simulator&clock=2027-06-02T00:00:00Z&override=1&repack=1`. */
+/** Shareable initial state: `?tab=simulator&clock=2027-06-02T00:00:00Z&override=1&repack=1&balance=1`. */
 function applyUrlParams(params: URLSearchParams): void {
   const clock = params.get("clock");
   if (clock) {
@@ -492,6 +499,7 @@ function applyUrlParams(params: URLSearchParams): void {
   }
   els.override.checked = params.get("override") === "1";
   els.repack.checked = params.get("repack") === "1";
+  els.balance.checked = params.get("balance") === "1";
   const tab = params.get("tab");
   if (tab && document.querySelector(`[data-tab="${CSS.escape(tab)}"]`)) {
     activateTab(tab);

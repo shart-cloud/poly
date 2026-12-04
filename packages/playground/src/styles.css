@@ -262,6 +262,16 @@ button {
   accent-color: var(--ok);
 }
 
+.check:has(input:checked) {
+  color: var(--text);
+}
+
+.toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .status {
   font: 12px var(--mono);
 }

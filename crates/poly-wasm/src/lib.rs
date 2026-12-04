@@ -60,6 +60,8 @@ fn parse_compile_inputs(
 /// Returns the JSON-serialized `CompileOutput` (bundle, coverage, diagnostics, lockfile).
 /// An empty `lockfile_json` means "no existing lockfile". An invalid `now_utc` is
 /// reported by the compiler as an `E_INVALID_SPEC` diagnostic, not an envelope.
+///
+/// Equivalent to [`compile_json_with_options`] with `balance_aws_scps = false`.
 #[wasm_bindgen]
 pub fn compile_json(
     spec_json: &str,
@@ -68,12 +70,34 @@ pub fn compile_json(
     now_utc: &str,
     repack: bool,
 ) -> String {
+    compile_json_with_options(
+        spec_json,
+        schema_pack_json,
+        lockfile_json,
+        now_utc,
+        repack,
+        false,
+    )
+}
+
+/// [`compile_json`] plus the `poly compile --balance` option: when `balance_aws_scps` is
+/// true, AWS SCP/RCP statements are spread evenly across a target's slots instead of filling
+/// slot 0 to the 5,120-byte ceiling first.
+#[wasm_bindgen]
+pub fn compile_json_with_options(
+    spec_json: &str,
+    schema_pack_json: &str,
+    lockfile_json: &str,
+    now_utc: &str,
+    repack: bool,
+    balance_aws_scps: bool,
+) -> String {
     match parse_compile_inputs(spec_json, schema_pack_json, lockfile_json) {
         Ok((spec, pack, lockfile)) => {
             let opts = CompileOptions {
                 repack,
                 max_scps_per_target: None,
-                balance_aws_scps: false,
+                balance_aws_scps,
             };
             encode(&poly_core::compile(&spec, &pack, &lockfile, now_utc, &opts))
         }

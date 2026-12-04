@@ -5,6 +5,8 @@
  * fail-closed diagnostics are visible (and fixable) live. Presets 07–11 cover the five v0.2
  * controls (each paired with its conformance suite), and preset 12 composes all ten controls
  * from the `@poly/packs` FINOS CCC baseline (mirroring `tests/v02-controls/spec-finos-ccc-baseline.json`).
+ * Preset 13 showcases v0.4: Azure subscription targets, `breakGlass.protectAwsRoleCreation`,
+ * type-scoped `requireTagsOnCreate`, and `W_WAIVER_NOT_ENFORCEABLE` for principal-only waivers.
  */
 
 /** Every conformance suite the playground loads (one per control, `conformance/*.json`). */
@@ -478,6 +480,81 @@ export default definePolicySet({
 });
 `;
 
+const SUBSCRIPTIONS_AND_BREAKGLASS = `import { defineOrg, definePolicySet, policy, controls } from "@poly/dsl";
+
+// v0.4 — Azure subscriptions as first-class targets and break-glass role protection.
+const org = defineOrg({
+  awsOrgId: "o-org1234567",
+  breakGlass: {
+    awsPrincipalArns: ["arn:aws:iam::*:role/OrgBreakGlass*"],
+    azurePrincipalIds: ["11111111-2222-3333-4444-555555555555"],
+    gcpPrincipals: ["serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com"],
+    // Emits a ProtectBreakGlassRoles SCP: only break-glass principals may create or modify
+    // roles matching role/OrgBreakGlass*, so nobody can mint a lookalike to dodge every Deny.
+    protectAwsRoleCreation: true,
+  },
+  scopes: {
+    root: {
+      aws: [{ kind: "root", id: "r-ab12" }],
+      azure: [{ kind: "management_group", id: "mg-root" }],
+      gcp: [{ kind: "organization", id: "organizations/123456789" }],
+    },
+    payments: {
+      parent: "root",
+      aws: [{ kind: "ou", id: "ou-ab12-pay00001" }],
+      // A bare subscription (no management group of its own) -> azurerm_subscription_policy_assignment.
+      azure: [{ kind: "subscription", id: "00000000-1111-2222-3333-444444444444" }],
+      gcp: [{ kind: "folder", id: "folders/555666777" }],
+    },
+  },
+});
+
+export default definePolicySet({
+  org,
+  policies: [
+    // Type-scoped tags: only storage accounts and VMs need the tags, so Azure gets a custom
+    // mode "Indexed" definition filtered to those ARM types, assigned at the subscription.
+    // Azure-only: AWS has no creation-API mapping for compute_vm (it uses ec2_instance) — add
+    // "aws" to .clouds(...) to see E_UNSUPPORTED_CONTROL fail the compile closed.
+    policy("v04-payments-require-tags")
+      .description("Require owner and data-class tags on payments storage accounts and VMs")
+      .metadata({ frameworks: ["FINOS-CCC-GOV-03"], owner: "finops-platform@example.com", tags: { tier: "v0.4" } })
+      .in(org.scopes.payments)
+      .clouds("azure")
+      .prevent(
+        controls.requireTagsOnCreate({
+          requiredTags: { owner: {}, "data-class": { allowedValues: ["pci", "internal"] } },
+          resourceTypes: ["storage_bucket", "compute_vm"],
+        }),
+      ),
+
+    // A principal-only waiver is honest about where it can actually be enforced: AWS excludes
+    // the role from every SCP Deny (ArnNotLike), while Azure Policy and GCP Org Policy cannot
+    // exempt individual principals, so they stay enforced and report W_WAIVER_NOT_ENFORCEABLE.
+    policy("v04-payments-require-cmk")
+      .description("Require customer-managed keys for payments object and block storage")
+      .metadata({ frameworks: ["FINOS-CCC-ENC-02", "PCI-DSS-3.5"], owner: "crypto-sec@example.com", tags: { tier: "v0.4" } })
+      .in(org.scopes.payments)
+      .clouds("aws", "azure", "gcp")
+      .prevent(
+        controls.requireCmkEncryption({
+          scopes: ["object_storage", "block_storage"],
+          kmsKeyPattern: "arn:aws:kms:us-east-1:111122223333:key/*",
+        }),
+      )
+      .exempt(
+        { principal: "arn:aws:iam::444455556666:role/PaymentsMigration" },
+        {
+          id: "wv-payments-migration-cmk",
+          owner: "crypto-sec@example.com",
+          reason: "Payments data migration role re-encrypting legacy volumes",
+          until: "2027-06-01T00:00:00Z",
+        },
+      ),
+  ],
+});
+`;
+
 export const PRESETS: readonly Preset[] = Object.freeze([
   {
     id: "01-restrict-regions",
@@ -586,6 +663,16 @@ export const PRESETS: readonly Preset[] = Object.freeze([
     conformance: null,
     golden: "tests/v02-controls/spec-finos-ccc-baseline.json",
     source: FINOS_CCC_BASELINE,
+  },
+  {
+    id: "13-v04-subscriptions-and-breakglass",
+    title: "13 · Azure subscriptions & break-glass (v0.4)",
+    summary:
+      "Azure subscription target, ProtectBreakGlassRoles SCP, type-scoped Indexed tag policy, principal waiver honesty",
+    fileName: "policies/13-v04-subscriptions-and-breakglass.ts",
+    conformance: null,
+    golden: null,
+    source: SUBSCRIPTIONS_AND_BREAKGLASS,
   },
 ]);
 
