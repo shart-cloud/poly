@@ -5,9 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use poly_ir::cel::{
+    GCP_CUSTOM_CONSTRAINT_ROOTS, GCP_ORG_POLICY_CONDITION_ROOTS, check_expr, field_path_allowed,
+    parse_cel, resource_field_paths,
+};
 use poly_ir::{
     AwsPolicyDoc, AwsPolicyType, AzurePolicyRef, Cloud, Diagnostic, DiagnosticCode,
-    DiagnosticSeverity, PolicyBundle, SchemaPack,
+    DiagnosticSeverity, PolicyBundle, SchemaPack, aws_condition_key_matches,
 };
 use serde_json::Value;
 
@@ -25,7 +29,10 @@ fn drift(cloud: Cloud, policy_id: Option<&str>, message: String, remediation: &s
 }
 
 /// Validate an entire compiled `PolicyBundle` against `SchemaPack`.
-pub fn validate_bundle_against_schemas(bundle: &PolicyBundle, pack: &SchemaPack) -> Vec<Diagnostic> {
+pub fn validate_bundle_against_schemas(
+    bundle: &PolicyBundle,
+    pack: &SchemaPack,
+) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     validate_aws_bundle(bundle, pack, &mut diags);
     validate_azure_bundle(bundle, pack, &mut diags);
@@ -129,7 +136,10 @@ fn validate_aws_policy_doc(
         diags.push(drift(
             Cloud::Aws,
             policy_id,
-            format!("AWS policy `{}` is missing a `Statement` array", doc.logical_id),
+            format!(
+                "AWS policy `{}` is missing a `Statement` array",
+                doc.logical_id
+            ),
             "Emit a valid IAM policy document with `Version` and `Statement` array.",
         ));
         return;
@@ -150,23 +160,93 @@ fn validate_aws_policy_doc(
                 }
             }
         }
-        if let Some(cond_obj) = stmt.get("Condition").and_then(Value::as_object) {
-            for operator_map in cond_obj.values() {
-                if let Some(keys_map) = operator_map.as_object() {
-                    for key in keys_map.keys() {
-                        if let Err(msg) = pack.validate_aws_condition_key(key, is_rcp) {
-                            diags.push(drift(
-                                Cloud::Aws,
-                                policy_id,
-                                msg,
-                                "Verify condition key against live AWS SAR via `make schemas-live`.",
-                            ));
-                        }
-                    }
-                }
+        let Some(cond_obj) = stmt.get("Condition").and_then(Value::as_object) else {
+            continue;
+        };
+        let services = statement_services(stmt, is_rcp, pack);
+        for key in cond_obj
+            .values()
+            .filter_map(Value::as_object)
+            .flat_map(|m| m.keys())
+        {
+            if let Err(msg) = pack.validate_aws_condition_key(key, is_rcp) {
+                diags.push(drift(
+                    Cloud::Aws,
+                    policy_id,
+                    msg,
+                    "Verify condition key against live AWS SAR via `make schemas-live`.",
+                ));
+                continue;
+            }
+            let Some(services) = &services else {
+                continue;
+            };
+            if !condition_key_valid_for_services(pack, key, services, is_rcp) {
+                let sid = stmt
+                    .get("Sid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<no Sid>");
+                let listed: Vec<&str> = services.iter().map(String::as_str).collect();
+                diags.push(drift(
+                    Cloud::Aws,
+                    policy_id,
+                    format!(
+                        "AWS {kind} `{}` statement `{sid}` uses condition key `{key}`, which is neither a global condition key nor defined for the statement's service(s) `{}` in active SchemaPack",
+                        doc.logical_id,
+                        listed.join("`, `")
+                    ),
+                    "Use a condition key that applies to the statement's actions (see the service's SAR condition keys), or move it to a statement for the owning service.",
+                ));
             }
         }
     }
+}
+
+/// Lowercased service prefixes named by a statement's `Action`, or `None` when the statement is
+/// unrestricted (`NotAction`, `"*"`, missing/odd `Action`) or names a service the active
+/// `SchemaPack` does not model; condition keys are then checked against the whole catalog only.
+fn statement_services(stmt: &Value, is_rcp: bool, pack: &SchemaPack) -> Option<BTreeSet<String>> {
+    if stmt.get("NotAction").is_some() {
+        return None;
+    }
+    let mut services = BTreeSet::new();
+    for action in extract_string_list(stmt.get("Action")?) {
+        let (prefix, _) = action.split_once(':')?;
+        let prefix = prefix.to_ascii_lowercase();
+        let modeled = if is_rcp {
+            pack.aws.rcp_supported_services.contains_key(&prefix)
+        } else {
+            pack.aws.services.contains_key(&prefix)
+        };
+        if !modeled {
+            return None;
+        }
+        services.insert(prefix);
+    }
+    (!services.is_empty()).then_some(services)
+}
+
+/// A condition key is valid for a statement iff it is a global key (SCPs) or is defined by at
+/// least one of the statement's services.
+fn condition_key_valid_for_services(
+    pack: &SchemaPack,
+    key: &str,
+    services: &BTreeSet<String>,
+    is_rcp: bool,
+) -> bool {
+    let matches_any =
+        |keys: &BTreeSet<String>| keys.iter().any(|k| aws_condition_key_matches(k, key));
+    if is_rcp {
+        return services
+            .iter()
+            .filter_map(|svc| pack.aws.rcp_supported_services.get(svc))
+            .any(|svc| matches_any(&svc.condition_keys));
+    }
+    matches_any(&pack.aws.global_condition_keys)
+        || services
+            .iter()
+            .filter_map(|svc| pack.aws.services.get(svc))
+            .any(|svc| matches_any(&svc.condition_keys))
 }
 
 fn extract_string_list(val: &Value) -> Vec<String> {
@@ -203,7 +283,13 @@ fn validate_azure_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut V
     for init in &bundle.azure.initiatives {
         let policy_id = init.source_policy_ids.first().map(String::as_str);
         for member in &init.members {
-            validate_azure_ref(&member.policy_ref, &member.parameter_values, policy_id, pack, diags);
+            validate_azure_ref(
+                &member.policy_ref,
+                &member.parameter_values,
+                policy_id,
+                pack,
+                diags,
+            );
         }
     }
 
@@ -222,7 +308,13 @@ fn validate_azure_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut V
                 "Shorten the Azure policy assignment name to <= 24 characters.",
             ));
         }
-        validate_azure_ref(&assign.policy_ref, &assign.parameter_values, policy_id, pack, diags);
+        validate_azure_ref(
+            &assign.policy_ref,
+            &assign.parameter_values,
+            policy_id,
+            pack,
+            diags,
+        );
     }
 }
 
@@ -292,16 +384,31 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
             declared_custom_names.insert(short.to_owned());
         }
 
-        if let Err(msg) = check_cel_syntax(&cc.condition_cel) {
-            diags.push(drift(
-                Cloud::Gcp,
-                Some(&cc.source_policy_id),
-                format!("invalid CEL syntax in GCP custom constraint `{}`: {msg}", cc.logical_id),
-                "Fix the CEL expression syntax.",
-            ));
-        }
-
-        let referenced_fields = extract_cel_resource_paths(&cc.condition_cel);
+        let referenced_fields = match parse_cel(&cc.condition_cel) {
+            Ok(expr) => {
+                for err in check_expr(&expr, GCP_CUSTOM_CONSTRAINT_ROOTS) {
+                    diags.push(drift(
+                        Cloud::Gcp,
+                        Some(&cc.source_policy_id),
+                        format!("invalid CEL in GCP custom constraint `{}`: {err}", cc.logical_id),
+                        "Use only `resource` fields, standard CEL functions, and supported methods (`startsWith`, `endsWith`, `contains`, `matches`, `size`, `exists`, `all`, ...) with correctly typed arguments.",
+                    ));
+                }
+                resource_field_paths(&expr)
+            }
+            Err(err) => {
+                diags.push(drift(
+                    Cloud::Gcp,
+                    Some(&cc.source_policy_id),
+                    format!(
+                        "invalid CEL syntax in GCP custom constraint `{}`: {err}",
+                        cc.logical_id
+                    ),
+                    "Fix the CEL expression syntax.",
+                ));
+                BTreeSet::new()
+            }
+        };
 
         for rt in &cc.resource_types {
             if let Err(msg) = pack.validate_gcp_custom_resource(rt, std::iter::empty()) {
@@ -327,8 +434,12 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
             let Some(schema) = pack.gcp.custom_resources.get(rt) else {
                 continue;
             };
+            // An empty field list means the SchemaPack does not model this resource's fields.
+            if schema.fields.is_empty() {
+                continue;
+            }
             for field_path in &referenced_fields {
-                if !cel_field_allowed(&schema.fields, field_path) {
+                if !field_path_allowed(&schema.fields, field_path) {
                     diags.push(drift(
                         Cloud::Gcp,
                         Some(&cc.source_policy_id),
@@ -344,6 +455,28 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
 
     for op in &bundle.gcp.org_policies {
         let policy_id = op.source_policy_ids.first().map(String::as_str);
+        for (idx, cel) in op
+            .rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.condition_cel.as_deref().map(|cel| (idx, cel)))
+        {
+            let errors = match parse_cel(cel) {
+                Ok(expr) => check_expr(&expr, GCP_ORG_POLICY_CONDITION_ROOTS),
+                Err(err) => vec![err],
+            };
+            for err in errors {
+                diags.push(drift(
+                    Cloud::Gcp,
+                    policy_id,
+                    format!(
+                        "invalid CEL condition on rule {idx} of GCP Org Policy `{}`: {err}",
+                        op.logical_id
+                    ),
+                    "Org Policy rule conditions support tag tests (`resource.matchTag`, `resource.matchTagId`, `resource.hasTagKey`, `resource.hasTagKeyId`) and `request.time` comparisons.",
+                ));
+            }
+        }
         if op
             .rules
             .iter()
@@ -380,128 +513,4 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
             ));
         }
     }
-}
-
-fn check_cel_syntax(expr: &str) -> Result<(), String> {
-    if expr.trim().is_empty() {
-        return Err("CEL expression is empty".to_owned());
-    }
-    let mut parens = 0i32;
-    let mut brackets = 0i32;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-
-    for ch in expr.chars() {
-        if let Some(q) = in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => in_quote = Some(ch),
-            '(' => parens += 1,
-            ')' => {
-                parens -= 1;
-                if parens < 0 {
-                    return Err("unmatched closing `)`".to_owned());
-                }
-            }
-            '[' => brackets += 1,
-            ']' => {
-                brackets -= 1;
-                if brackets < 0 {
-                    return Err("unmatched closing `]`".to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    if in_quote.is_some() {
-        return Err("unterminated string literal".to_owned());
-    }
-    if parens != 0 {
-        return Err("unbalanced parentheses".to_owned());
-    }
-    if brackets != 0 {
-        return Err("unbalanced brackets".to_owned());
-    }
-    Ok(())
-}
-
-/// Extract dotted `resource.<a.b.c>` field paths referenced outside string literals in CEL.
-/// Trailing CEL method calls (like `.startsWith`, `.size`, `.matches`, `.contains`) are stripped.
-fn extract_cel_resource_paths(expr: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let bytes = expr.as_bytes();
-    let mut i = 0usize;
-    let mut in_quote: Option<u8> = None;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if expr[i..].starts_with("resource.") {
-            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if !prev_is_ident {
-                let start = i;
-                let mut end = i + "resource.".len();
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.')
-                {
-                    end += 1;
-                }
-                let mut path = &expr[start..end];
-                // If immediately followed by `(`, the final segment is a CEL method call, not a field.
-                if end < bytes.len() && bytes[end] == b'('
-                    && let Some(dot_idx) = path.rfind('.')
-                {
-                    path = &path[..dot_idx];
-                }
-                if path != "resource" && path.starts_with("resource.") {
-                    out.insert(path.to_owned());
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    out
-}
-
-fn cel_field_allowed(allowed_fields: &BTreeSet<String>, candidate: &str) -> bool {
-    if allowed_fields.contains(candidate) {
-        return true;
-    }
-    // Allow prefix match when a known field is a nested prefix or map (e.g., `resource.labels.owner`
-    // matches `resource.labels`, or `has(resource.encryption)` matches `resource.encryption.defaultKmsKeyName`).
-    allowed_fields.iter().any(|known| {
-        candidate
-            .strip_prefix(known.as_str())
-            .is_some_and(|rest| rest.starts_with('.'))
-            || known
-                .strip_prefix(candidate)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
 }

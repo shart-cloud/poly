@@ -5,6 +5,7 @@
 //! Single source of truth for JSON Schema export and TypeScript type generation (ADR 0002).
 
 pub mod bundle;
+pub mod cel;
 pub mod common;
 pub mod conformance;
 pub mod coverage;

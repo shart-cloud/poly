@@ -1,10 +1,12 @@
-//! Minimal pure-Rust CEL (Common Expression Language) parser and evaluator.
+//! Minimal pure-Rust CEL (Common Expression Language) evaluator over the shared
+//! `poly_ir::cel` AST (the same parser the Pass 6 schema gate validates with).
 //!
 //! Covers the subset used by GCP Custom Org Policy constraints and Org Policy rule
 //! conditions: literals, lists, `!`, unary `-`, `&&`, `||` (with CEL error absorption),
 //! `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `+ - * / %`, `?:`, field selection `a.b`,
 //! index `a['k']` / `a[0]`, `has(a.b)`, `size()`, `.startsWith()`, `.endsWith()`,
-//! `.contains()`, `timestamp()`, `string()`, `int()`, `double()`, and `request.time`.
+//! `.contains()`, `timestamp()`, `string()`, `int()`, `double()`, `request.time`, map literals,
+//! and the `exists` / `all` / `exists_one` / `filter` / `map` comprehension macros.
 //!
 //! `has(x.y.z)` returns `false` (rather than an error) when an intermediate field is absent,
 //! matching how GCP evaluates presence tests on sparse resource payloads.
@@ -14,9 +16,6 @@ use std::collections::BTreeMap;
 use serde_json::Value as Json;
 
 use crate::time::{Instant, parse_rfc3339};
-
-/// Maximum expression nesting accepted by the parser (bounds recursion depth).
-pub const MAX_DEPTH: usize = 64;
 
 /// Runtime CEL value.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,354 +105,14 @@ pub fn eval_bool(source: &str, activation: &Activation) -> Result<bool, String> 
 }
 
 // ---------------------------------------------------------------------------
-// Lexer
+// Parser (shared with the Pass 6 schema gate via `poly_ir::cel`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-enum Token {
-    Ident(String),
-    Int(i64),
-    Double(f64),
-    Str(String),
-    Punct(&'static str),
-}
+pub use poly_ir::cel::{BinaryOp, Expr, Literal, MAX_DEPTH};
 
-const PUNCTUATION: [&str; 22] = [
-    "&&", "||", "==", "!=", "<=", ">=", "<", ">", "!", "(", ")", "[", "]", ".", ",", "?", ":", "+",
-    "-", "*", "/", "%",
-];
-
-fn lex(source: &str) -> Result<Vec<Token>, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            tokens.push(Token::Ident(chars[start..i].iter().collect()));
-        } else if c.is_ascii_digit() {
-            i = lex_number(&chars, i, &mut tokens)?;
-        } else if c == '\'' || c == '"' {
-            i = lex_string(&chars, i, &mut tokens)?;
-        } else {
-            let rest: String = chars[i..chars.len().min(i + 2)].iter().collect();
-            let punct = PUNCTUATION
-                .iter()
-                .find(|p| rest.starts_with(**p))
-                .ok_or_else(|| format!("unexpected character `{c}` in CEL `{source}`"))?;
-            tokens.push(Token::Punct(punct));
-            i += punct.len();
-        }
-    }
-    Ok(tokens)
-}
-
-fn lex_number(chars: &[char], mut i: usize, tokens: &mut Vec<Token>) -> Result<usize, String> {
-    let start = i;
-    while i < chars.len() && chars[i].is_ascii_digit() {
-        i += 1;
-    }
-    let is_double = i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit();
-    if is_double {
-        i += 1;
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    let text: String = chars[start..i].iter().collect();
-    let token = if is_double {
-        Token::Double(
-            text.parse()
-                .map_err(|e| format!("bad double `{text}`: {e}"))?,
-        )
-    } else {
-        Token::Int(text.parse().map_err(|e| format!("bad int `{text}`: {e}"))?)
-    };
-    tokens.push(token);
-    Ok(i)
-}
-
-fn lex_string(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> Result<usize, String> {
-    let quote = chars[start];
-    let mut i = start + 1;
-    let mut out = String::new();
-    while i < chars.len() {
-        match chars[i] {
-            c if c == quote => {
-                tokens.push(Token::Str(out));
-                return Ok(i + 1);
-            }
-            '\\' => {
-                let escaped = chars
-                    .get(i + 1)
-                    .ok_or("unterminated escape in CEL string")?;
-                out.push(match escaped {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    other => *other,
-                });
-                i += 2;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    Err("unterminated CEL string literal".into())
-}
-
-// ---------------------------------------------------------------------------
-// Parser (recursive descent, CEL precedence)
-// ---------------------------------------------------------------------------
-
-/// Parsed CEL expression.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Expr {
-    Literal(CelValue),
-    Ident(String),
-    Select(Box<Expr>, String),
-    Index(Box<Expr>, Box<Expr>),
-    Call {
-        target: Option<Box<Expr>>,
-        function: String,
-        args: Vec<Expr>,
-    },
-    Not(Box<Expr>),
-    Negate(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Binary(&'static str, Box<Expr>, Box<Expr>),
-    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
-    List(Vec<Expr>),
-}
-
-/// Parse a CEL expression into an AST.
+/// Parse a CEL expression into the shared `poly_ir::cel` AST.
 pub fn parse(source: &str) -> Result<Expr, String> {
-    let tokens = lex(source)?;
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        depth: 0,
-    };
-    let expr = parser.expr()?;
-    if parser.pos != parser.tokens.len() {
-        return Err(format!(
-            "unexpected trailing token {:?} in CEL `{source}`",
-            parser.tokens[parser.pos]
-        ));
-    }
-    Ok(expr)
-}
-
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
-    depth: usize,
-}
-
-impl Parser {
-    fn peek_punct(&self, punct: &str) -> bool {
-        matches!(self.tokens.get(self.pos), Some(Token::Punct(p)) if *p == punct)
-    }
-
-    fn eat(&mut self, punct: &str) -> bool {
-        let hit = self.peek_punct(punct);
-        if hit {
-            self.pos += 1;
-        }
-        hit
-    }
-
-    fn expect_punct(&mut self, punct: &str) -> Result<(), String> {
-        if self.eat(punct) {
-            Ok(())
-        } else {
-            Err(format!(
-                "expected `{punct}`, found {:?}",
-                self.tokens.get(self.pos)
-            ))
-        }
-    }
-
-    fn enter(&mut self) -> Result<(), String> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(format!("CEL expression nesting exceeds {MAX_DEPTH}"));
-        }
-        Ok(())
-    }
-
-    fn expr(&mut self) -> Result<Expr, String> {
-        self.enter()?;
-        let condition = self.or()?;
-        let result = if self.eat("?") {
-            let then = self.or()?;
-            self.expect_punct(":")?;
-            let otherwise = self.expr()?;
-            Expr::Conditional(Box::new(condition), Box::new(then), Box::new(otherwise))
-        } else {
-            condition
-        };
-        self.depth -= 1;
-        Ok(result)
-    }
-
-    fn or(&mut self) -> Result<Expr, String> {
-        let mut left = self.and()?;
-        while self.eat("||") {
-            left = Expr::Or(Box::new(left), Box::new(self.and()?));
-        }
-        Ok(left)
-    }
-
-    fn and(&mut self) -> Result<Expr, String> {
-        let mut left = self.relation()?;
-        while self.eat("&&") {
-            left = Expr::And(Box::new(left), Box::new(self.relation()?));
-        }
-        Ok(left)
-    }
-
-    fn relation(&mut self) -> Result<Expr, String> {
-        let mut left = self.addition()?;
-        loop {
-            let op = match self.tokens.get(self.pos) {
-                Some(Token::Punct(p)) if ["==", "!=", "<", "<=", ">", ">="].contains(p) => *p,
-                Some(Token::Ident(id)) if id == "in" => "in",
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.addition()?));
-        }
-    }
-
-    fn addition(&mut self) -> Result<Expr, String> {
-        let mut left = self.multiplication()?;
-        loop {
-            let op = if self.eat("+") {
-                "+"
-            } else if self.eat("-") {
-                "-"
-            } else {
-                return Ok(left);
-            };
-            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplication()?));
-        }
-    }
-
-    fn multiplication(&mut self) -> Result<Expr, String> {
-        let mut left = self.unary()?;
-        loop {
-            let op = if self.eat("*") {
-                "*"
-            } else if self.eat("/") {
-                "/"
-            } else if self.eat("%") {
-                "%"
-            } else {
-                return Ok(left);
-            };
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
-        }
-    }
-
-    fn unary(&mut self) -> Result<Expr, String> {
-        if self.eat("!") {
-            self.enter()?;
-            let inner = self.unary()?;
-            self.depth -= 1;
-            return Ok(Expr::Not(Box::new(inner)));
-        }
-        if self.eat("-") {
-            self.enter()?;
-            let inner = self.unary()?;
-            self.depth -= 1;
-            return Ok(Expr::Negate(Box::new(inner)));
-        }
-        self.member()
-    }
-
-    fn member(&mut self) -> Result<Expr, String> {
-        let mut expr = self.primary()?;
-        loop {
-            if self.eat(".") {
-                let Some(Token::Ident(name)) = self.tokens.get(self.pos).cloned() else {
-                    return Err("expected identifier after `.`".into());
-                };
-                self.pos += 1;
-                if self.eat("(") {
-                    let args = self.args(")")?;
-                    expr = Expr::Call {
-                        target: Some(Box::new(expr)),
-                        function: name,
-                        args,
-                    };
-                } else {
-                    expr = Expr::Select(Box::new(expr), name);
-                }
-            } else if self.eat("[") {
-                let index = self.expr()?;
-                self.expect_punct("]")?;
-                expr = Expr::Index(Box::new(expr), Box::new(index));
-            } else {
-                return Ok(expr);
-            }
-        }
-    }
-
-    fn args(&mut self, close: &str) -> Result<Vec<Expr>, String> {
-        let mut args = Vec::new();
-        if self.eat(close) {
-            return Ok(args);
-        }
-        loop {
-            args.push(self.expr()?);
-            if self.eat(close) {
-                return Ok(args);
-            }
-            self.expect_punct(",")?;
-        }
-    }
-
-    fn primary(&mut self) -> Result<Expr, String> {
-        let token = self
-            .tokens
-            .get(self.pos)
-            .cloned()
-            .ok_or("unexpected end of CEL expression")?;
-        self.pos += 1;
-        match token {
-            Token::Int(i) => Ok(Expr::Literal(CelValue::Int(i))),
-            Token::Double(d) => Ok(Expr::Literal(CelValue::Double(d))),
-            Token::Str(s) => Ok(Expr::Literal(CelValue::String(s))),
-            Token::Ident(id) => match id.as_str() {
-                "true" => Ok(Expr::Literal(CelValue::Bool(true))),
-                "false" => Ok(Expr::Literal(CelValue::Bool(false))),
-                "null" => Ok(Expr::Literal(CelValue::Null)),
-                _ if self.eat("(") => Ok(Expr::Call {
-                    target: None,
-                    function: id,
-                    args: self.args(")")?,
-                }),
-                _ => Ok(Expr::Ident(id)),
-            },
-            Token::Punct("(") => {
-                let inner = self.expr()?;
-                self.expect_punct(")")?;
-                Ok(inner)
-            }
-            Token::Punct("[") => Ok(Expr::List(self.args("]")?)),
-            Token::Punct(p) => Err(format!("unexpected `{p}` in CEL expression")),
-        }
-    }
+    poly_ir::cel::parse_cel(source).map_err(|e| format!("invalid CEL `{source}`: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +122,7 @@ impl Parser {
 /// Evaluate a parsed CEL expression. `Err` models a CEL runtime error.
 pub fn eval(expr: &Expr, activation: &Activation) -> Result<CelValue, String> {
     match expr {
-        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Literal(lit) => Ok(literal(lit)),
         Expr::Ident(name) => activation
             .vars
             .get(name)
@@ -495,7 +154,7 @@ pub fn eval(expr: &Expr, activation: &Activation) -> Result<CelValue, String> {
         },
         Expr::And(l, r) => logical(l, r, false, activation),
         Expr::Or(l, r) => logical(l, r, true, activation),
-        Expr::Binary(op, l, r) => binary(op, eval(l, activation)?, eval(r, activation)?),
+        Expr::Binary(op, l, r) => binary(*op, eval(l, activation)?, eval(r, activation)?),
         Expr::Conditional(c, t, f) => match eval(c, activation)? {
             CelValue::Bool(true) => eval(t, activation),
             CelValue::Bool(false) => eval(f, activation),
@@ -506,6 +165,26 @@ pub fn eval(expr: &Expr, activation: &Activation) -> Result<CelValue, String> {
             .map(|i| eval(i, activation))
             .collect::<Result<Vec<_>, _>>()
             .map(CelValue::List),
+        Expr::Map(entries) => {
+            let mut map = BTreeMap::new();
+            for (key, value) in entries {
+                let CelValue::String(key) = eval(key, activation)? else {
+                    return Err("map literal keys must be strings".to_owned());
+                };
+                map.insert(key, eval(value, activation)?);
+            }
+            Ok(CelValue::Map(map))
+        }
+    }
+}
+
+fn literal(lit: &Literal) -> CelValue {
+    match lit {
+        Literal::Null => CelValue::Null,
+        Literal::Bool(b) => CelValue::Bool(*b),
+        Literal::Int(i) => CelValue::Int(*i),
+        Literal::Double(d) => CelValue::Double(*d),
+        Literal::String(s) => CelValue::String(s.clone()),
     }
 }
 
@@ -581,6 +260,11 @@ fn call(
             Ok(CelValue::Map(map)) if map.contains_key(field)
         )));
     }
+    if let (Some(target), [Expr::Ident(var), body @ ..]) = (target, args)
+        && matches!(function, "exists" | "all" | "exists_one" | "filter" | "map")
+    {
+        return comprehension(target, function, var, body, activation);
+    }
     let mut values = Vec::with_capacity(args.len() + 1);
     if let Some(target) = target {
         values.push(eval(target, activation)?);
@@ -589,6 +273,87 @@ fn call(
         values.push(eval(arg, activation)?);
     }
     builtin(function, values)
+}
+
+/// CEL comprehension macros over lists (elements) and maps (keys). `exists` / `all` absorb
+/// per-element errors when another element already decides the result, as in CEL.
+fn comprehension(
+    target: &Expr,
+    function: &str,
+    var: &str,
+    body: &[Expr],
+    activation: &Activation,
+) -> Result<CelValue, String> {
+    let items = match eval(target, activation)? {
+        CelValue::List(items) => items,
+        CelValue::Map(map) => map.into_keys().map(CelValue::String).collect(),
+        other => {
+            return Err(format!(
+                "`{function}()` expects a list or map, got {}",
+                other.type_name()
+            ));
+        }
+    };
+    let test = |item: &CelValue, expr: &Expr| -> Result<bool, String> {
+        let scope = activation.clone().bind(var, item.clone());
+        match eval(expr, &scope)? {
+            CelValue::Bool(b) => Ok(b),
+            other => Err(format!(
+                "`{function}()` predicate produced {} instead of bool",
+                other.type_name()
+            )),
+        }
+    };
+    match (function, body) {
+        ("exists" | "all", [predicate]) => {
+            let decisive = function == "exists";
+            let mut first_error = None;
+            for item in &items {
+                match test(item, predicate) {
+                    Ok(b) if b == decisive => return Ok(CelValue::Bool(decisive)),
+                    Ok(_) => {}
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(CelValue::Bool(!decisive)),
+            }
+        }
+        ("exists_one", [predicate]) => {
+            let mut hits = 0usize;
+            for item in &items {
+                hits += usize::from(test(item, predicate)?);
+            }
+            Ok(CelValue::Bool(hits == 1))
+        }
+        ("filter", [predicate]) => {
+            let mut kept = Vec::new();
+            for item in items {
+                if test(&item, predicate)? {
+                    kept.push(item);
+                }
+            }
+            Ok(CelValue::List(kept))
+        }
+        ("map", [transform]) | ("map", [_, transform]) => {
+            let filter = body.first().filter(|_| body.len() == 2);
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(filter) = filter
+                    && !test(&item, filter)?
+                {
+                    continue;
+                }
+                let scope = activation.clone().bind(var, item);
+                out.push(eval(transform, &scope)?);
+            }
+            Ok(CelValue::List(out))
+        }
+        _ => Err(format!("`{function}()` has the wrong number of arguments")),
+    }
 }
 
 fn builtin(function: &str, values: Vec<CelValue>) -> Result<CelValue, String> {
@@ -632,21 +397,21 @@ fn len_i64(len: usize) -> i64 {
     i64::try_from(len).unwrap_or(i64::MAX)
 }
 
-fn binary(op: &str, l: CelValue, r: CelValue) -> Result<CelValue, String> {
+fn binary(op: BinaryOp, l: CelValue, r: CelValue) -> Result<CelValue, String> {
     use CelValue as V;
     match op {
-        "==" => Ok(V::Bool(equal(&l, &r))),
-        "!=" => Ok(V::Bool(!equal(&l, &r))),
-        "<" | "<=" | ">" | ">=" => {
+        BinaryOp::Eq => Ok(V::Bool(equal(&l, &r))),
+        BinaryOp::Ne => Ok(V::Bool(!equal(&l, &r))),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let ordering = order(&l, &r)?;
             Ok(V::Bool(match op {
-                "<" => ordering.is_lt(),
-                "<=" => ordering.is_le(),
-                ">" => ordering.is_gt(),
+                BinaryOp::Lt => ordering.is_lt(),
+                BinaryOp::Le => ordering.is_le(),
+                BinaryOp::Gt => ordering.is_gt(),
                 _ => ordering.is_ge(),
             }))
         }
-        "in" => match r {
+        BinaryOp::In => match r {
             V::List(items) => Ok(V::Bool(items.iter().any(|i| equal(&l, i)))),
             V::Map(map) => match l {
                 V::String(key) => Ok(V::Bool(map.contains_key(&key))),
@@ -660,7 +425,7 @@ fn binary(op: &str, l: CelValue, r: CelValue) -> Result<CelValue, String> {
                 other.type_name()
             )),
         },
-        _ => arithmetic(op, l, r),
+        _ => arithmetic(op.as_str(), l, r),
     }
 }
 
@@ -809,6 +574,33 @@ mod tests {
         ] {
             assert_eq!(run(src, r.clone()), Ok(want), "{src}");
         }
+    }
+
+    #[test]
+    fn comprehensions_and_map_literals() {
+        let r = json!({"nics": [{"ip": ""}, {"ip": "10.0.0.1"}], "labels": {"env": "prod"}});
+        for (src, want) in [
+            ("resource.nics.exists(n, n.ip == '')", true),
+            ("resource.nics.all(n, n.ip == '')", false),
+            ("resource.nics.exists_one(n, n.ip.startsWith('10.'))", true),
+            ("resource.nics.filter(n, n.ip != '').size() == 1", true),
+            ("resource.nics.map(n, n.ip) == ['', '10.0.0.1']", true),
+            (
+                "resource.nics.map(n, n.ip != '', n.ip) == ['10.0.0.1']",
+                true,
+            ),
+            ("resource.labels.all(k, k == 'env')", true),
+            ("{'a': 1}['a'] == 1", true),
+            // `exists` absorbs an element error once another element is `true`.
+            (
+                "resource.nics.exists(n, n.missing == 1 || n.ip == '')",
+                true,
+            ),
+        ] {
+            assert_eq!(run(src, r.clone()), Ok(want), "{src}");
+        }
+        assert!(run("resource.nics.all(n, n.missing == 1)", r.clone()).is_err());
+        assert!(run("resource.nics.exists(n)", r).is_err());
     }
 
     #[test]
