@@ -16,7 +16,8 @@ pub use config::SchemaSourcesConfig;
 pub use error::SchemaError;
 pub use fetch::{
     FetchedDoc, HttpFetcher, SchemasLockfile, UreqFetcher, fetch_live_schema_pack,
-    fetch_schema_pack, load_schema_snapshot, sha256_hex, write_schema_snapshot,
+    fetch_schema_pack, load_schema_snapshot, parse_schema_snapshot, sha256_hex,
+    write_schema_snapshot,
 };
 pub use poly_ir::SCHEMA_PACK_VERSION;
 pub use validate::{

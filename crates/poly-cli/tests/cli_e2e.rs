@@ -2,7 +2,8 @@
 //! `.ts` DSL -> Bun -> `PolicySpec` -> core -> `PolicyBundle` / `coverage.json` / Terraform,
 //! fail-closed diagnostics, simulation of the Golden 5 conformance suites, coverage tables,
 //! semantic bundle diffs with behavior flips (`poly diff`), Day-2 health checks (`poly check`),
-//! and legacy AWS SCP/RCP import -> generated `@poly/dsl` -> compile round trips (`poly import`).
+//! legacy AWS SCP/RCP import -> generated `@poly/dsl` -> compile round trips (`poly import`),
+//! and a standalone copy of the binary run outside the repo (embedded SchemaPack + evaluator).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1348,4 +1349,133 @@ fn import_malformed_json_and_bad_paths_fail_clearly() {
     let help = run(&["import", "--help"], &dir);
     assert_exit(&help, 0, "import --help");
     assert!(text(&help.stdout).contains("Usage: poly import <file-or-dir>..."));
+}
+
+// ---------------------------------------------------------------------------
+// standalone single binary (no repo checkout on disk)
+// ---------------------------------------------------------------------------
+
+/// A fresh directory under the system temp dir whose cwd/parent chain holds no `schemas/` or
+/// `packages/` directory, so `poly` must fall back to its embedded SchemaPack and evaluator.
+fn standalone_dir() -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("poly-standalone-test-{}-{n}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+    }
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+    for ancestor in dir.ancestors() {
+        for rel in ["schemas", "packages"] {
+            assert!(
+                !ancestor.join(rel).exists(),
+                "standalone dir {} must not see {}",
+                dir.display(),
+                ancestor.join(rel).display()
+            );
+        }
+    }
+    dir
+}
+
+#[test]
+fn standalone_binary_outside_repo_uses_embedded_schemas_and_inline_evaluator() {
+    let dir = standalone_dir();
+    let poly = dir.join("poly");
+    fs::copy(env!("CARGO_BIN_EXE_poly"), &poly).unwrap_or_else(|e| panic!("copy poly binary: {e}"));
+    let run_standalone = |args: &[&str]| -> Output {
+        Command::new(&poly)
+            .args(args)
+            .current_dir(&dir)
+            .env_remove("POLY_DSL_EVAL")
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn standalone poly {args:?}: {e}"))
+    };
+
+    let version = run_standalone(&["--version"]);
+    assert_exit(&version, 0, "standalone --version");
+    let version = text(&version.stdout);
+    assert!(version.starts_with("poly 0.3.0 ("), "{version}");
+
+    let spec_json =
+        fs::read_to_string(repo_root().join("tests/golden/01-restrict-regions/spec.json"))
+            .unwrap_or_else(|e| panic!("read golden 01 spec: {e}"));
+    fs::write(dir.join("spec.json"), &spec_json).unwrap_or_else(|e| panic!("write spec.json: {e}"));
+
+    let out = run_standalone(&[
+        "compile",
+        "spec.json",
+        "--now",
+        NOW,
+        "--emit",
+        "all",
+        "--out",
+        "out",
+    ]);
+    assert_exit(&out, 0, "standalone compile spec.json --emit all");
+    let json_bundle: PolicyBundle = read_json(&dir.join("out/policy-bundle.v1.json"));
+    assert!(dir.join("out/tf").is_dir(), "--emit all writes Terraform");
+
+    let out = run_standalone(&["check", "spec.json", "--now", NOW]);
+    assert_exit(&out, 0, "standalone check spec.json");
+
+    write_policy_doc(
+        &dir,
+        "legacy.json",
+        serde_json::json!([{
+            "Sid": "DenyOutsideApprovedRegions",
+            "Effect": "Deny",
+            "NotAction": ["iam:*", "organizations:*", "sts:*"],
+            "Resource": "*",
+            "Condition": {
+                "StringNotEquals": { "aws:RequestedRegion": ["us-east-1"] },
+                "ArnNotLike": { "aws:PrincipalArn": [BREAK_GLASS] }
+            }
+        }]),
+    );
+    let out = run_standalone(&["import", "legacy.json", "--format", "json"]);
+    assert_exit(&out, 0, "standalone import legacy.json");
+    let report = import_json(&out);
+    assert_eq!(report["hasErrors"], false, "{report:#}");
+    assert!(
+        report["policies"].as_array().is_some_and(|p| !p.is_empty()),
+        "{report:#}"
+    );
+
+    // A plain `.ts` module (no @poly/dsl on disk) via the inline `bun -e` evaluator; the
+    // canonical spec it prints must compile to exactly the JSON-input bundle.
+    fs::write(
+        dir.join("sample.ts"),
+        format!("const spec = {spec_json};\nexport default spec;\n"),
+    )
+    .unwrap_or_else(|e| panic!("write sample.ts: {e}"));
+    let out = run_standalone(&[
+        "compile",
+        "sample.ts",
+        "--now",
+        NOW,
+        "--emit",
+        "bundle",
+        "--out",
+        "out-ts",
+    ]);
+    assert_exit(&out, 0, "standalone compile sample.ts via inline evaluator");
+    let ts_bundle: PolicyBundle = read_json(&dir.join("out-ts/policy-bundle.v1.json"));
+    assert_eq!(ts_bundle, json_bundle);
+
+    // The inline evaluator still rejects non-PolicySpec default exports.
+    fs::write(
+        dir.join("bad.ts"),
+        "export default { schemaVersion: \"nope\" };\n",
+    )
+    .unwrap_or_else(|e| panic!("write bad.ts: {e}"));
+    let out = run_standalone(&["compile", "bad.ts", "--out", "out-bad"]);
+    assert_exit(&out, 1, "standalone compile bad.ts");
+    assert!(
+        text(&out.stderr).contains("not a valid PolicySpec"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
 }

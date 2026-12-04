@@ -38,6 +38,28 @@ jobs:
         with:
           ref: ${{ env.RELEASE_REF }}
 
+      # A tag must never ship binaries or packages reporting a different version:
+      # `v0.3.0` requires [workspace.package].version == "0.3.0" (and every packages/*/package.json).
+      - name: Tag matches workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="${RELEASE_TAG#v}"
+          cargo_version="$(awk '/^\[workspace\.package\]/ { f = 1; next } /^\[/ { f = 0 }
+            f && $1 == "version" { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
+          if [[ "${cargo_version}" != "${want}" ]]; then
+            echo "::error::tag ${RELEASE_TAG} does not match Cargo.toml [workspace.package].version ${cargo_version:-<missing>}"
+            exit 1
+          fi
+          for pkg in packages/*/package.json; do
+            pkg_version="$(jq -r .version "${pkg}")"
+            if [[ "${pkg_version}" != "${want}" ]]; then
+              echo "::error::tag ${RELEASE_TAG} does not match ${pkg} version ${pkg_version}"
+              exit 1
+            fi
+          done
+          echo "tag ${RELEASE_TAG} matches workspace version ${cargo_version}"
+
       - name: Install Rust stable (clippy, rustfmt, wasm32-unknown-unknown)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -108,12 +130,17 @@ jobs:
         run: |
           set -euo pipefail
           stage="dist/${ASSET}"
-          mkdir -p "${stage}/schemas/snapshots"
+          mkdir -p "${stage}"
+          # Single binary: the default SchemaPack, schema sources, and `.ts` evaluator are embedded.
           cp "target/${TARGET}/release/poly" "${stage}/poly"
-          cp LICENSE README.md "${stage}/"
-          # The CLI resolves its default SchemaPack relative to the binary's directory.
-          cp schemas/snapshots/schema-pack.v1.json schemas/snapshots/schemas.lock.json "${stage}/schemas/snapshots/"
+          cp LICENSE README.md CHANGELOG.md "${stage}/"
           "${stage}/poly" --help >/dev/null
+          version="$("${stage}/poly" --version)"
+          echo "${version}"
+          if [[ "${version}" != "poly ${RELEASE_TAG#v} "* ]]; then
+            echo "::error::${ASSET} reports '${version}', expected poly ${RELEASE_TAG#v}"
+            exit 1
+          fi
           tar -C dist -czf "dist/${ASSET}.tar.gz" "${ASSET}"
           tar -tzf "dist/${ASSET}.tar.gz"
 

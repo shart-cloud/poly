@@ -15,7 +15,8 @@ use poly_ir::{
     PolicyBundle, PolicySpec, SchemaPack,
 };
 use poly_schemas::{
-    SchemaSourcesConfig, fetch_live_schema_pack, load_schema_snapshot, write_schema_snapshot,
+    SchemaSourcesConfig, fetch_live_schema_pack, load_schema_snapshot, parse_schema_snapshot,
+    write_schema_snapshot,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -32,6 +33,42 @@ const SOURCES_REL: &str = "schemas/sources.toml";
 const BUNDLE_FILE: &str = "policy-bundle.v1.json";
 const COVERAGE_FILE: &str = "coverage.json";
 const LOCK_FILE: &str = "policy.lock.json";
+
+/// Default `SchemaPack` compiled into the binary; used when no snapshot is found on disk so a
+/// standalone `poly` (e.g. from a release tarball) works outside a repo checkout.
+const EMBEDDED_SCHEMA_PACK: &str = include_str!("../../../schemas/snapshots/schema-pack.v1.json");
+/// Default live schema sources compiled into the binary (fallback for `SOURCES_REL`).
+const EMBEDDED_SOURCES: &str = include_str!("../../../schemas/sources.toml");
+
+/// Self-contained `bun -e` evaluator used when `packages/dsl/src/eval.ts` is not on disk.
+/// Mirrors `evaluatePolicyFile` + `serializePolicySet`: import the module, resolve its default
+/// export (or zero-arg factory), require `policy-spec.v1`, and print canonical JSON.
+const INLINE_EVAL_SCRIPT: &str = r#"
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const target = process.argv.slice(1).at(-1);
+const canon = (v) => {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(canon);
+  const out = {};
+  for (const k of Object.keys(v).sort()) if (v[k] !== undefined) out[k] = canon(v[k]);
+  return out;
+};
+const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+try {
+  if (!target) throw new Error("missing policy module path");
+  const mod = await import(pathToFileURL(path.resolve(process.cwd(), target)).href);
+  if (mod.default === undefined) throw new Error("policy module must have a default export");
+  const spec = typeof mod.default === "function" ? await mod.default() : await mod.default;
+  if (!isObj(spec) || spec.schemaVersion !== "policy-spec.v1" || !isObj(spec.org) || !Array.isArray(spec.policies)) {
+    throw new Error('default export is not a valid PolicySpec (expected schemaVersion "policy-spec.v1", org, and policies[])');
+  }
+  process.stdout.write(JSON.stringify(canon(spec), null, 2) + "\n");
+} catch (error) {
+  process.stderr.write(`Error evaluating policy file "${target}": ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+}
+"#;
 
 /// Operating error raised by the shell (IO, parse, subprocess, network).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +135,10 @@ fn print_json(value: &serde_json::Value) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Search roots for repo-relative resources: cwd ancestors, executable ancestors,
-/// then the workspace this binary was built from.
+/// Search roots for repo-relative resources: cwd ancestors, then executable ancestors.
+///
+/// The build-time workspace is deliberately not a root: a binary that is neither run from nor
+/// installed inside a checkout falls back to the resources embedded at compile time.
 fn search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -108,7 +147,6 @@ fn search_roots() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         roots.extend(exe.ancestors().skip(1).map(Path::to_path_buf));
     }
-    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     roots
 }
 
@@ -119,16 +157,11 @@ fn find_repo_file(rel: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn resolve_default(explicit: Option<&Path>, rel: &str, what: &str) -> Result<PathBuf, CliError> {
-    if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
-    }
-    find_repo_file(rel).ok_or_else(|| {
-        CliError::new(
-            "io",
-            format!("could not locate default {what} `{rel}`; pass it explicitly"),
-        )
-    })
+/// An explicit path, else the repo-relative file on disk, else `None` (use the embedded copy).
+fn resolve_on_disk(explicit: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| find_repo_file(rel))
 }
 
 // ---------------------------------------------------------------------------
@@ -150,42 +183,40 @@ fn resolve_now(raw: Option<&str>) -> Result<String, CliError> {
     }
 }
 
-fn locate_dsl_eval() -> Result<PathBuf, CliError> {
+/// `POLY_DSL_EVAL`, else the repo's `eval.ts` on disk, else `None` (use `INLINE_EVAL_SCRIPT`).
+fn locate_dsl_eval() -> Result<Option<PathBuf>, CliError> {
     if let Some(path) = std::env::var_os("POLY_DSL_EVAL") {
         let path = PathBuf::from(path);
         if path.is_file() {
-            return Ok(path);
+            return Ok(Some(path));
         }
         return Err(CliError::new(
             "dsl_eval",
             format!("POLY_DSL_EVAL={} does not exist", path.display()),
         ));
     }
-    find_repo_file(DSL_EVAL_REL).ok_or_else(|| {
-        CliError::new(
-            "dsl_eval",
-            format!("could not locate `{DSL_EVAL_REL}`; set POLY_DSL_EVAL"),
-        )
-    })
+    Ok(find_repo_file(DSL_EVAL_REL))
 }
 
 fn evaluate_ts(input: &Path) -> Result<PolicySpec, CliError> {
-    let eval_ts = locate_dsl_eval()?;
     let bun = std::env::var_os("POLY_BUN").unwrap_or_else(|| OsString::from("bun"));
-    let output = Process::new(&bun)
-        .arg(&eval_ts)
-        .arg(input)
-        .output()
-        .map_err(|e| {
-            CliError::new(
-                "dsl_eval",
-                format!(
-                    "failed to run `{} {}`: {e}",
-                    bun.to_string_lossy(),
-                    eval_ts.display()
-                ),
-            )
-        })?;
+    let mut process = Process::new(&bun);
+    let evaluator = match locate_dsl_eval()? {
+        Some(eval_ts) => {
+            process.arg(&eval_ts);
+            eval_ts.display().to_string()
+        }
+        None => {
+            process.args(["-e", INLINE_EVAL_SCRIPT, "--"]);
+            "-e <embedded evaluator>".to_owned()
+        }
+    };
+    let output = process.arg(input).output().map_err(|e| {
+        CliError::new(
+            "dsl_eval",
+            format!("failed to run `{} {evaluator}`: {e}", bun.to_string_lossy()),
+        )
+    })?;
     if !output.status.success() {
         return Err(CliError::new(
             "dsl_eval",
@@ -228,13 +259,28 @@ fn load_spec(input: &Path) -> Result<PolicySpec, CliError> {
 }
 
 fn load_sources(explicit: Option<&Path>) -> Result<SchemaSourcesConfig, CliError> {
-    let path = resolve_default(explicit, SOURCES_REL, "schema sources")?;
-    SchemaSourcesConfig::load(&path).map_err(|e| CliError::new("schemas", e.to_string()))
+    match resolve_on_disk(explicit, SOURCES_REL) {
+        Some(path) => SchemaSourcesConfig::load(&path),
+        None => SchemaSourcesConfig::parse_toml(EMBEDDED_SOURCES),
+    }
+    .map_err(|e| CliError::new("schemas", e.to_string()))
 }
 
+/// The embedded default `SchemaPack`, checked like an on-disk snapshot.
+fn embedded_schema_pack() -> Result<SchemaPack, CliError> {
+    parse_schema_snapshot(EMBEDDED_SCHEMA_PACK, "<embedded schema-pack.v1.json>")
+        .map_err(|e| CliError::new("schemas", e.to_string()))
+}
+
+/// `--schemas <path>` (fail closed if unreadable), else the repo snapshot on disk (so
+/// `make schemas-live` takes effect immediately), else the SchemaPack embedded at build time.
 fn load_cached_schema_pack(explicit: Option<&Path>) -> Result<SchemaPack, CliError> {
-    let path = resolve_default(explicit, SCHEMA_SNAPSHOT_REL, "SchemaPack")?;
-    load_schema_snapshot(&path).map_err(|e| CliError::new("schemas", e.to_string()))
+    match resolve_on_disk(explicit, SCHEMA_SNAPSHOT_REL) {
+        Some(path) => {
+            load_schema_snapshot(&path).map_err(|e| CliError::new("schemas", e.to_string()))
+        }
+        None => embedded_schema_pack(),
+    }
 }
 
 fn load_schema_pack(args: &CompileArgs) -> Result<SchemaPack, CliError> {
@@ -724,6 +770,27 @@ mod tests {
             panic!("system clock must format");
         };
         assert!(now.ends_with('Z') && now.len() == 20);
+    }
+
+    #[test]
+    fn embedded_defaults_parse_and_match_the_repo_snapshot() {
+        let Ok(embedded) = embedded_schema_pack() else {
+            panic!("embedded SchemaPack must parse");
+        };
+        let Ok(on_disk) = load_cached_schema_pack(None) else {
+            panic!("repo SchemaPack snapshot must load");
+        };
+        assert_eq!(embedded.digest_sha256, on_disk.digest_sha256);
+        assert!(SchemaSourcesConfig::parse_toml(EMBEDDED_SOURCES).is_ok());
+    }
+
+    #[test]
+    fn explicit_schemas_path_fails_closed_when_missing() {
+        let Err(err) = load_cached_schema_pack(Some(Path::new("/nonexistent/schema-pack.json")))
+        else {
+            panic!("a missing --schemas file must not fall back to the embedded pack");
+        };
+        assert_eq!(err.kind, "schemas");
     }
 
     #[test]

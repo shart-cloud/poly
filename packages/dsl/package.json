@@ -29,7 +29,10 @@
   },
   "files": [
     "src",
-    "README.md"
+    "!src/**/*.test.ts",
+    "!src/**/*.test-d.ts",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "test": "bun test",

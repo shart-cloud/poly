@@ -39,7 +39,7 @@ impl Default for UreqFetcher {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
-            .user_agent("poly-schemas/0.1.0")
+            .user_agent(concat!("poly-schemas/", env!("CARGO_PKG_VERSION")))
             .build();
         Self { agent }
     }
@@ -246,13 +246,19 @@ pub fn load_schema_snapshot(path: &Path) -> Result<SchemaPack, SchemaError> {
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
-    let pack: SchemaPack = serde_json::from_str(&raw).map_err(|e| SchemaError::Parse {
-        source: path.display().to_string(),
+    parse_schema_snapshot(&raw, &path.display().to_string())
+}
+
+/// Parse `SchemaPack` JSON text (e.g. a snapshot embedded at build time) and verify its
+/// schema version; `source` names the input in errors.
+pub fn parse_schema_snapshot(raw: &str, source: &str) -> Result<SchemaPack, SchemaError> {
+    let pack: SchemaPack = serde_json::from_str(raw).map_err(|e| SchemaError::Parse {
+        source: source.to_owned(),
         message: e.to_string(),
     })?;
     if pack.schema_version != SCHEMA_PACK_VERSION {
         return Err(SchemaError::Parse {
-            source: path.display().to_string(),
+            source: source.to_owned(),
             message: format!(
                 "unsupported SchemaPack version `{}`; expected `{SCHEMA_PACK_VERSION}`",
                 pack.schema_version
