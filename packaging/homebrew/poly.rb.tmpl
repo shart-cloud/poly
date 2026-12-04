@@ -1,0 +1,32 @@
+# Homebrew formula for the `poly` CLI, rendered by scripts/render-homebrew-formula.sh from
+# packaging/homebrew/poly.rb.tmpl and a release's SHA256SUMS.txt; regenerate rather than edit.
+# Asset names and the `<asset>/poly` tarball layout mirror .github/workflows/release.yml
+# (Homebrew stages into the single top-level directory, so `bin.install "poly"` finds it).
+class Poly < Formula
+  desc "Cloud-agnostic preventive policy compiler for AWS, Azure, and GCP"
+  homepage "https://github.com/shart-cloud/poly"
+  version "@@VERSION@@"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/shart-cloud/poly/releases/download/@@TAG@@/poly-darwin-aarch64.tar.gz"
+      sha256 "@@SHA256_DARWIN_AARCH64@@"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/shart-cloud/poly/releases/download/@@TAG@@/poly-linux-x86_64.tar.gz"
+      sha256 "@@SHA256_LINUX_X86_64@@"
+    end
+  end
+
+  def install
+    bin.install "poly"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/poly --version")
+  end
+end

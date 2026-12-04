@@ -11,7 +11,7 @@
     },
     "packages/alchemy": {
       "name": "@poly/alchemy",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "dependencies": {
         "alchemy": "2.0.0-beta.87",
         "effect": "^4.2.0",
@@ -19,22 +19,22 @@
     },
     "packages/dsl": {
       "name": "@poly/dsl",
-      "version": "0.3.0",
+      "version": "0.4.0",
     },
     "packages/packs": {
       "name": "@poly/packs",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "dependencies": {
         "@poly/dsl": "workspace:*",
       },
     },
     "packages/playground": {
       "name": "@poly/playground",
-      "version": "0.3.0",
+      "version": "0.4.0",
     },
     "packages/pulumi": {
       "name": "@poly/pulumi",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "dependencies": {
         "@pulumi/aws": "^7.55.0",
         "@pulumi/azure-native": "^3.32.0",
@@ -326,7 +326,7 @@
 
     "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
 
-    "undici-types": ["undici-types@8.14.0", "", {}, "sha512-adaTpowOLjSeKhwA1+gEN/F8Bw/wmKH7Csw+01zmDB1TAYJ+COEn/Cfb9RXSUdssbZOdPBRvI6wOubXyzbiotQ=="],
+    "undici-types": ["undici-types@8.14.1", "", {}, "sha512-yzyRonQ9qjBl2nyeY0t5/7K6j54Liqfi7zPRCn+GH1a+sIAUG+PMatjpIeKyZKgphmKmvtl5nX7xa3J6RJMqgQ=="],
 
     "upath": ["upath@1.2.0", "", {}, "sha512-aZwGpamFO61g3OlfT7OQCHqhGnW43ieH9WZeP7QxN/G/jS4jfqUkZxoryvJgVPEcrl5NL/ggHsSmLMHuH64Lhg=="],
 

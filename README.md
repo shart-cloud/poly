@@ -8,7 +8,7 @@
 
 Write organizational guardrails once in strongly-typed TypeScript (`@poly/dsl` & `@poly/packs`), compile them deterministically through a pure Sans-IO Rust + WebAssembly core against live-fetched upstream cloud schemas, simulate behavioral conformance offline, and emit native IaC for **Terraform/OpenTofu**, **Pulumi**, or **Alchemy.run**.
 
-> **Live playground:** Try all 10 controls, `@poly/packs` FINOS CCC baseline, Terraform emission, and 119 live-simulated vectors right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
+> **Live playground:** Try all 10 controls, `@poly/packs` FINOS CCC baseline, Terraform emission, balanced SCP packing, and 126 live-simulated vectors across 13 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
 
 ```text
 @poly/dsl + @poly/packs (TypeScript)
@@ -26,9 +26,9 @@ poly-core (Sans-IO Rust / WASM) ◄── live upstream SchemaPack (AWS SAR, Azu
 ## Key Properties
 
 - **Preventive & Fail-Closed ([ADR 0004](docs/adr/0004-fail-closed-preventive-honesty-and-coverage.md)):** Every control is classified per cloud (`preventive_full`, `preventive_partial`, or `unsupported`). Partial enforcement requires explicit opt-in (`onPartial: "allow_with_warning"`), unsupported controls fail closed unless explicitly skipped or overridden via `.escapeHatch(...)`, and `mode: "audit"` fails closed.
-- **Live Upstream Schema Gate ([ADR 0003](docs/adr/0003-live-upstream-schema-gate.md)):** Every emitted AWS action/condition key, Azure built-in GUID/alias, and GCP constraint/CEL field is validated against a lockfile-pinned snapshot fetched from live AWS Service Authorization Reference, `Azure/azure-policy`, and GCP Org Policy catalogs (`make schemas-live`). Any mismatch fails compilation with `E_SCHEMA_DRIFT`.
-- **Break-Glass & Time-Bound Waivers:** Every AWS SCP `Deny` statement is statically asserted to exclude `org.breakGlass.awsPrincipalArns` (anti-lockout). Time-bound waivers evaluate deterministically against an injected UTC clock (`--now`) and fail closed with `E_WAIVER_EXPIRED` when expired. *Operational security:* a wildcard break-glass ARN such as `arn:aws:iam::*:role/OrgBreakGlass*` is only as strong as control over who can create matching roles. Restrict `iam:CreateRole` / `iam:AttachRolePolicy` (and `iam:PutRolePolicy`) on `role/OrgBreakGlass*` to your break-glass administrators, e.g. via an IAM permission boundary or a dedicated escape-hatch SCP, so member accounts cannot mint a matching role name and bypass every Deny.
-- **Sticky AWS SCP Packing & Azure Initiatives:** Automatically coalesces AWS SCP statements into deterministic `<= 5,120`-byte slots pinned in `policy.lock.json`, bundles co-scoped Azure policies into Initiatives (`<= 24`-char Management Group assignment names with member-level `policyDefinitionReferenceIds` exemptions), and enforces GCP hierarchy region-widening & constraint conflict merging.
+- **Live Upstream Schema Gate ([ADR 0003](docs/adr/0003-live-upstream-schema-gate.md)):** Every emitted AWS action and per-service condition key, Azure built-in GUID/alias, and GCP constraint is validated against a lockfile-pinned snapshot fetched from live AWS Service Authorization Reference, `Azure/azure-policy`, and GCP Org Policy catalogs (`make schemas-live`). GCP custom-constraint and `condition_cel` expressions are parsed and statically typechecked by a real Sans-IO CEL front end (`poly-ir::cel`: identifiers, methods/arity, types, resource fields). Any mismatch fails compilation with `E_SCHEMA_DRIFT`.
+- **Break-Glass & Time-Bound Waivers:** Every AWS SCP `Deny` statement is statically asserted to exclude `org.breakGlass.awsPrincipalArns` (anti-lockout). A wildcard break-glass ARN such as `arn:aws:iam::*:role/OrgBreakGlass*` is only as strong as control over who can create matching roles, so set `breakGlass.protectAwsRoleCreation: true` to emit a `ProtectBreakGlassRoles` SCP denying `iam:*Role*` and permissions-boundary mutations on break-glass ARNs by everyone else. Time-bound waivers evaluate deterministically against an injected UTC clock (`--now`) and fail closed with `E_WAIVER_EXPIRED`; waivers a cloud cannot natively enforce (AWS RCPs, Azure principal-only, GCP principal/list-constraint/ancestor waivers) surface `W_WAIVER_NOT_ENFORCEABLE` instead of being silently dropped.
+- **Sticky (or Balanced) AWS SCP Packing & Azure Initiatives:** Automatically coalesces AWS SCP statements into deterministic `<= 5,120`-byte slots pinned in `policy.lock.json` (`poly compile --balance` / `poly check --balance` spread dense baselines least-loaded-first for even headroom), bundles co-scoped Azure policies into Initiatives assigned at `management_group` or `subscription` scope (member-level `policyDefinitionReferenceIds` exemptions), and enforces GCP hierarchy region-widening & constraint conflict merging.
 - **Pure Sans-IO Core + Browser Playground ([ADR 0001](docs/adr/0001-sans-io-rust-wasm-core.md)):** The exact same Rust compiler and simulator run natively in the `poly` CLI and in-browser via `poly-wasm` (`@poly/playground`).
 
 ## Preventive Control Catalog (10 Controls)
@@ -45,6 +45,21 @@ poly-core (Sans-IO Rust / WASM) ◄── live upstream SchemaPack (AWS SAR, Azu
 | `restrict_static_credentials` | SCP root `ArnLike` (`arn:aws:iam::*:root`) + `iam:CreateAccessKey` | Custom Deny (`allowSharedKeyAccess`) | Managed `iam.disableServiceAccountKeyCreation` |
 | `restrict_services` | SCP `Action` (deny-list) or `NotAction` (allow-list), SAR-gated | Custom Deny on `type` (`in` / `notIn` / `like`) | Managed `gcp.restrictServiceUsage` |
 | `enforce_data_perimeter` | RCP `aws:PrincipalOrgID` (`PrincipalIsAWSService` safe) + TLS RCP | Custom Deny (`publicNetworkAccess` + `allowBlobPublicAccess`) | Managed `iam.allowedPolicyMemberDomains` |
+
+## Installation
+
+```bash
+# Prebuilt `poly` CLI (Linux x86_64, macOS arm64), SHA-256 verified against SHA256SUMS.txt
+curl -fsSL https://raw.githubusercontent.com/shart-cloud/poly/main/scripts/install.sh | sh
+# Pin a version / install dir, or preview first:  ... | sh -s -- --version v0.5.0 --dir /usr/local/bin --dry-run
+
+# TypeScript DSL, baselines, and IaC adapters
+bun add @poly/dsl @poly/packs        # + @poly/pulumi or @poly/alchemy
+```
+
+- **GitHub Releases:** every [release](https://github.com/shart-cloud/poly/releases) ships `poly-linux-x86_64.tar.gz`, `poly-darwin-aarch64.tar.gz`, the static playground, and `SHA256SUMS.txt`.
+- **Homebrew:** `scripts/render-homebrew-formula.sh --version vX.Y.Z --checksums SHA256SUMS.txt` renders a `poly.rb` formula from [`packaging/homebrew/poly.rb.tmpl`](packaging/homebrew/poly.rb.tmpl) for your tap.
+- **From source:** `cargo run -p poly-cli -- --help` (or `cargo install --path crates/poly-cli`).
 
 ## Quickstart
 
@@ -84,11 +99,13 @@ const baseline = withScopeWaiver(
 export default definePolicySet({ org, policies: baseline.policies });
 ```
 
-Compile, simulate, diff, check, import legacy SCPs, and emit Terraform via the `poly` CLI (prebuilt Linux x86_64 and macOS arm64 binaries are attached to each [GitHub Release](https://github.com/shart-cloud/poly/releases); `cargo run -p poly-cli --` works from source):
+Azure targets may be `management_group` or `subscription` scopes (`{ kind: "subscription", id: "00000000-0000-0000-0000-000000000000" }`); add `protectAwsRoleCreation: true` to `breakGlass` to lock down creation of roles matching your break-glass ARNs.
+
+Compile, simulate, diff, check, import legacy SCPs, and emit Terraform via the `poly` CLI:
 
 ```bash
-# Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON
-poly compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist
+# Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON (--balance: even SCP headroom)
+poly compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist --balance
 
 # Run offline behavioral conformance vectors against a compiled bundle
 poly simulate ./dist/policy-bundle.v1.json conformance/block_public_storage.json
@@ -98,13 +115,31 @@ poly simulate ./dist/policy-bundle.v1.json conformance/block_public_storage.json
 poly diff old/policy-bundle.v1.json new/policy-bundle.v1.json --suite conformance --format markdown
 
 # Day-2 health check: waivers expiring within 30 days + AWS SCP/RCP byte-budget headroom (--strict to fail CI)
-poly check policies.ts --now 2026-12-02T00:00:00Z --warn-expiring-days 30
+poly check policies.ts --now 2026-12-02T00:00:00Z --warn-expiring-days 30 --balance
 
 # Audit legacy AWS SCP/RCP JSON (byte budgets, break-glass, SAR drift) and scaffold @poly/dsl TypeScript
 poly import legacy-scps/ --out migrated.ts --format markdown
 
-# Launch the interactive browser WASM playground (12 presets, 119 live conformance vectors)
+# Launch the interactive browser WASM playground (13 presets, 126 live conformance vectors)
 make playground
+```
+
+## CI/CD (GitHub Action)
+
+Compile, health-check, and post a sticky behavioral policy diff on every pull request ([docs/github-action.md](docs/github-action.md)):
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: shart-cloud/poly@v0.5.0
+    with:
+      spec: policies.ts
+      base-bundle: baseline/policy-bundle.v1.json   # optional: sticky `poly diff` PR comment
+      conformance-suite: conformance                # optional: ALLOW <-> DENY flips
+      balance: "true"
 ```
 
 ## Repository Layout
