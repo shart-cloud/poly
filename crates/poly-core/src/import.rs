@@ -121,6 +121,9 @@ pub enum FindingKind {
     MissingSid,
     /// `Effect: "Allow"` passthrough skipped (AWS-managed `FullAWSAccess` covers it).
     FullAwsAccessAllow,
+    /// Restricted `Effect: "Allow"` (allow-list SCP/RCP). Poly models deny-list guardrails on top
+    /// of `FullAWSAccess`, so dropping it would silently widen access; import fails closed.
+    UnsupportedAllowList,
 }
 
 impl FindingKind {
@@ -134,15 +137,17 @@ impl FindingKind {
             Self::SchemaDrift => "schema_drift",
             Self::MissingSid => "missing_sid",
             Self::FullAwsAccessAllow => "full_aws_access_allow",
+            Self::UnsupportedAllowList => "unsupported_allow_list",
         }
     }
 
     /// Fixed severity of this finding kind.
     pub const fn severity(self) -> FindingSeverity {
         match self {
-            Self::InvalidDocument | Self::BudgetExceeded | Self::LockoutRisk => {
-                FindingSeverity::Error
-            }
+            Self::InvalidDocument
+            | Self::BudgetExceeded
+            | Self::LockoutRisk
+            | Self::UnsupportedAllowList => FindingSeverity::Error,
             Self::BudgetHigh | Self::MissingBreakGlass | Self::SchemaDrift => {
                 FindingSeverity::Warning
             }
@@ -618,6 +623,19 @@ fn plan_statement(
     match obj.get("Effect").and_then(Value::as_str) {
         Some("Allow") => {
             let kind = policy_kind(input.is_rcp);
+            if !is_full_access_allow(obj, input.is_rcp) {
+                plan.finding(
+                    name,
+                    sid.as_deref(),
+                    FindingKind::UnsupportedAllowList,
+                    format!(
+                        "`{name}` statement `{label}` is a restricted `Allow` (allow-list {kind}); Poly models preventive `Deny` guardrails on top of the AWS-managed `{}` and cannot migrate an allow-list without widening access",
+                        if input.is_rcp { "RCPFullAWSAccess" } else { "FullAWSAccess" }
+                    ),
+                    Some("Rewrite the allow-list as explicit `Deny` statements (e.g. `restrictServices` / a `Deny` with `NotAction`) before importing, or keep managing this document outside Poly."),
+                );
+                return StatementOutcome::Skipped;
+            }
             plan.finding(
                 name,
                 sid.as_deref(),
@@ -761,6 +779,37 @@ fn plan_statement(
 // ---------------------------------------------------------------------------
 // Statement parsing helpers
 // ---------------------------------------------------------------------------
+
+/// `true` only for the exact `FullAWSAccess` / `RCPFullAWSAccess` shape: `Action: "*"`,
+/// `Resource: "*"`, no `NotAction` / `NotResource`, and no (or an empty) `Condition`. RCPs may
+/// also carry `Principal: "*"`. Any other `Allow` is a restricted allow-list.
+fn is_full_access_allow(obj: &Map<String, Value>, rcp: bool) -> bool {
+    let is_star = |key: &str| {
+        obj.get(key)
+            .and_then(string_list)
+            .is_some_and(|v| v == ["*"])
+    };
+    let condition_empty = match obj.get("Condition") {
+        None => true,
+        Some(Value::Object(m)) => m.is_empty(),
+        Some(_) => false,
+    };
+    let principal_ok = match obj.get("Principal") {
+        None => true,
+        Some(Value::String(s)) => rcp && s == "*",
+        Some(Value::Object(m)) => {
+            rcp && m.len() == 1 && m.get("AWS").and_then(Value::as_str) == Some("*")
+        }
+        Some(_) => false,
+    };
+    let known_keys = obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "Sid" | "Effect" | "Action" | "Resource" | "Condition" | "Principal"
+        )
+    });
+    is_star("Action") && is_star("Resource") && condition_empty && principal_ok && known_keys
+}
 
 /// `"x"` or `["x", "y"]` -> owned strings; anything else -> `None`.
 fn string_list(value: &Value) -> Option<Vec<String>> {
@@ -1007,7 +1056,7 @@ fn lift(ctx: &Ctx<'_>, stmt: &Stmt<'_>) -> Option<ControlIntent> {
         return lift_enforce_data_perimeter(ctx, stmt, &rest)
             .or_else(|| lift_require_tls_secure_transport(stmt, &rest));
     }
-    lift_restrict_regions(stmt, &rest)
+    lift_restrict_regions(ctx, stmt, &rest)
         .or_else(|| lift_root_usage(stmt, &rest))
         .or_else(|| lift_require_tls_secure_transport(stmt, &rest))
         .or_else(|| lift_require_tls_min_version(stmt, &rest))
@@ -1067,7 +1116,11 @@ fn all_in(actions: &[String], allowed: &[&str]) -> bool {
     !actions.is_empty() && actions.iter().all(|a| allowed.contains(&a.as_str()))
 }
 
-fn lift_restrict_regions(stmt: &Stmt<'_>, rest: &[&CondEntry]) -> Option<ControlIntent> {
+fn lift_restrict_regions(
+    ctx: &Ctx<'_>,
+    stmt: &Stmt<'_>,
+    rest: &[&CondEntry],
+) -> Option<ControlIntent> {
     let c = single(rest, &["StringNotEquals"], "aws:RequestedRegion")?;
     let regions: BTreeSet<String> = string_list(&c.value)?.into_iter().collect();
     if regions.is_empty() || regions.iter().any(|r| resolve_region(r).is_err()) {
@@ -1075,13 +1128,43 @@ fn lift_restrict_regions(stmt: &Stmt<'_>, rest: &[&CondEntry]) -> Option<Control
     }
     let exempt_global_services = match (&stmt.actions, &stmt.not_actions) {
         (Some(a), None) if all_in(a, &["*"]) => false,
-        (None, Some(_)) => true,
+        (None, Some(n)) if not_action_matches_global_services(ctx, n) => true,
         _ => return None,
     };
     Some(ControlIntent::RestrictRegions {
         regions: regions.into_iter().collect(),
         exempt_global_services,
     })
+}
+
+/// `true` only when `NotAction` is exactly `<prefix>:*` for every global-service prefix in the
+/// active SchemaPack (what `exemptGlobalServices: true` lowers to). Any narrower or different
+/// exemption, or no SchemaPack to compare against, stays a verbatim escape hatch so import never
+/// silently widens the global-service carve-out.
+fn not_action_matches_global_services(ctx: &Ctx<'_>, not_actions: &[String]) -> bool {
+    let Some(schemas) = ctx.schemas else {
+        return false;
+    };
+    let globals: BTreeSet<String> = schemas
+        .aws
+        .global_service_prefixes
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if globals.is_empty() {
+        return false;
+    }
+    let mut prefixes = BTreeSet::new();
+    for action in not_actions {
+        let Some(prefix) = action.strip_suffix(":*") else {
+            return false;
+        };
+        if prefix.is_empty() || prefix.contains(['*', '?', ':']) {
+            return false;
+        }
+        prefixes.insert(prefix.to_ascii_lowercase());
+    }
+    prefixes == globals
 }
 
 fn lift_root_usage(stmt: &Stmt<'_>, rest: &[&CondEntry]) -> Option<ControlIntent> {
@@ -1446,11 +1529,7 @@ fn render_ts(
     let mut out = String::new();
     out.push_str("// Generated by `poly import` from legacy AWS Organizations policies:\n");
     for input in inputs {
-        let clean: String = input
-            .name
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
+        let clean = sanitize_comment(&input.name);
         let _ = writeln!(out, "//   - {clean} ({})", policy_kind(input.is_rcp));
     }
     out.push_str(
@@ -1518,6 +1597,21 @@ fn render_ts(
     }
     out.push_str("});\n");
     out
+}
+
+/// Make untrusted text safe inside a single-line `//` comment: control characters and the
+/// Unicode line / paragraph separators (U+2028 / U+2029, which JS/TS treat as line
+/// terminators) become spaces so the text can never break out onto a code line.
+fn sanitize_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn render_policy(out: &mut String, p: &PlannedPolicy, scope_ref: &str) {

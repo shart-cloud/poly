@@ -97,6 +97,17 @@ fn portable(slug: &str) -> ImportMappingKind {
     }
 }
 
+/// `NotAction` list exempting exactly the SchemaPack's AWS global-service prefixes (what
+/// `restrictRegions({ exemptGlobalServices: true })` lowers to).
+fn global_not_actions() -> Vec<String> {
+    schema_pack()
+        .aws
+        .global_service_prefixes
+        .iter()
+        .map(|p| format!("{p}:*"))
+        .collect()
+}
+
 fn single_intent(inputs: &[AwsImportInput]) -> ControlIntent {
     let spec = import_aws_policy_spec(inputs, Some(&schema_pack()), &ImportOptions::default());
     assert_eq!(spec.policies.len(), 1, "expected exactly one policy");
@@ -390,7 +401,7 @@ fn lifts_restrict_regions_with_and_without_global_exemption() {
         &[json!({
             "Sid": "DenyOutsideApproved",
             "Effect": "Deny",
-            "NotAction": ["iam:*", "organizations:*", "route53:*", "support:*"],
+            "NotAction": global_not_actions(),
             "Resource": "*",
             "Condition": { "StringNotEquals": { "aws:RequestedRegion": "us-west-2" } }
         })],
@@ -907,6 +918,160 @@ fn full_aws_access_allow_is_skipped_with_info() {
 }
 
 #[test]
+fn rcp_full_aws_access_allow_with_principal_star_is_skipped_with_info() {
+    let report = import(&[rcp(
+        "RCPFullAWSAccess.json",
+        &[json!({ "Effect": "Allow", "Principal": "*", "Action": "*", "Resource": "*" })],
+    )]);
+    assert_eq!(kinds(&report), vec![FindingKind::FullAwsAccessAllow]);
+    assert!(!report.has_errors);
+}
+
+#[test]
+fn restricted_allow_list_fails_closed_with_error() {
+    let cases = [
+        json!({ "Sid": "AllowList", "Effect": "Allow", "Action": ["ec2:*", "s3:*"], "Resource": "*" }),
+        json!({ "Sid": "AllowScoped", "Effect": "Allow", "Action": "*", "Resource": "arn:aws:s3:::only-this/*" }),
+        json!({ "Sid": "AllowNotAction", "Effect": "Allow", "NotAction": "iam:*", "Resource": "*" }),
+        json!({ "Sid": "AllowNotResource", "Effect": "Allow", "Action": "*", "NotResource": "arn:aws:s3:::x" }),
+        json!({ "Sid": "AllowNoResource", "Effect": "Allow", "Action": "*" }),
+        json!({
+            "Sid": "AllowConditional", "Effect": "Allow", "Action": "*", "Resource": "*",
+            "Condition": { "StringEquals": { "aws:RequestedRegion": "us-east-1" } }
+        }),
+    ];
+    for stmt in cases {
+        let label = stmt["Sid"].as_str().unwrap().to_owned();
+        let report = import(&[scp("allow-list.json", &[stmt])]);
+        assert_eq!(
+            kinds(&report),
+            vec![FindingKind::UnsupportedAllowList],
+            "{label}"
+        );
+        let f = &report.findings[0];
+        assert_eq!(f.severity, FindingSeverity::Error, "{label}");
+        assert_eq!(f.kind.as_str(), "unsupported_allow_list");
+        assert!(
+            f.message.contains("widening access"),
+            "{label}: {}",
+            f.message
+        );
+        assert!(report.has_errors, "{label}");
+        assert!(report.policies.is_empty(), "{label}");
+    }
+
+    // An empty `Condition` block is still the plain `FullAWSAccess` passthrough.
+    let report = import(&[scp(
+        "full.json",
+        &[json!({ "Effect": "Allow", "Action": ["*"], "Resource": ["*"], "Condition": {} })],
+    )]);
+    assert_eq!(kinds(&report), vec![FindingKind::FullAwsAccessAllow]);
+    assert!(!report.has_errors);
+}
+
+#[test]
+fn narrower_not_action_region_deny_stays_verbatim_escape_hatch() {
+    let narrow_sets: [Vec<String>; 3] = [
+        vec!["iam:*".to_owned()],
+        vec!["s3:*".to_owned()],
+        // A superset of the global prefixes is not an exact match either.
+        global_not_actions()
+            .into_iter()
+            .chain(["s3:*".to_owned()])
+            .collect(),
+    ];
+    for not_action in narrow_sets {
+        let input = scp(
+            "regions-narrow.json",
+            &[json!({
+                "Sid": "DenyOutsideApproved",
+                "Effect": "Deny",
+                "NotAction": not_action,
+                "Resource": "*",
+                "Condition": {
+                    "StringNotEquals": { "aws:RequestedRegion": "us-west-2" },
+                    "ArnNotLike": { "aws:PrincipalArn": BREAK_GLASS }
+                }
+            })],
+        );
+        let report = import(std::slice::from_ref(&input));
+        assert_eq!(
+            mappings(&report),
+            vec![(
+                "deny-outside-approved".to_owned(),
+                ImportMappingKind::EscapeHatch {
+                    kind: "aws_scp".to_owned()
+                }
+            )],
+            "{not_action:?}"
+        );
+        assert!(
+            !report.generated_ts.contains("restrictRegions"),
+            "{}",
+            report.generated_ts
+        );
+    }
+
+    // Without a SchemaPack there is nothing to compare against: stay conservative.
+    let exact = scp(
+        "regions-global.json",
+        &[json!({
+            "Sid": "DenyOutsideApproved",
+            "Effect": "Deny",
+            "NotAction": global_not_actions(),
+            "Resource": "*",
+            "Condition": { "StringNotEquals": { "aws:RequestedRegion": "us-west-2" } }
+        })],
+    );
+    let report = import_aws_policies(&[exact], None, &ImportOptions::default());
+    assert_eq!(
+        mappings(&report),
+        vec![(
+            "deny-outside-approved".to_owned(),
+            ImportMappingKind::EscapeHatch {
+                kind: "aws_scp".to_owned()
+            }
+        )]
+    );
+}
+
+#[test]
+fn document_names_cannot_break_out_of_generated_comments() {
+    let names = [
+        "evil\u{2028}export const pwned = 1;.json",
+        "evil\u{2029}export const pwned = 2;.json",
+        "evil\nexport const pwned = 3;.json",
+        "evil\r\u{85}export const pwned = 4;.json",
+    ];
+    let inputs: Vec<AwsImportInput> = names
+        .iter()
+        .map(|n| {
+            scp(
+                n,
+                &[json!({ "Effect": "Allow", "Action": "*", "Resource": "*" })],
+            )
+        })
+        .collect();
+    let ts = import(&inputs).generated_ts;
+    for ch in ['\u{2028}', '\u{2029}', '\u{85}', '\r'] {
+        assert!(!ts.contains(ch), "{ch:?} leaked into generated TS");
+    }
+    // Every line that mentions the payload is still inside a `//` comment.
+    for line in ts.split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}']) {
+        if line.contains("pwned") {
+            assert!(
+                line.starts_with("//   - evil "),
+                "escaped comment: {line:?}"
+            );
+        }
+    }
+    assert!(
+        ts.contains("//   - evil export const pwned = 1;.json (SCP)\n"),
+        "{ts}"
+    );
+}
+
+#[test]
 fn invalid_json_reports_invalid_document_without_panicking() {
     let bad = AwsImportInput {
         name: "broken.json".to_owned(),
@@ -1051,7 +1216,7 @@ fn kitchen_sink() -> Vec<AwsImportInput> {
                 json!({
                     "Sid": "DenyOutsideApproved",
                     "Effect": "Deny",
-                    "NotAction": ["iam:*", "organizations:*", "route53:*", "sts:*"],
+                    "NotAction": global_not_actions(),
                     "Resource": "*",
                     "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "eu-west-1"] } }
                 }),

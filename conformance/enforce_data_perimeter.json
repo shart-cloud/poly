@@ -117,6 +117,51 @@
       }
     },
     {
+      "id": "aws-rcp-allow-oidc-web-identity",
+      "description": "Allow unauthenticated sts:AssumeRoleWithWebIdentity (EKS IRSA / GitHub OIDC; no aws:PrincipalOrgID) through the perimeter RCP: only sts:AssumeRole is governed",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:sts::111122223333:federated-user/oidc-caller",
+        "action": "sts:AssumeRoleWithWebIdentity",
+        "resource": "arn:aws:iam::111122223333:role/GitHubActionsDeploy",
+        "context": {
+          "aws:PrincipalIsAWSService": false,
+          "aws:SecureTransport": true
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
+      "id": "aws-rcp-deny-external-sts-assume-role",
+      "description": "Deny sts:AssumeRole into an org role from a principal outside o-org1234567 via RCP aws:PrincipalOrgID",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::999988887777:role/ExternalAssumer",
+        "action": "sts:AssumeRole",
+        "resource": "arn:aws:iam::111122223333:role/CrossAccountAdmin",
+        "context": {
+          "aws:PrincipalOrgID": "o-external999",
+          "aws:PrincipalIsAWSService": false,
+          "aws:SecureTransport": true
+        },
+        "isRcpCheck": true
+      }
+    },
+    {
       "id": "azure-deny-storage-account-public-network",
       "description": "Deny Storage Account with publicNetworkAccess Enabled (outside the network perimeter)",
       "cloud": "azure",

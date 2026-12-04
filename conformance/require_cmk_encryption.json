@@ -59,7 +59,7 @@
         "kind": "aws_api_call",
         "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
         "action": "ec2:CreateVolume",
-        "resource": "*",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:volume/*",
         "context": {
           "ec2:Encrypted": false
         },
@@ -80,7 +80,7 @@
         "kind": "aws_api_call",
         "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
         "action": "ec2:CreateVolume",
-        "resource": "*",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:volume/*",
         "context": {
           "ec2:Encrypted": true
         },
@@ -122,7 +122,7 @@
         "kind": "aws_api_call",
         "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
         "action": "ec2:CreateVolume",
-        "resource": "*",
+        "resource": "arn:aws:ec2:us-east-1:222233334444:volume/*",
         "context": {
           "ec2:Encrypted": false,
           "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
@@ -144,11 +144,51 @@
         "kind": "aws_api_call",
         "principalArn": "arn:aws:iam::222233334444:role/SandboxDev",
         "action": "ec2:CreateVolume",
-        "resource": "*",
+        "resource": "arn:aws:ec2:us-east-1:222233334444:volume/*",
         "context": {
           "ec2:Encrypted": false,
           "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-sand0002/222233334444"
         },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-run-instances-unencrypted-volume",
+      "description": "Deny ec2:RunInstances when the launched EBS volume has ec2:Encrypted=false",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:volume/*",
+        "context": {
+          "ec2:Encrypted": false
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-run-instances-subnet-without-encrypted-key",
+      "description": "Allow ec2:RunInstances authorization against the launch subnet, which carries no ec2:Encrypted key: the EBS encryption Deny is scoped to volume resources",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:RunInstances",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:subnet/subnet-12345",
+        "context": {},
         "isRcpCheck": false
       }
     },

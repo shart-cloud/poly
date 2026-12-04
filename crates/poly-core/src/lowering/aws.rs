@@ -95,18 +95,37 @@ fn condition(entries: Vec<(&str, String, Value)>) -> Map<String, Value> {
 
 /// `Effect: Deny`, `Resource: "*"` statement over `actions` (or `NotAction` when `not_action`).
 fn deny(actions: Value, not_action: bool, cond: Map<String, Value>) -> Map<String, Value> {
+    deny_on_resources(actions, not_action, text("*"), cond)
+}
+
+/// `Effect: Deny` statement over `actions` scoped to `resources` (a string or array of ARNs).
+fn deny_on_resources(
+    actions: Value,
+    not_action: bool,
+    resources: Value,
+    cond: Map<String, Value>,
+) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("Effect".to_owned(), text("Deny"));
     body.insert(
         if not_action { "NotAction" } else { "Action" }.to_owned(),
         actions,
     );
-    body.insert("Resource".to_owned(), text("*"));
+    body.insert("Resource".to_owned(), resources);
     if !cond.is_empty() {
         body.insert("Condition".to_owned(), Value::Object(cond));
     }
     body
 }
+
+/// EC2 resource ARNs that carry `aws:RequestTag/*` on `ec2:RunInstances` / `ec2:CreateVolume`.
+/// `RunInstances` also authorizes the subnet, security group, AMI, ENI and key pair, which never
+/// carry request tags, so a `Resource: "*"` tag Deny would block every launch (mirrors AWS's
+/// "require tag on EC2 launch" SCP example).
+const EC2_TAGGED_RESOURCES: [&str; 2] = ["arn:aws:ec2:*:*:instance/*", "arn:aws:ec2:*:*:volume/*"];
+
+/// The only EC2 resource that carries `ec2:Encrypted` for EBS encryption on launch / create.
+const EC2_VOLUME_RESOURCE: &str = "arn:aws:ec2:*:*:volume/*";
 
 fn raw(sid: &str, body: Map<String, Value>) -> RawStatement {
     RawStatement {
@@ -295,6 +314,11 @@ fn lower_require_tags(
         actions.extend(mapped.iter().copied());
     }
 
+    // EC2 creation APIs authorize several resource types per call; only instances and volumes
+    // carry request tags, so their Deny is resource-scoped. Other services stay on `*`.
+    let (ec2_actions, other_actions): (BTreeSet<&str>, BTreeSet<&str>) =
+        actions.iter().partition(|a| a.starts_with("ec2:"));
+
     let mut out = PolicyStatements::default();
     for (tag, constraint) in required_tags {
         let key = format!("aws:RequestTag/{tag}");
@@ -306,10 +330,28 @@ fn lower_require_tags(
             )]),
             _ => condition(vec![("Null", key, text("true"))]),
         };
-        out.scp.push(raw(
-            &format!("RequireTag{}OnCreate", pascal_case(tag)),
-            deny(str_array(actions.iter().copied()), false, cond),
-        ));
+        let tag_sid = pascal_case(tag);
+        if !other_actions.is_empty() {
+            out.scp.push(raw(
+                &format!("RequireTag{tag_sid}OnCreate"),
+                deny(
+                    str_array(other_actions.iter().copied()),
+                    false,
+                    cond.clone(),
+                ),
+            ));
+        }
+        if !ec2_actions.is_empty() {
+            out.scp.push(raw(
+                &format!("RequireTag{tag_sid}OnEc2Create"),
+                deny_on_resources(
+                    str_array(ec2_actions.iter().copied()),
+                    false,
+                    str_array(EC2_TAGGED_RESOURCES),
+                    cond,
+                ),
+            ));
+        }
     }
     Ok(out)
 }
@@ -322,16 +364,16 @@ fn lower_require_cmk(
 ) -> PolicyStatements {
     let mut out = PolicyStatements::default();
     if scopes.contains(&EncryptionScope::BlockStorage) {
+        // Scoped to volumes: `RunInstances` also authorizes subnets/AMIs/SGs/ENIs, and
+        // `CreateVolume` may authorize a source snapshot, none of which are the new volume's
+        // encryption state. `Bool` (not `BoolIfExists`) per AWS's EBS-encryption SCP example.
         out.scp.push(raw(
             "RequireEbsEncryption",
-            deny(
+            deny_on_resources(
                 str_array(["ec2:CreateVolume", "ec2:RunInstances"]),
                 false,
-                condition(vec![(
-                    "BoolIfExists",
-                    "ec2:Encrypted".to_owned(),
-                    text("false"),
-                )]),
+                text(EC2_VOLUME_RESOURCE),
+                condition(vec![("Bool", "ec2:Encrypted".to_owned(), text("false"))]),
             ),
         ));
     }
@@ -771,6 +813,40 @@ fn lower_restrict_services(
     Ok(out)
 }
 
+/// The only STS action the data-perimeter RCP governs. `sts:*` would also deny the
+/// unauthenticated federation calls (`sts:AssumeRoleWithSAML`, `sts:AssumeRoleWithWebIdentity`)
+/// whose callers carry no `aws:PrincipalOrgID`, locking out IAM Identity Center, EKS IRSA and
+/// OIDC CI roles.
+const PERIMETER_STS_ACTION: &str = "sts:AssumeRole";
+
+/// RCP actions for the data perimeter: `<prefix>:*` per service, except STS, which is narrowed
+/// to [`PERIMETER_STS_ACTION`] (validated against the live RCP catalog; fails closed).
+fn perimeter_actions(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    prefixes: &BTreeSet<String>,
+) -> Result<Value, Box<Diagnostic>> {
+    let mut actions: BTreeSet<String> = BTreeSet::new();
+    for prefix in prefixes {
+        if prefix == "sts" {
+            if let Err(msg) = ctx.schemas.validate_aws_action(PERIMETER_STS_ACTION, true) {
+                return err(diag(
+                    DiagnosticCode::E_SCHEMA_DRIFT,
+                    DiagnosticSeverity::Error,
+                    policy,
+                    None,
+                    format!("policy `{}` enforce_data_perimeter: {msg}", policy.id),
+                    "Refresh the SchemaPack (`make schemas-live`) so `aws.rcpSupportedServices.sts` lists `sts:AssumeRole`.",
+                ));
+            }
+            actions.insert(PERIMETER_STS_ACTION.to_owned());
+        } else {
+            actions.insert(format!("{prefix}:*"));
+        }
+    }
+    Ok(str_array(actions))
+}
+
 fn lower_enforce_data_perimeter(
     ctx: &LoweringContext<'_>,
     policy: &PolicyDefinition,
@@ -778,14 +854,19 @@ fn lower_enforce_data_perimeter(
     services: &[String],
     require_secure_transport: bool,
 ) -> Result<PolicyStatements, Box<Diagnostic>> {
-    let org_ids: BTreeSet<String> = if allowed_org_ids.is_empty() {
-        ctx.spec.org.aws_org_id.iter().cloned().collect()
-    } else {
-        allowed_org_ids
-            .iter()
-            .map(|id| id.trim().to_owned())
-            .collect()
-    };
+    // The spec's own organization is always inside its perimeter: listing partner orgs in
+    // `allowedOrgIds` must never lock the home org out of its own data.
+    let org_ids: BTreeSet<String> = allowed_org_ids
+        .iter()
+        .map(|id| id.trim().to_owned())
+        .chain(
+            ctx.spec
+                .org
+                .aws_org_id
+                .iter()
+                .map(|id| id.trim().to_owned()),
+        )
+        .collect();
     if org_ids.is_empty() || org_ids.iter().any(|id| !id.starts_with("o-")) {
         return err(diag(
             DiagnosticCode::E_INVALID_SPEC,
@@ -823,7 +904,7 @@ fn lower_enforce_data_perimeter(
             "Refresh the SchemaPack (`make schemas-live`) so `aws.rcpSupportedServices` is populated.",
         ));
     }
-    let actions = service_wildcards(&prefixes);
+    let actions = perimeter_actions(ctx, policy, &prefixes)?;
 
     // Scalar for a single org, matching `block_public_storage`'s org-perimeter RCP.
     let org_value = match org_ids.iter().next() {

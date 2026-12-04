@@ -169,8 +169,8 @@ fn all_aws_conformance_vectors_pass_against_compiled_bundles() {
         total += report.passed;
     }
     assert_eq!(
-        total, 35,
-        "expected all 35 AWS conformance vectors to be simulated"
+        total, 38,
+        "expected all 38 AWS conformance vectors to be simulated"
     );
 }
 
@@ -945,8 +945,8 @@ fn all_v02_aws_conformance_vectors_pass_against_compiled_bundles() {
         total += report.passed;
     }
     assert_eq!(
-        total, 32,
-        "expected all 32 v0.2 AWS vectors to be simulated"
+        total, 34,
+        "expected all 34 v0.2 AWS vectors to be simulated"
     );
 }
 
@@ -1378,7 +1378,7 @@ fn enforce_data_perimeter_defaults_to_org_aws_org_id_and_all_rcp_services() {
     assert_eq!(
         stmt(&rcps, "EnforceDataPerimeterOrgIdentity"),
         &json!({"Sid": "EnforceDataPerimeterOrgIdentity", "Effect": "Deny", "Principal": "*",
-        "Action": ["kms:*", "s3:*", "sts:*"], "Resource": "*",
+        "Action": ["kms:*", "s3:*", "sts:AssumeRole"], "Resource": "*",
         "Condition": {
             "BoolIfExists": {"aws:PrincipalIsAWSService": "false"},
             "StringNotEqualsIfExists": {"aws:PrincipalOrgID": ORG_ID}
@@ -1479,4 +1479,302 @@ fn enforce_data_perimeter_non_rcp_service_fails_closed_with_schema_drift() {
         DiagnosticCode::E_SCHEMA_DRIFT,
         "RCP-supported"
     ));
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.0 blockers: STS federation, home-org union, EC2 multi-resource scoping
+// ---------------------------------------------------------------------------
+
+/// Ad-hoc AWS vector against `r-ab12 / ou-ab12-prod0001` on an explicit `resource` ARN.
+fn aws_vector_on(
+    id: &str,
+    expected: &str,
+    action: &str,
+    resource: &str,
+    context: Value,
+    rcp: bool,
+) -> poly_ir::ConformanceVector {
+    serde_json::from_value(json!({
+        "id": id, "description": id, "cloud": "aws",
+        "targetPath": ["r-ab12", "ou-ab12-prod0001"], "nowUtc": NOW, "expected": expected,
+        "input": {
+            "kind": "aws_api_call",
+            "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+            "action": action, "resource": resource, "context": context, "isRcpCheck": rcp
+        }
+    }))
+    .unwrap()
+}
+
+fn all_actions(stmts: &[Value]) -> Vec<String> {
+    stmts
+        .iter()
+        .flat_map(|s| s["Action"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn enforce_data_perimeter_never_emits_sts_wildcard_and_spares_federation() {
+    let default = compile_v02(
+        "enforce_data_perimeter",
+        json!({"kind": "enforce_data_perimeter"}),
+    );
+    let explicit_sts = compile_v02(
+        "enforce_data_perimeter",
+        json!({"kind": "enforce_data_perimeter", "services": ["sts", "s3"]}),
+    );
+    for bundle in [&default, &explicit_sts] {
+        let rcps = rcp_statements(bundle);
+        let actions = all_actions(&rcps);
+        assert!(!actions.iter().any(|a| a == "sts:*"), "{actions:?}");
+        assert!(actions.iter().any(|a| a == "sts:AssumeRole"), "{actions:?}");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.starts_with("sts:") && a != "sts:AssumeRole"),
+            "{actions:?}"
+        );
+        let unauthenticated =
+            json!({"aws:PrincipalIsAWSService": false, "aws:SecureTransport": true});
+        assert_vectors(
+            bundle,
+            "perimeter-sts",
+            vec![
+                aws_vector_on(
+                    "oidc-web-identity-allowed",
+                    "allow",
+                    "sts:AssumeRoleWithWebIdentity",
+                    "arn:aws:iam::111122223333:role/GitHubActionsDeploy",
+                    unauthenticated.clone(),
+                    true,
+                ),
+                aws_vector_on(
+                    "saml-federation-allowed",
+                    "allow",
+                    "sts:AssumeRoleWithSAML",
+                    "arn:aws:iam::111122223333:role/AWSReservedSSO_Admin",
+                    unauthenticated,
+                    true,
+                ),
+                aws_vector_on(
+                    "external-assume-role-denied",
+                    "deny",
+                    "sts:AssumeRole",
+                    "arn:aws:iam::111122223333:role/CrossAccountAdmin",
+                    json!({"aws:PrincipalOrgID": "o-external999",
+                           "aws:PrincipalIsAWSService": false, "aws:SecureTransport": true}),
+                    true,
+                ),
+                aws_vector_on(
+                    "same-org-assume-role-allowed",
+                    "allow",
+                    "sts:AssumeRole",
+                    "arn:aws:iam::111122223333:role/CrossAccountAdmin",
+                    json!({"aws:PrincipalOrgID": ORG_ID,
+                           "aws:PrincipalIsAWSService": false, "aws:SecureTransport": true}),
+                    true,
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn enforce_data_perimeter_always_unions_home_org_into_allowed_org_ids() {
+    let bundle = compile_v02(
+        "enforce_data_perimeter",
+        json!({"kind": "enforce_data_perimeter",
+               "allowedOrgIds": ["o-partner9999"], "services": ["object_storage"]}),
+    );
+    let rcps = rcp_statements(&bundle);
+    assert_eq!(
+        stmt(&rcps, "EnforceDataPerimeterOrgIdentity")["Condition"]["StringNotEqualsIfExists"]["aws:PrincipalOrgID"],
+        json!([ORG_ID, "o-partner9999"])
+    );
+    let ctx = |org: &str| json!({"aws:PrincipalOrgID": org, "aws:PrincipalIsAWSService": false});
+    assert_vectors(
+        &bundle,
+        "perimeter-home-org",
+        vec![
+            aws_vector_on(
+                "home-org-allowed",
+                "allow",
+                "s3:GetObject",
+                "*",
+                ctx(ORG_ID),
+                true,
+            ),
+            aws_vector_on(
+                "partner-allowed",
+                "allow",
+                "s3:GetObject",
+                "*",
+                ctx("o-partner9999"),
+                true,
+            ),
+            aws_vector_on(
+                "external-denied",
+                "deny",
+                "s3:GetObject",
+                "*",
+                ctx("o-evil0000"),
+                true,
+            ),
+        ],
+    );
+}
+
+const EC2_INSTANCE_ARN: &str = "arn:aws:ec2:us-east-1:111122223333:instance/*";
+const EC2_VOLUME_ARN: &str = "arn:aws:ec2:us-east-1:111122223333:volume/*";
+/// Resources `ec2:RunInstances` also authorizes that never carry request tags / `ec2:Encrypted`.
+const EC2_LAUNCH_SIDE_RESOURCES: [&str; 4] = [
+    "arn:aws:ec2:us-east-1:111122223333:subnet/subnet-12345",
+    "arn:aws:ec2:us-east-1:111122223333:security-group/sg-12345",
+    "arn:aws:ec2:us-east-1::image/ami-12345",
+    "arn:aws:ec2:us-east-1:111122223333:network-interface/*",
+];
+
+#[test]
+fn require_tags_scopes_run_instances_to_instance_and_volume_resources() {
+    let bundle = assert_clean(
+        &compile_default(&aws_only(golden_spec(
+            "03-require-tags-on-create",
+            "spec.json",
+        ))),
+        "03",
+    );
+    let scps = scp_statements(&bundle);
+    for s in &scps {
+        let acts = s["Action"].as_array().unwrap();
+        if acts.contains(&json!("ec2:RunInstances")) {
+            assert_eq!(
+                s["Resource"],
+                json!(["arn:aws:ec2:*:*:instance/*", "arn:aws:ec2:*:*:volume/*"]),
+                "{s}"
+            );
+        }
+    }
+    let ec2 = stmt(&scps, "RequireTagOwnerOnEc2Create");
+    assert_eq!(
+        ec2["Action"],
+        json!(["ec2:CreateVolume", "ec2:RunInstances"])
+    );
+    assert_eq!(
+        ec2["Condition"]["Null"],
+        json!({"aws:RequestTag/owner": "true"})
+    );
+    let other = stmt(&scps, "RequireTagOwnerOnCreate");
+    assert_eq!(other["Action"], json!(["s3:CreateBucket"]));
+    assert_eq!(other["Resource"], "*");
+
+    let mut vectors = vec![
+        aws_vector_on(
+            "untagged-instance-denied",
+            "deny",
+            "ec2:RunInstances",
+            EC2_INSTANCE_ARN,
+            json!({}),
+            false,
+        ),
+        aws_vector_on(
+            "untagged-volume-denied",
+            "deny",
+            "ec2:RunInstances",
+            EC2_VOLUME_ARN,
+            json!({}),
+            false,
+        ),
+        aws_vector_on(
+            "tagged-instance-allowed",
+            "allow",
+            "ec2:RunInstances",
+            EC2_INSTANCE_ARN,
+            json!({"aws:RequestTag/owner": "team", "aws:RequestTag/env": "prod"}),
+            false,
+        ),
+        aws_vector_on(
+            "untagged-bucket-denied",
+            "deny",
+            "s3:CreateBucket",
+            "arn:aws:s3:::b",
+            json!({}),
+            false,
+        ),
+    ];
+    for (i, arn) in EC2_LAUNCH_SIDE_RESOURCES.iter().enumerate() {
+        vectors.push(aws_vector_on(
+            &format!("launch-side-resource-{i}-allowed"),
+            "allow",
+            "ec2:RunInstances",
+            arn,
+            json!({}),
+            false,
+        ));
+    }
+    assert_vectors(&bundle, "tags-ec2-scoping", vectors);
+}
+
+#[test]
+fn require_cmk_scopes_ebs_encryption_to_volumes_with_bool() {
+    let bundle = assert_clean(
+        &compile_default(&aws_only(golden_spec(
+            "04-require-cmk-encryption",
+            "spec.json",
+        ))),
+        "04",
+    );
+    let scps = scp_statements(&bundle);
+    let ebs = stmt(&scps, "RequireEbsEncryption");
+    assert_eq!(
+        ebs["Action"],
+        json!(["ec2:CreateVolume", "ec2:RunInstances"])
+    );
+    assert_eq!(ebs["Resource"], "arn:aws:ec2:*:*:volume/*");
+    assert_eq!(ebs["Condition"]["Bool"], json!({"ec2:Encrypted": "false"}));
+    assert!(ebs["Condition"].get("BoolIfExists").is_none(), "{ebs}");
+    for s in &scps {
+        let acts = s["Action"].as_array().unwrap();
+        if acts.contains(&json!("ec2:RunInstances")) {
+            assert_ne!(s["Resource"], "*", "{s}");
+        }
+    }
+
+    let mut vectors = vec![
+        aws_vector_on(
+            "unencrypted-launch-volume-denied",
+            "deny",
+            "ec2:RunInstances",
+            EC2_VOLUME_ARN,
+            json!({"ec2:Encrypted": false}),
+            false,
+        ),
+        aws_vector_on(
+            "encrypted-launch-volume-allowed",
+            "allow",
+            "ec2:RunInstances",
+            EC2_VOLUME_ARN,
+            json!({"ec2:Encrypted": true}),
+            false,
+        ),
+        aws_vector_on(
+            "launch-instance-allowed",
+            "allow",
+            "ec2:RunInstances",
+            EC2_INSTANCE_ARN,
+            json!({}),
+            false,
+        ),
+    ];
+    for (i, arn) in EC2_LAUNCH_SIDE_RESOURCES.iter().enumerate() {
+        vectors.push(aws_vector_on(
+            &format!("launch-side-resource-{i}-allowed"),
+            "allow",
+            "ec2:RunInstances",
+            arn,
+            json!({}),
+            false,
+        ));
+    }
+    assert_vectors(&bundle, "cmk-ec2-scoping", vectors);
 }
