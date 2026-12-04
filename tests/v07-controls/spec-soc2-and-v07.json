@@ -1,0 +1,136 @@
+{
+  "schemaVersion": "policy-spec.v1",
+  "org": {
+    "awsOrgId": "o-org1234567",
+    "breakGlass": {
+      "awsPrincipalArns": [
+        "arn:aws:iam::*:role/OrgBreakGlass*"
+      ],
+      "azurePrincipalIds": [],
+      "gcpPrincipals": [],
+      "protectAwsRoleCreation": true
+    },
+    "scopes": {
+      "root": {
+        "parent": null,
+        "targets": {
+          "aws": [{ "kind": "root", "id": "r-ab12" }],
+          "azure": [{ "kind": "management_group", "id": "mg-root" }],
+          "gcp": [{ "kind": "organization", "id": "organizations/123456789" }]
+        }
+      },
+      "sandbox": {
+        "parent": "root",
+        "targets": {
+          "aws": [{ "kind": "ou", "id": "ou-ab12-sand0002" }],
+          "azure": [{ "kind": "management_group", "id": "mg-sandbox" }],
+          "gcp": [{ "kind": "folder", "id": "folders/555666777" }]
+        }
+      },
+      "payments": {
+        "parent": "root",
+        "targets": {
+          "azure": [{ "kind": "subscription", "id": "00000000-1111-2222-3333-444444444444" }]
+        }
+      }
+    }
+  },
+  "policies": [
+    {
+      "id": "v07-protect-kms-keys",
+      "description": "Prevent key destruction, disabling, rotation bypass, and key-policy tampering.",
+      "metadata": {
+        "frameworks": ["SOC2-CC6.1", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.7" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "protect_kms_keys",
+        "protectKeyPolicy": true
+      },
+      "escapeHatches": {},
+      "waivers": [
+        {
+          "id": "waive-sandbox-kms",
+          "scope": "sandbox",
+          "owner": "platform-security",
+          "reason": "Sandbox key-rotation lab teardown",
+          "expiresAt": "2027-06-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "v07-require-imdsv2",
+      "description": "Require token-authenticated instance metadata with a bounded hop limit.",
+      "metadata": {
+        "frameworks": ["SOC2-CC6.6", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.7" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "skip",
+      "intent": {
+        "kind": "require_imdsv2",
+        "maxHopLimit": 2
+      },
+      "escapeHatches": {},
+      "waivers": []
+    },
+    {
+      "id": "v07-harden-compute-runtime",
+      "description": "Block default VPCs and public snapshots, and require Shielded VMs.",
+      "metadata": {
+        "frameworks": ["SOC2-CC6.6", "CIS-v3"],
+        "owner": "platform-security",
+        "tags": { "tier": "v0.7" }
+      },
+      "scopes": ["root"],
+      "clouds": ["aws", "azure", "gcp"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "harden_compute_runtime",
+        "blockDefaultVpc": true,
+        "blockPublicSnapshots": true,
+        "requireShieldedVm": true
+      },
+      "escapeHatches": {},
+      "waivers": []
+    },
+    {
+      "id": "v07-payments-require-tags",
+      "description": "Require owner and data-classification tags on payments subscription storage and VMs.",
+      "metadata": {
+        "frameworks": ["SOC2-CC8.1"],
+        "owner": "finops-platform",
+        "tags": { "tier": "v0.7" }
+      },
+      "scopes": ["payments"],
+      "clouds": ["azure"],
+      "mode": "enforce",
+      "onPartial": "allow_with_warning",
+      "onUnsupported": "error",
+      "intent": {
+        "kind": "require_tags_on_create",
+        "requiredTags": {
+          "owner": {},
+          "data-classification": {
+            "allowedValues": ["pci", "confidential"]
+          }
+        },
+        "resourceTypes": ["storage_bucket", "compute_vm"]
+      },
+      "escapeHatches": {},
+      "waivers": []
+    }
+  ]
+}

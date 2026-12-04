@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline `tofu validate` gate (ticket v0.2-01).
 #
-# Compiles every Golden 5 / v0.2 spec with the `poly` CLI, then runs
+# Compiles every Golden 5 / v0.2 / v0.7 spec with the `poly` CLI, then runs
 # `tofu init -backend=false -plugin-dir=<mirror>` + `tofu validate -json` on every emitted
 # aws/, azure/, and gcp/ Terraform root, requiring 0 errors AND 0 warnings (deprecations
 # included) in each.
@@ -32,6 +32,7 @@ SPECS=(
   tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json
   tests/v02-controls/spec-all-five.json
   tests/v02-controls/spec-finos-ccc-baseline.json
+  tests/v07-controls/spec-soc2-and-v07.json
 )
 
 if ! command -v "$TOFU" >/dev/null 2>&1; then

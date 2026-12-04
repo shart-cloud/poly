@@ -1,5 +1,6 @@
 # Layer 5 continuous verification (ticket v0.2-05).
-# Mirrors the local gates: `make verify`, `make verify-tf`, `make wasm-build && make playground-build`.
+# Mirrors the local gates: `make verify` + the offline shell suites (tests/test-*.sh),
+# `make verify-tf`, `make wasm-build && make playground-build`.
 name: CI
 
 on:
@@ -56,6 +57,23 @@ jobs:
 
       - name: make verify
         run: make verify
+
+      # Offline shell suites (no network; stubbed gh/curl, file:// fake releases). They reuse the
+      # debug `poly` build and need jq, python3 + PyYAML, and ruby, all preinstalled on ubuntu-latest.
+      - name: tests/test-action.sh (composite GitHub Action)
+        run: ./tests/test-action.sh
+
+      - name: tests/test-packaging.sh (install.sh, Homebrew formula, publish-npm.yml)
+        run: ./tests/test-packaging.sh
+
+      - name: tests/test-capture-snapshot.sh (cloud snapshot capture helper)
+        run: |
+          # Lands with ticket v0.8-02; runs automatically once the suite exists.
+          if [ -x tests/test-capture-snapshot.sh ]; then
+            ./tests/test-capture-snapshot.sh
+          else
+            echo "::notice title=test-capture-snapshot.sh missing::tests/test-capture-snapshot.sh not present yet (ticket v0.8-02); skipping."
+          fi
 
   verify-tf:
     name: make verify-tf (OpenTofu validate)
