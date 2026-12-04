@@ -1523,7 +1523,10 @@ fn standalone_binary_outside_repo_uses_embedded_schemas_and_inline_evaluator() {
     let version = run_standalone(&["--version"]);
     assert_exit(&version, 0, "standalone --version");
     let version = text(&version.stdout);
-    assert!(version.starts_with("poly 0.3.0 ("), "{version}");
+    assert!(
+        version.starts_with(concat!("poly ", env!("CARGO_PKG_VERSION"), " (")),
+        "{version}"
+    );
 
     let spec_json =
         fs::read_to_string(repo_root().join("tests/golden/01-restrict-regions/spec.json"))

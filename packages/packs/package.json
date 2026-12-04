@@ -1,6 +1,6 @@
 {
   "name": "@poly/packs",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Composable preventive baselines for Poly: FINOS Common Cloud Controls (CCC) and CIS Cloud Foundations packs built on @poly/dsl.",
   "license": "Apache-2.0",
   "keywords": [

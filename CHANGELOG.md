@@ -8,6 +8,46 @@ crates, and the `@poly/*` npm packages share one version.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+Semantic depth and multi-cloud parity release closing the architecture-review gaps across CEL
+validation, Azure subscription scopes, AWS break-glass/S3 hardening, waiver honesty, and balanced
+SCP packing.
+
+### Added
+
+- **Real CEL parser & static typechecker in Pass 6 Schema Gate (`poly-ir::cel`)**: extracted the
+  Sans-IO CEL lexer and AST parser from `poly-sim` into `poly-ir::cel` and added static identifier,
+  method/arity, type, and `SchemaPack.gcp.custom_resources[*].fields` validation for both GCP
+  custom constraints and `GcpOrgPolicyRule.condition_cel`, plus per-service AWS condition key
+  validation against `SchemaPack.aws`.
+- **Azure subscription scope parity (`scopeKind: "subscription"`)**: lifted the v0.3 subscription
+  restriction and propagated `scopeKind` end-to-end across `PolicyBundle`, `poly-core`, Terraform
+  (`azurerm_subscription_policy_assignment` / `_exemption` and per-subscription aliased providers,
+  validated offline with `tofu validate`), `@poly/pulumi`, and `@poly/alchemy` while keeping
+  Management Group bundles byte-identical.
+- **Opt-in AWS break-glass role protection (`breakGlass.protectAwsRoleCreation`)**: emits a
+  `ProtectBreakGlassRoles` SCP denying `iam:*Role*` and permissions-boundary mutations on
+  break-glass ARNs by non-break-glass principals; exposed on `@poly/dsl` `defineOrg`.
+- **Waiver honesty (`W_WAIVER_NOT_ENFORCEABLE`)**: surfaces explicit, deduplicated warnings when
+  a waiver cannot be natively enforced on a cloud (AWS RCPs, targetless waived scopes, Azure
+  principal-only waivers, and GCP principal/list-constraint/ancestor waivers) instead of silently
+  skipping them.
+- **Balanced AWS SCP/RCP packing (`--balance`)**: added least-loaded-first balanced packing to
+  `poly compile --balance` and `poly check --balance` so dense 10-control baselines like FINOS CCC
+  distribute byte headroom evenly across slots (74–78% per slot, passing `poly check --strict`).
+
+### Changed
+
+- **Azure `require_tags_on_create` honours `resourceTypes`**: emits type-scoped custom `Indexed`
+  policies for listed resource types and fails closed with `E_UNSUPPORTED_CONTROL` on unknown types.
+- **Azure `restrict_services` allow-list mode uses `"Indexed"`**: prevents allow-list mode from
+  blocking Azure control-plane resources such as resource groups and role assignments.
+- **AWS `block_public_storage` S3 grant-header hardening**: emits 5 separate `DenyS3PublicGrant*`
+  statements covering `s3:x-amz-grant-{read,write,full-control,read-acp,write-acp}` for
+  `*AllUsers*` and `*AuthenticatedUsers*` without IAM `Condition` AND-traps.
+- **Release CI**: switched macOS arm64 release builds from retired `macos-14` to `macos-latest`.
+
 ## [0.3.0] - 2026-12-03
 
 First public release of Poly: a cloud-agnostic preventive policy compiler for AWS, Azure, and GCP.
@@ -55,5 +95,6 @@ First public release of Poly: a cloud-agnostic preventive policy compiler for AW
 - Apache-2.0 `LICENSE` shipped in the repository, release tarballs, and every published npm
   package.
 
-[Unreleased]: https://github.com/shart-cloud/poly/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/shart-cloud/poly/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/shart-cloud/poly/releases/tag/v0.4.0
 [0.3.0]: https://github.com/shart-cloud/poly/releases/tag/v0.3.0
