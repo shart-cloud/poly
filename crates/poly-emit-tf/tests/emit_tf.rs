@@ -56,12 +56,17 @@ fn docs(out: &TerraformOutput) -> Vec<Value> {
         .collect()
 }
 
-/// Walks every string in `value`, collecting `${...}` interpolation bodies.
+/// Walks every string in `value`, collecting live (unescaped) `${...}`
+/// interpolation bodies; HCL escapes (`$${`) are skipped like Terraform does.
 fn interpolations(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => {
             let mut rest = s.as_str();
             while let Some(start) = rest.find("${") {
+                if rest[..start].ends_with('$') {
+                    rest = &rest[start + 2..];
+                    continue;
+                }
                 let after = &rest[start + 2..];
                 let end = after.find('}').expect("interpolation is closed");
                 out.push(after[..end].to_string());
@@ -436,8 +441,7 @@ fn azure_initiative_members_and_assignment() {
 #[test]
 fn azure_do_not_enforce_and_full_arm_ids() {
     let mut bundle = load("01-restrict-regions");
-    bundle.azure.assignments[0].enforcement_mode =
-        poly_ir::AzureEnforcementMode::DoNotEnforce;
+    bundle.azure.assignments[0].enforcement_mode = poly_ir::AzureEnforcementMode::DoNotEnforce;
     let full = "/providers/Microsoft.Management/managementGroups/mg-prod";
     bundle.azure.assignments[0].scope_id = full.to_string();
     let doc = parse(emit_terraform(&bundle).azure_tf_json.as_deref().unwrap());
@@ -630,4 +634,117 @@ fn dump_goldens_for_tofu_validate() {
     for (name, bundle) in goldens() {
         write_terraform_dir(&bundle, &root.join(name)).unwrap();
     }
+}
+
+/// Emitter-owned reference strings in a document (exact `${...}` values).
+fn live_interpolations(doc: &Value) -> Vec<String> {
+    let mut refs = Vec::new();
+    interpolations(doc, &mut refs);
+    refs
+}
+
+#[test]
+fn aws_policy_text_is_hcl_template_escaped_but_references_are_not() {
+    let mut bundle = load("04-require-cmk-encryption");
+    let content = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Action": "*",
+            "Resource": [
+                "arn:aws:iam::*:user/${aws:username}",
+                "${file(\"/etc/passwd\")}",
+                "%{if true}x%{endif}",
+                "pre-escaped $${keep}"
+            ]
+        }]
+    })
+    .to_string();
+    bundle.aws.scps[0].document_json = content;
+    bundle.aws.scps[0].description = "owner ${var.owner}".into();
+    let policy = bundle.aws.scps[0].logical_id.clone();
+    let attach = bundle.aws.attachments[0].logical_id.clone();
+
+    let text = emit_terraform(&bundle).aws_tf_json.unwrap();
+    let doc = parse(&text);
+    let body = &doc["resource"]["aws_organizations_policy"][&policy];
+    let emitted = body["content"].as_str().unwrap();
+    assert!(emitted.contains("arn:aws:iam::*:user/$${aws:username}"));
+    assert!(
+        emitted.contains(r#"$${file(\"/etc/passwd\")}"#),
+        "{emitted}"
+    );
+    assert!(emitted.contains("%%{if true}x%%{endif}"));
+    assert!(emitted.contains("pre-escaped $$${keep}"), "{emitted}");
+    assert_eq!(body["description"], "owner $${var.owner}");
+    assert_eq!(
+        doc["resource"]["aws_organizations_policy_attachment"][&attach]["policy_id"],
+        format!("${{aws_organizations_policy.{policy}.id}}"),
+        "resource reference stays a live HCL interpolation"
+    );
+    assert_eq!(
+        live_interpolations(&doc),
+        vec![format!("aws_organizations_policy.{policy}.id")],
+        "the only live interpolation is the emitter-owned reference"
+    );
+    assert!(!text.contains('\u{E000}'), "reference marker never leaks");
+}
+
+#[test]
+fn azure_and_gcp_strings_are_hcl_template_escaped_but_references_are_not() {
+    let mut bundle = load("04-require-cmk-encryption");
+    let def = &mut bundle.azure.custom_definitions[0];
+    def.policy_rule = serde_json::json!({
+        "if": {"field": "tags['owner']", "equals": "${aws:username}"},
+        "then": {"effect": "%{if true}deny%{endif}"}
+    });
+    def.description = "desc ${file(\"/etc/passwd\")}".into();
+    let def_id = def.logical_id.clone();
+    let assign = bundle.azure.assignments[0].logical_id.clone();
+    let cc = &mut bundle.gcp.custom_constraints[0];
+    cc.condition_cel = "resource.name.startsWith('${prefix}')".into();
+    cc.description = "%{for x in y}${x}%{endfor}".into();
+    let cc_id = cc.logical_id.clone();
+
+    let out = emit_terraform(&bundle);
+    let az = parse(out.azure_tf_json.as_deref().unwrap());
+    let d = &az["resource"]["azurerm_policy_definition"][&def_id];
+    let rule = d["policy_rule"].as_str().unwrap();
+    assert!(rule.contains(r#""equals":"$${aws:username}""#), "{rule}");
+    assert!(
+        rule.contains(r#""effect":"%%{if true}deny%%{endif}""#),
+        "{rule}"
+    );
+    assert_eq!(d["description"], r#"desc $${file("/etc/passwd")}"#);
+    assert_eq!(
+        az["resource"]["azurerm_management_group_policy_assignment"][&assign]["policy_definition_id"],
+        format!("${{azurerm_policy_definition.{def_id}.id}}"),
+        "Azure resource reference stays live"
+    );
+    assert_eq!(
+        live_interpolations(&az),
+        vec![format!("azurerm_policy_definition.{def_id}.id")]
+    );
+
+    let gcp = parse(out.gcp_tf_json.as_deref().unwrap());
+    let c = &gcp["resource"]["google_org_policy_custom_constraint"][&cc_id];
+    assert_eq!(c["condition"], "resource.name.startsWith('$${prefix}')");
+    assert_eq!(c["description"], "%%{for x in y}$${x}%%{endfor}");
+    assert!(
+        live_interpolations(&gcp).is_empty(),
+        "GCP emits no references"
+    );
+}
+
+#[test]
+fn spoofed_reference_marker_in_policy_text_stays_a_literal() {
+    let mut bundle = load("04-require-cmk-encryption");
+    let spoof = "{\"\u{E000}poly_hcl_reference\":\"aws_x.y.id\"}";
+    bundle.aws.scps[0].document_json = format!("{spoof}${{file(\"/x\")}}");
+    let doc = parse(&emit_terraform(&bundle).aws_tf_json.unwrap());
+    let policy = &bundle.aws.scps[0].logical_id;
+    let content = doc["resource"]["aws_organizations_policy"][policy]["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(content, format!("{spoof}$${{file(\"/x\")}}"));
 }

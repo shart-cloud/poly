@@ -77,6 +77,7 @@ Options:
   --format <text|markdown|json>
                            Output format (default: text)
   --fail-on-regression     Exit 1 if any simulated behavior flip is a regression
+                           (requires --suite; without one nothing is simulated)
 ";
 
 pub const CHECK_USAGE: &str = "\
@@ -511,14 +512,24 @@ fn parse_diff(args: &[String]) -> Result<Command, UsageError> {
     let mut positionals =
         expect_positionals(&parsed, &["old-bundle.json", "new-bundle.json"], DIFF_USAGE)?;
     let format = parse_format(parsed.value("--format"), &ALL_FORMATS, DIFF_USAGE)?;
+    let suite = parsed.value("--suite").map(PathBuf::from);
+    let fail_on_regression = parsed.switch("--fail-on-regression");
+    if fail_on_regression && suite.is_none() {
+        // Without a suite there are no behavior flips, so the gate could never
+        // fire; refuse instead of silently passing CI.
+        return Err(usage(
+            "--fail-on-regression requires --suite <file|dir>",
+            DIFF_USAGE,
+        ));
+    }
     let new = positionals.remove(1);
     let old = positionals.remove(0);
     Ok(Command::Diff(DiffArgs {
         old,
         new,
-        suite: parsed.value("--suite").map(PathBuf::from),
+        suite,
         format,
-        fail_on_regression: parsed.switch("--fail-on-regression"),
+        fail_on_regression,
     }))
 }
 
@@ -717,6 +728,20 @@ mod tests {
         assert_eq!(d.suite, Some(PathBuf::from("conformance")));
         assert_eq!(d.format, OutputFormat::Markdown);
         assert!(d.fail_on_regression);
+    }
+
+    #[test]
+    fn diff_fail_on_regression_requires_suite() {
+        let err = parse(&argv(&["diff", "a.json", "b.json", "--fail-on-regression"]));
+        let Err(err) = err else {
+            panic!("expected usage error, got {err:?}");
+        };
+        assert_eq!(
+            err.message,
+            "--fail-on-regression requires --suite <file|dir>"
+        );
+        assert_eq!(err.usage, DIFF_USAGE);
+        assert!(DIFF_USAGE.contains("requires --suite"));
     }
 
     #[test]

@@ -14,8 +14,10 @@ on:
         required: true
         type: string
 
+# Least privilege: every job is read-only except `publish-release`, which
+# alone needs to create the GitHub Release and upload assets.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -212,6 +214,8 @@ jobs:
     name: publish GitHub Release
     needs: [build-cli, build-playground]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4

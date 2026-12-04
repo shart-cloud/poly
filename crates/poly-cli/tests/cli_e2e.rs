@@ -324,7 +324,7 @@ fn simulate_passes_golden_02_and_all_golden_5_conformance_suites() {
         }
         total += passed;
     }
-    assert_eq!(total, 64, "Golden 5 conformance vectors");
+    assert_eq!(total, 69, "Golden 5 conformance vectors");
 }
 
 #[test]
@@ -704,6 +704,27 @@ fn diff_rejects_missing_or_invalid_bundles() {
     );
 }
 
+#[test]
+fn diff_fail_on_regression_without_suite_is_a_usage_error() {
+    let root = repo_root();
+    let out = run(
+        &[
+            "diff",
+            GOLDEN_01_BUNDLE,
+            GOLDEN_02_BUNDLE,
+            "--fail-on-regression",
+        ],
+        &root,
+    );
+    assert_exit(&out, 2, "diff --fail-on-regression without --suite");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("--fail-on-regression requires --suite <file|dir>"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty(), "no diff report is printed");
+}
+
 // ---------------------------------------------------------------------------
 // poly check
 // ---------------------------------------------------------------------------
@@ -924,7 +945,19 @@ fn import_legacy_scps_and_compile_generated_ts_end_to_end() {
         serde_json::json!([{
             "Sid": "DenyOutsideApprovedRegions",
             "Effect": "Deny",
-            "NotAction": ["iam:*", "organizations:*", "route53:*", "sts:*", "support:*"],
+            "NotAction": [
+                "budgets:*",
+                "ce:*",
+                "cloudfront:*",
+                "globalaccelerator:*",
+                "iam:*",
+                "organizations:*",
+                "route53:*",
+                "shield:*",
+                "sts:*",
+                "support:*",
+                "waf:*"
+            ],
             "Resource": "*",
             "Condition": {
                 "StringNotEquals": { "aws:RequestedRegion": ["us-east-1", "us-west-2"] },

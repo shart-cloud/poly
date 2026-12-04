@@ -44,6 +44,26 @@ function decode<T>(raw: string): BridgeResult<T> {
   return { ok: true, value: parsed as T };
 }
 
+/** `kind` reported when a WASM export traps or returns unparseable output. */
+export const WASM_RUNTIME_ERROR = "WASM_RUNTIME_ERROR";
+
+/**
+ * Runs one bridge call, converting any thrown error (a WASM trap/panic, a JSON
+ * encode/decode failure) into a structured error result so the UI never sees
+ * an unhandled exception.
+ */
+function guarded<T>(argument: string, call: () => string): BridgeResult<T> {
+  try {
+    return decode<T>(call());
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: { kind: WASM_RUNTIME_ERROR, argument, message: `WASM runtime error: ${message}` },
+    };
+  }
+}
+
 export interface CompileRequest {
   readonly specJson: string;
   readonly nowUtc: string;
@@ -65,7 +85,7 @@ export class PolyEngine {
   }
 
   compile(request: CompileRequest): BridgeResult<CompileOutput> {
-    return decode<CompileOutput>(
+    return guarded<CompileOutput>("compile_json", () =>
       this.#wasm.compile_json(
         request.specJson,
         this.#schemaPackJson,
@@ -77,11 +97,15 @@ export class PolyEngine {
   }
 
   emitTerraform(bundle: PolicyBundle): BridgeResult<TerraformOutput> {
-    return decode<TerraformOutput>(this.#wasm.emit_terraform_json(JSON.stringify(bundle)));
+    return guarded<TerraformOutput>("emit_terraform_json", () =>
+      this.#wasm.emit_terraform_json(JSON.stringify(bundle)),
+    );
   }
 
   simulate(bundle: PolicyBundle, suiteJson: string): BridgeResult<SuiteReport> {
-    return decode<SuiteReport>(this.#wasm.simulate_json(JSON.stringify(bundle), suiteJson));
+    return guarded<SuiteReport>("simulate_json", () =>
+      this.#wasm.simulate_json(JSON.stringify(bundle), suiteJson),
+    );
   }
 }
 

@@ -25,9 +25,9 @@ poly-core (Sans-IO Rust / WASM) ◄── live upstream SchemaPack (AWS SAR, Azu
 
 ## Key Properties
 
-- **Preventive & Fail-Closed ([ADR 0004](docs/adr/0004-preventive-only-and-fail-closed.md)):** Every control is classified per cloud (`preventive_full`, `preventive_partial`, or `unsupported`). Partial enforcement requires explicit opt-in (`onPartial: "allow_with_warning"`), unsupported controls fail closed unless explicitly skipped or overridden via `.escapeHatch(...)`, and `mode: "audit"` fails closed.
-- **Live Upstream Schema Gate ([ADR 0003](docs/adr/0003-live-schema-ground-truth.md)):** Every emitted AWS action/condition key, Azure built-in GUID/alias, and GCP constraint/CEL field is validated against a lockfile-pinned snapshot fetched from live AWS Service Authorization Reference, `Azure/azure-policy`, and GCP Org Policy catalogs (`make schemas-live`). Any mismatch fails compilation with `E_SCHEMA_DRIFT`.
-- **Break-Glass & Time-Bound Waivers:** Every AWS SCP `Deny` statement is statically asserted to exclude `org.breakGlass.awsPrincipalArns` (anti-lockout). Time-bound waivers evaluate deterministically against an injected UTC clock (`--now`) and fail closed with `E_WAIVER_EXPIRED` when expired.
+- **Preventive & Fail-Closed ([ADR 0004](docs/adr/0004-fail-closed-preventive-honesty-and-coverage.md)):** Every control is classified per cloud (`preventive_full`, `preventive_partial`, or `unsupported`). Partial enforcement requires explicit opt-in (`onPartial: "allow_with_warning"`), unsupported controls fail closed unless explicitly skipped or overridden via `.escapeHatch(...)`, and `mode: "audit"` fails closed.
+- **Live Upstream Schema Gate ([ADR 0003](docs/adr/0003-live-upstream-schema-gate.md)):** Every emitted AWS action/condition key, Azure built-in GUID/alias, and GCP constraint/CEL field is validated against a lockfile-pinned snapshot fetched from live AWS Service Authorization Reference, `Azure/azure-policy`, and GCP Org Policy catalogs (`make schemas-live`). Any mismatch fails compilation with `E_SCHEMA_DRIFT`.
+- **Break-Glass & Time-Bound Waivers:** Every AWS SCP `Deny` statement is statically asserted to exclude `org.breakGlass.awsPrincipalArns` (anti-lockout). Time-bound waivers evaluate deterministically against an injected UTC clock (`--now`) and fail closed with `E_WAIVER_EXPIRED` when expired. *Operational security:* a wildcard break-glass ARN such as `arn:aws:iam::*:role/OrgBreakGlass*` is only as strong as control over who can create matching roles. Restrict `iam:CreateRole` / `iam:AttachRolePolicy` (and `iam:PutRolePolicy`) on `role/OrgBreakGlass*` to your break-glass administrators, e.g. via an IAM permission boundary or a dedicated escape-hatch SCP, so member accounts cannot mint a matching role name and bypass every Deny.
 - **Sticky AWS SCP Packing & Azure Initiatives:** Automatically coalesces AWS SCP statements into deterministic `<= 5,120`-byte slots pinned in `policy.lock.json`, bundles co-scoped Azure policies into Initiatives (`<= 24`-char Management Group assignment names with member-level `policyDefinitionReferenceIds` exemptions), and enforces GCP hierarchy region-widening & constraint conflict merging.
 - **Pure Sans-IO Core + Browser Playground ([ADR 0001](docs/adr/0001-sans-io-rust-wasm-core.md)):** The exact same Rust compiler and simulator run natively in the `poly` CLI and in-browser via `poly-wasm` (`@poly/playground`).
 
@@ -91,7 +91,7 @@ Compile, simulate, diff, check, import legacy SCPs, and emit Terraform via the `
 poly compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist
 
 # Run offline behavioral conformance vectors against a compiled bundle
-poly simulate --bundle ./dist/policy-bundle.v1.json --suite conformance/block_public_storage.json
+poly simulate ./dist/policy-bundle.v1.json conformance/block_public_storage.json
 
 # Semantic PolicyBundle diff (SCP/RCP statements + byte budgets, Azure Initiatives, GCP org policies)
 # plus behavioral ALLOW <-> DENY flips across the conformance suites (text | markdown | json)
