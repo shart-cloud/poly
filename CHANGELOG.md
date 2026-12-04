@@ -8,6 +8,69 @@ crates, and the `@poly/*` npm packages share one version.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+Major ecosystem, Day-2 operations, and control catalog release: 13 preventive controls, 7 compliance
+and security packs, multi-cloud brownfield import (`aws`, `azure`, `gcp`), semantic state drift
+detection, a hardened reusable GitHub Action, standalone installer, and an expanded 17-preset
+browser WASM playground.
+
+### Added
+
+- **3 new portable preventive controls (10 → 13 controls, 186 conformance vectors)**:
+  - `protect_kms_keys` — AWS SCP denying `kms:ScheduleKeyDeletion`, `kms:DisableKey`,
+    `kms:DisableKeyRotation`, `kms:DeleteImportedKeyMaterial` (and optional `kms:PutKeyPolicy`),
+    Azure built-in Key Vault deletion protection (`0b60c0b2-2dc2-4e1c-b5c9-abbed971de53`, `Deny`),
+    and GCP `constraints/cloudkms.disableBeforeDestroy` (`PreventivePartial`).
+  - `require_imdsv2` — AWS SCP enforcing `ec2:MetadataHttpTokens == "required"` on `RunInstances`,
+    `ec2:Attribute/HttpTokens` (`Null: false`) on `ModifyInstanceMetadataOptions` and
+    `ModifyInstanceMetadataDefaults`, plus optional `maxHopLimit` enforcement across both launch
+    and modify APIs; honestly classified `unsupported` on Azure and GCP per ADR 0004.
+  - `harden_compute_runtime` — AWS SCP denying `CreateDefaultVpc`,
+    `DisableSnapshotBlockPublicAccess`, and `DisableEbsEncryptionByDefault`, Azure built-in
+    managed-disk public-network Deny (`8405fdab-1faf-48aa-b702-999c9c172094`), and GCP
+    `compute.skipDefaultNetworkCreation`, `compute.requireShieldedVm`, and
+    `compute.disableSerialPortAccess`.
+- **5 new practical & compliance packs in `@poly/packs` (7 packs total)**:
+  - `startupBaseline` — opinionated Day-1 80/20 cloud security baseline (no compliance ceremony)
+  - `soc2Baseline` — AICPA SOC 2 Type II (`SOC2-CC6.1`, `CC6.6`, `CC6.7`, `CC7.2`, `CC8.1`)
+  - `pciDssBaseline` — PCI DSS v4.0 Cardholder Data Environment (`PCI-DSS-1.3`..`10.3`)
+  - `hipaaBaseline` — HIPAA Security Rule ePHI technical safeguards (`HIPAA-164.308`..`164.312`)
+  - `nist80053Baseline` — NIST SP 800-53 Rev. 5 preventive subset (`AC`, `AU`, `CM`, `SC` families)
+- **Multi-cloud brownfield import (`poly import --cloud aws|azure|gcp`)**:
+  - Pure Sans-IO `poly-core::import_azure` and `poly-core::import_gcp` ingesting `az policy` / ARM
+    JSON and `gcloud org-policies` v2 JSON/custom constraints, auditing against `SchemaPack` and
+    `poly-ir::cel`, conservatively lifting recognized patterns, and rendering directly compilable
+    `@poly/dsl` TypeScript (skipping unassigned Azure definitions with a warning to prevent
+    accidental org-wide lockouts).
+- **Multi-cloud desired-vs-observed state drift (`poly drift` + `scripts/capture-snapshot.sh`)**:
+  - Pure Sans-IO `poly-core::drift` comparing compiled `PolicyBundle`s against `live-snapshot.v1`
+    snapshots across AWS, Azure (Management Groups + Subscriptions), and GCP, with strict
+    `deny_unknown_fields`, Critical detection of Azure `notScopes`/`overrides`/`resourceSelectors`
+    and GCP child-scope overrides (never hidden by `--no-unmanaged`), plus read-only
+    `scripts/capture-snapshot.sh` and [docs/import-and-drift.md](docs/import-and-drift.md).
+- **Hardened reusable GitHub Action (`action.yml`, `scripts/action-run.sh`, `docs/github-action.md`)**:
+  - SHA-256 verified binary download, fail-closed `fail-on-regression` gate (opt-in
+    `allow-missing-base`), token env stripping before Bun `.ts` evaluation, symlink rejection,
+    dynamic Markdown fences, and bot-scoped sticky `<!-- poly-policy-diff -->` PR comments.
+- **Standalone installer, Homebrew formula renderer & npm publish workflow**:
+  - POSIX `scripts/install.sh` with mandatory `SHA256SUMS.txt` verification and HTTPS enforcement,
+    `packaging/homebrew/poly.rb.tmpl` + `scripts/render-homebrew-formula.sh`, and least-privilege
+    `.github/workflows/publish-npm.yml` with tarball hygiene verification.
+- **Playground upgrades**: `compile_json_with_options` WASM export, `--balance` toolbar toggle
+  (`?balance=1`), and Presets 13–17 (Azure Subscriptions, all 3 new controls, and `soc2Baseline`;
+  17 presets and 186 live-simulated vectors total).
+
+### Changed
+
+- **Azure scope+principal waiver honesty**: emits `W_WAIVER_NOT_ENFORCEABLE` when an Azure waiver
+  with both `scope` and `principal` widens to the full scope.
+- **`@poly/dsl` prototype safety**: `canonicalizeJson`, `requireTagsOnCreate`, and `defineOrg` use
+  `Object.defineProperty` so keys like `__proto__` and `constructor` are preserved without
+  prototype pollution.
+- **Offline `tofu validate`**: expanded from 20 to **23 roots** covering `v0.7` controls, Azure
+  subscription-scoped definitions/assignments, and `ProtectBreakGlassRoles`.
+
 ## [0.4.0] - 2026-12-04
 
 Semantic depth and multi-cloud parity release closing the architecture-review gaps across CEL
@@ -95,6 +158,7 @@ First public release of Poly: a cloud-agnostic preventive policy compiler for AW
 - Apache-2.0 `LICENSE` shipped in the repository, release tarballs, and every published npm
   package.
 
-[Unreleased]: https://github.com/shart-cloud/poly/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/shart-cloud/poly/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/shart-cloud/poly/releases/tag/v0.5.0
 [0.4.0]: https://github.com/shart-cloud/poly/releases/tag/v0.4.0
 [0.3.0]: https://github.com/shart-cloud/poly/releases/tag/v0.3.0

@@ -8,7 +8,7 @@
 
 Write organizational guardrails once in strongly-typed TypeScript (`@poly/dsl` & `@poly/packs`), compile them deterministically through a pure Sans-IO Rust + WebAssembly core against live-fetched upstream cloud schemas, simulate behavioral conformance offline, and emit native IaC for **Terraform/OpenTofu**, **Pulumi**, or **Alchemy.run**.
 
-> **Live playground:** Try all 13 controls, `@poly/packs` baselines (`startup`, `soc2`, `pciDss`, `hipaa`, `nist80053`, `cis`, `finosCcc`), Terraform emission, balanced SCP packing, and 182 live-simulated vectors across 17 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
+> **Live playground:** Try all 13 controls, `@poly/packs` baselines (`startup`, `soc2`, `pciDss`, `hipaa`, `nist80053`, `cis`, `finosCcc`), Terraform emission, balanced SCP packing, and 186 live-simulated vectors across 17 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
 
 ```text
 @poly/dsl + @poly/packs (TypeScript)
@@ -178,12 +178,12 @@ steps:
 ```bash
 bun install
 make verify          # Clippy, Rust tests + guardrails, wasm32 check, codegen drift, tsc, Bun tests, offline tofu validate
-make verify-tf       # Offline OpenTofu validate across all 20 compiled AWS/Azure/GCP roots (0 errors, 0 warnings)
+make verify-tf       # Offline OpenTofu validate across all 23 compiled AWS/Azure/GCP roots (0 errors, 0 warnings)
 make schemas-live    # Refresh live upstream AWS/Azure/GCP SchemaPack & lockfile
 make codegen         # Regenerate JSON Schemas & TypeScript IR types from poly-ir
 ```
 
-See [SPEC.md](SPEC.md), [CONTEXT.md](CONTEXT.md), and [docs/adr/](docs/adr/) for full architecture and design decisions.
+See [SPEC.md](SPEC.md), [CONTEXT.md](CONTEXT.md), [docs/github-action.md](docs/github-action.md), [docs/import-and-drift.md](docs/import-and-drift.md), and [docs/adr/](docs/adr/) for full architecture, CI/CD, and Day-2 guides.
 
 ## License
 
