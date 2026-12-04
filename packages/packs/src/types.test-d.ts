@@ -6,7 +6,12 @@ import {
   definePack,
   excludePolicies,
   finosCccBaseline,
+  hipaaBaseline,
+  nist80053Baseline,
   overridePolicy,
+  pciDssBaseline,
+  soc2Baseline,
+  startupBaseline,
   withScopeWaiver,
   type PolicyPack,
 } from "./index.ts";
@@ -97,6 +102,68 @@ function compileTimeTypeChecks(): void {
   withScopeWaiver(finos, org.scopes.sandbox, { ...waiverOpts, id: "wv-shared" });
   // @ts-expect-error waivers require an expiry
   withScopeWaiver(finos, org.scopes.sandbox, { owner: "a", reason: "b" });
+
+  // ---- v0.7 baselines: positive -----------------------------------------------------------------
+  const startup = startupBaseline({ scope: org.scopes.root });
+  assertType<Equal<typeof startup, PolicyPack<"root">>>();
+  const soc2 = soc2Baseline({
+    scope: org.scopes.prod,
+    regions: ["us-east-1"],
+    requiredTags: { owner: {}, env: { allowedValues: ["prod"] } },
+    allowedOrgIds: ["o-org1234567"],
+    allowedDomains: ["C03abc123"],
+    maxImdsHopLimit: 2,
+    clouds: ["aws", "azure"],
+    owner: "grc@example.com",
+  });
+  assertType<Equal<typeof soc2, PolicyPack<"prod">>>();
+  const pci = pciDssBaseline({ scope: org.scopes.root, regions: ["us-east-1"], deniedServices: ["sagemaker"] });
+  const hipaa = hipaaBaseline({ scope: org.scopes.root });
+  const nist = nist80053Baseline({ scope: org.scopes.root, regions: ["us-gov-west-1"], allowedServices: ["s3"] });
+  const everything = composePacks(
+    withScopeWaiver(startup, org.scopes.sandbox, waiverOpts),
+    soc2,
+    excludePolicies(pci, ["pci-restrict-services"]),
+    hipaa,
+    nist,
+    finos,
+    cis,
+  );
+  assertType<Equal<typeof everything, readonly PolicyBuilder<"root" | "sandbox" | "prod">[]>>();
+  void definePolicySet({ org, policies: everything });
+  void startupBaseline({
+    scope: org.scopes.root,
+    regions: ["eu-west-1"],
+    protectKeyPolicy: true,
+    maxImdsHopLimit: null,
+    requireOrgPerimeterRcp: true,
+  });
+
+  // ---- v0.7 baselines: negative ------------------------------------------------------------------
+  // @ts-expect-error raw strings are never accepted as scopes
+  startupBaseline({ scope: "root" });
+  // @ts-expect-error raw strings are never accepted as scopes
+  soc2Baseline({ scope: "prod" });
+  // @ts-expect-error raw strings are never accepted as scopes
+  pciDssBaseline({ scope: "root", regions: ["us-east-1"] });
+  // @ts-expect-error raw strings are never accepted as scopes
+  hipaaBaseline({ scope: "root" });
+  // @ts-expect-error raw strings are never accepted as scopes
+  nist80053Baseline({ scope: "root", regions: ["us-east-1"] });
+  // @ts-expect-error PCI DSS requires an explicit CDE region list
+  pciDssBaseline({ scope: org.scopes.root });
+  // @ts-expect-error NIST 800-53 requires an explicit authorization-boundary region list
+  nist80053Baseline({ scope: org.scopes.root });
+  // @ts-expect-error deniedServices and allowedServices are mutually exclusive
+  pciDssBaseline({ scope: org.scopes.root, regions: ["x"], deniedServices: ["a"], allowedServices: ["b"] });
+  // @ts-expect-error deniedServices and allowedServices are mutually exclusive
+  nist80053Baseline({ scope: org.scopes.root, regions: ["x"], deniedServices: ["a"], allowedServices: ["b"] });
+  // @ts-expect-error the IMDS hop limit is a number
+  startupBaseline({ scope: org.scopes.root, maxImdsHopLimit: "1" });
+  // @ts-expect-error unknown clouds are rejected
+  hipaaBaseline({ scope: org.scopes.root, clouds: ["oci"] });
+  // @ts-expect-error a `prod`-scoped SOC 2 pack cannot be deployed into an org without `prod`
+  definePolicySet({ org: rootOnlyOrg, policies: composePacks(soc2) });
 
   // ---- Negative: packs are immutable -----------------------------------------------------------
   // @ts-expect-error policies is readonly

@@ -517,6 +517,104 @@ describe("@poly/dsl", () => {
     expect(network.targets).toEqual(["compute_vm"]);
   });
 
+  it("builds the 3 v0.7 controls with exact schema fields and defaults", () => {
+    expect(controls.protectKmsKeys()).toEqual({ kind: "protect_kms_keys", protectKeyPolicy: false });
+    expect(controls.protectKmsKeys({ protectKeyPolicy: true })).toEqual({
+      kind: "protect_kms_keys",
+      protectKeyPolicy: true,
+    });
+
+    expect(controls.requireImdsv2()).toEqual({ kind: "require_imdsv2" });
+    expect("maxHopLimit" in controls.requireImdsv2({ maxHopLimit: null })).toBe(false);
+    expect(controls.requireImdsv2({ maxHopLimit: 1 })).toEqual({ kind: "require_imdsv2", maxHopLimit: 1 });
+    expect(controls.requireImdsv2({ maxHopLimit: 0 })).toEqual({ kind: "require_imdsv2", maxHopLimit: 0 });
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32]) {
+      expect(() => controls.requireImdsv2({ maxHopLimit: bad })).toThrow(/maxHopLimit must be a non-negative integer/);
+    }
+
+    expect(controls.hardenComputeRuntime()).toEqual({
+      kind: "harden_compute_runtime",
+      blockDefaultVpc: true,
+      blockPublicSnapshots: true,
+      requireShieldedVm: true,
+    });
+    expect(controls.hardenComputeRuntime({ blockDefaultVpc: false, requireShieldedVm: false })).toEqual({
+      kind: "harden_compute_runtime",
+      blockDefaultVpc: false,
+      blockPublicSnapshots: true,
+      requireShieldedVm: false,
+    });
+
+    // Every variant validates against the generated policy-spec.v1 ControlIntent schema.
+    const org = defineOrg({ scopes: { root: { aws: [{ kind: "root", id: "r-ab12" }] } } });
+    const intents = [
+      controls.protectKmsKeys(),
+      controls.protectKmsKeys({ protectKeyPolicy: true }),
+      controls.requireImdsv2(),
+      controls.requireImdsv2({ maxHopLimit: 2 }),
+      controls.hardenComputeRuntime(),
+      controls.hardenComputeRuntime({ blockPublicSnapshots: false }),
+    ];
+    const spec = definePolicySet({
+      org,
+      policies: intents.map((intent, i) =>
+        policy(`v07-${i}`).in(org.scopes.root).clouds("aws", "azure", "gcp").sourceSpan(null).prevent(intent),
+      ),
+    });
+    assertNoUndefinedDeep(spec);
+    assertKeysSortedDeep(spec);
+    const parsed: unknown = JSON.parse(serializePolicySet(spec));
+    expect(validateAgainstSchema(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, parsed)).toEqual([]);
+    expect(spec.policies.map((p) => p.intent?.kind)).toEqual([
+      "protect_kms_keys",
+      "protect_kms_keys",
+      "require_imdsv2",
+      "require_imdsv2",
+      "harden_compute_runtime",
+      "harden_compute_runtime",
+    ]);
+
+    // The schema itself rejects an out-of-range hop limit (guards the builder's validation).
+    const negative = JSON.parse(serializePolicySet(spec)) as { policies: { intent: Record<string, unknown> }[] };
+    const imds = negative.policies[3];
+    if (imds === undefined) {
+      throw new Error("expected an IMDSv2 policy");
+    }
+    imds.intent.maxHopLimit = -1;
+    expect(validateAgainstSchema(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, negative)).not.toEqual([]);
+  });
+
+  it("preserves `__proto__` and `constructor` keys faithfully without prototype pollution", () => {
+    // JSON.parse creates an own `__proto__` property (object literals would set the prototype instead).
+    const input = JSON.parse('{"z":1,"__proto__":{"polluted":true},"constructor":"c","nested":{"__proto__":"x"}}') as Record<
+      string,
+      unknown
+    >;
+    const out = canonicalizeJson(input);
+    expect(Object.keys(out)).toEqual(["__proto__", "constructor", "nested", "z"]);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(out, "__proto__")?.value).toEqual({ polluted: true });
+    expect(Object.getOwnPropertyDescriptor(out, "constructor")?.value).toBe("c");
+    expect(JSON.stringify(out)).toBe('{"__proto__":{"polluted":true},"constructor":"c","nested":{"__proto__":"x"},"z":1}');
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+
+    const requiredTags = JSON.parse('{"__proto__":{"allowedValues":["a"]},"constructor":{},"Owner":{}}') as Record<
+      string,
+      { allowedValues?: string[] }
+    >;
+    const tags = controls.requireTagsOnCreate({ requiredTags, resourceTypes: ["ec2_instance"] });
+    expect(Object.keys(tags.requiredTags)).toEqual(["Owner", "__proto__", "constructor"]);
+    expect(Object.getPrototypeOf(tags.requiredTags)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(tags.requiredTags, "__proto__")?.value).toEqual({ allowedValues: ["a"] });
+    expect(JSON.parse(JSON.stringify(tags))).toEqual(
+      JSON.parse(
+        '{"kind":"require_tags_on_create","requiredTags":{"Owner":{},"__proto__":{"allowedValues":["a"]},"constructor":{}},"resourceTypes":["ec2_instance"]}',
+      ),
+    );
+    expect((Object.prototype as Record<string, unknown>).allowedValues).toBeUndefined();
+  });
+
   it("builds all 5 provider-native escape hatches cleanly", () => {
     const scp = escapeHatch.awsScp({
       statements: [

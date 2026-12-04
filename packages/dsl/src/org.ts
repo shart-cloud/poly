@@ -1,4 +1,4 @@
-import { canonicalizeJson } from "./canonical.ts";
+import { canonicalizeJson, setOwnProperty } from "./canonical.ts";
 import type {
   AwsTarget,
   AzureTarget,
@@ -149,11 +149,11 @@ export function defineOrg<TScopes extends Record<string, ScopeInput>>(
     if (scopeInput === undefined) {
       continue;
     }
-    scopeNodes[name] = {
+    setOwnProperty(scopeNodes, name, {
       parent: scopeInput.parent ?? null,
       targets: normalizeTargets(scopeInput),
-    };
-    handles[name] = makeScopeHandle(name);
+    });
+    setOwnProperty(handles as Record<string, unknown>, name, makeScopeHandle(name));
   }
 
   const normalized: OrgGraph = {

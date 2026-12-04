@@ -164,6 +164,46 @@ function compileTimeTypeChecks(): void {
     allowedTenants: ["contoso"],
   });
 
+  // 7c. v0.7 controls: exact intent types, optional options, invalid shapes rejected
+  const kms: { kind: "protect_kms_keys"; protectKeyPolicy?: boolean | undefined } = controls.protectKmsKeys();
+  const imds: { kind: "require_imdsv2"; maxHopLimit?: number | null | undefined } = controls.requireImdsv2({
+    maxHopLimit: 1,
+  });
+  const hardened: {
+    kind: "harden_compute_runtime";
+    blockDefaultVpc?: boolean | undefined;
+    blockPublicSnapshots?: boolean | undefined;
+    requireShieldedVm?: boolean | undefined;
+  } = controls.hardenComputeRuntime({ blockDefaultVpc: false });
+  void [kms, imds, hardened];
+  void controls.protectKmsKeys({ protectKeyPolicy: true });
+  void controls.requireImdsv2();
+  void controls.requireImdsv2({ maxHopLimit: null });
+  void controls.hardenComputeRuntime();
+  void policy("p-v07")
+    .in(org.scopes.root)
+    .clouds("aws", "azure", "gcp")
+    .prevent(controls.hardenComputeRuntime({ requireShieldedVm: true }));
+
+  controls.protectKmsKeys({
+    // @ts-expect-error `protectKeyPolicy` must be a boolean
+    protectKeyPolicy: "yes",
+  });
+
+  controls.requireImdsv2({
+    // @ts-expect-error `maxHopLimit` must be a number
+    maxHopLimit: "1",
+  });
+
+  controls.hardenComputeRuntime({
+    // @ts-expect-error unknown option is rejected
+    blockPublicAmis: true,
+  });
+
+  // @ts-expect-error the intent kind is fixed by the builder
+  const wrongKind: { kind: "require_imdsv2" } = controls.protectKmsKeys();
+  void wrongKind;
+
   // 8. Raw strings are rejected by .exempt(...): scopes need a ScopeHandle, principals need { principal }
   // @ts-expect-error raw scope name string is not a ScopeHandle or PrincipalTarget
   policy("bad-raw-exempt-scope").exempt("sandbox", {

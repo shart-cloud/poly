@@ -129,6 +129,23 @@ export type ControlIntent = ({
    * Optional service filter (provider service prefixes, e.g. `s3`, `kms`); empty means all supported.
    */
   services?: Array<string> | undefined;
+}) | ({
+  kind: "protect_kms_keys";
+  /**
+   * AWS only: additionally deny `kms:PutKeyPolicy` by non-break-glass principals.
+   */
+  protectKeyPolicy?: boolean | undefined;
+}) | ({
+  kind: "require_imdsv2";
+  /**
+   * Optional maximum PUT response hop limit (`ec2:MetadataHttpPutResponseHopLimit`, e.g. 1 or 2).
+   */
+  maxHopLimit?: number | null | undefined;
+}) | ({
+  blockDefaultVpc?: boolean | undefined;
+  blockPublicSnapshots?: boolean | undefined;
+  kind: "harden_compute_runtime";
+  requireShieldedVm?: boolean | undefined;
 });
 
 /**

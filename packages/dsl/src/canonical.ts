@@ -21,8 +21,20 @@ function compareKeys(a: string, b: string): number {
 }
 
 /**
+ * Sets `record[key] = value` as an own, enumerable data property.
+ *
+ * Plain assignment would treat `"__proto__"` as the prototype setter: the key would vanish from
+ * the JSON output and the value would become the object's prototype. Defining the property keeps
+ * user-supplied keys such as `"__proto__"` and `"constructor"` faithful and never pollutes a prototype.
+ */
+export function setOwnProperty(record: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(record, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
  * Recursively clones a JSON-compatible value with deterministically sorted object keys
- * and all `undefined` object properties omitted.
+ * and all `undefined` object properties omitted. Keys like `"__proto__"` are preserved as
+ * own properties.
  */
 export function canonicalizeJson<T>(value: T): T {
   if (value === null || typeof value !== "object") {
@@ -39,7 +51,7 @@ export function canonicalizeJson<T>(value: T): T {
   for (const key of keys) {
     const entry = record[key];
     if (entry !== undefined) {
-      out[key] = canonicalizeJson(entry);
+      setOwnProperty(out, key, canonicalizeJson(entry));
     }
   }
   return out as T;

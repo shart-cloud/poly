@@ -1,4 +1,4 @@
-import { canonicalizeJson } from "./canonical.ts";
+import { canonicalizeJson, setOwnProperty } from "./canonical.ts";
 import type {
   AuditTarget,
   ControlIntent,
@@ -22,6 +22,9 @@ export type RestrictStaticCredentialsIntent = Extract<
 >;
 export type RestrictServicesIntent = Extract<ControlIntent, { kind: "restrict_services" }>;
 export type EnforceDataPerimeterIntent = Extract<ControlIntent, { kind: "enforce_data_perimeter" }>;
+export type ProtectKmsKeysIntent = Extract<ControlIntent, { kind: "protect_kms_keys" }>;
+export type RequireImdsv2Intent = Extract<ControlIntent, { kind: "require_imdsv2" }>;
+export type HardenComputeRuntimeIntent = Extract<ControlIntent, { kind: "harden_compute_runtime" }>;
 
 export interface RestrictRegionsOptions {
   readonly regions: readonly string[];
@@ -92,8 +95,32 @@ export interface EnforceDataPerimeterOptions {
   readonly requireSecureTransport?: boolean | undefined;
 }
 
+export interface ProtectKmsKeysOptions {
+  /** AWS only: additionally deny `kms:PutKeyPolicy` by non-break-glass principals (default `false`). */
+  readonly protectKeyPolicy?: boolean | undefined;
+}
+
+export interface RequireImdsv2Options {
+  /**
+   * Optional maximum PUT response hop limit (`ec2:MetadataHttpPutResponseHopLimit`, e.g. 1 or 2).
+   * Must be a non-negative 32-bit integer; omitted from the intent when `null`/`undefined`.
+   */
+  readonly maxHopLimit?: number | null | undefined;
+}
+
+export interface HardenComputeRuntimeOptions {
+  /** Block default VPCs / default networks (default `true`). */
+  readonly blockDefaultVpc?: boolean | undefined;
+  /** Block public snapshots, AMIs, and disk/image export (default `true`). */
+  readonly blockPublicSnapshots?: boolean | undefined;
+  /** Require Shielded VM / Trusted Launch on new VMs (default `true`). */
+  readonly requireShieldedVm?: boolean | undefined;
+}
+
+const MAX_UINT32 = 0xffff_ffff;
+
 /**
- * Strongly-typed builders for the preventive `ControlIntent` primitives (Golden 5 + v0.2).
+ * Strongly-typed builders for the preventive `ControlIntent` primitives (Golden 5 + v0.2 + v0.7).
  */
 export const controls = Object.freeze({
   /**
@@ -122,13 +149,12 @@ export const controls = Object.freeze({
    * Require mandatory tags/labels at resource creation time.
    */
   requireTagsOnCreate(options: RequireTagsOnCreateOptions): RequireTagsOnCreateIntent {
+    // Tag keys are user data: define them as own properties so `"__proto__"` is kept, not swallowed.
     const normalizedTags: Record<string, TagConstraint> = {};
     for (const [key, constraint] of Object.entries(options.requiredTags)) {
-      if (constraint.allowedValues != null) {
-        normalizedTags[key] = { allowedValues: [...constraint.allowedValues] };
-      } else {
-        normalizedTags[key] = {};
-      }
+      const normalized: TagConstraint =
+        constraint.allowedValues != null ? { allowedValues: [...constraint.allowedValues] } : {};
+      setOwnProperty(normalizedTags, key, normalized);
     }
     return canonicalizeJson({
       kind: "require_tags_on_create",
@@ -221,6 +247,48 @@ export const controls = Object.freeze({
       allowedDomains: [...(options.allowedDomains ?? [])],
       services: [...(options.services ?? [])],
       requireSecureTransport: options.requireSecureTransport ?? true,
+    });
+  },
+
+  /**
+   * Prevent cryptographic key destruction, disabling, or deletion-protection bypass
+   * (optionally also key-policy rewrites on AWS).
+   */
+  protectKmsKeys(options: ProtectKmsKeysOptions = {}): ProtectKmsKeysIntent {
+    return canonicalizeJson({
+      kind: "protect_kms_keys",
+      protectKeyPolicy: options.protectKeyPolicy ?? false,
+    });
+  },
+
+  /**
+   * Require IMDSv2 token-authenticated instance metadata (prevents SSRF credential theft),
+   * optionally capping the PUT response hop limit.
+   */
+  requireImdsv2(options: RequireImdsv2Options = {}): RequireImdsv2Intent {
+    const intent: RequireImdsv2Intent = { kind: "require_imdsv2" };
+    if (options.maxHopLimit != null) {
+      const hops = options.maxHopLimit;
+      if (!Number.isInteger(hops) || hops < 0 || hops > MAX_UINT32) {
+        throw new RangeError(
+          `controls.requireImdsv2: maxHopLimit must be a non-negative integer, got ${String(hops)}`,
+        );
+      }
+      intent.maxHopLimit = hops;
+    }
+    return canonicalizeJson(intent);
+  },
+
+  /**
+   * Harden compute runtime defaults: block default VPCs, public snapshots/disk export,
+   * and require Shielded VMs. Every safeguard defaults to on.
+   */
+  hardenComputeRuntime(options: HardenComputeRuntimeOptions = {}): HardenComputeRuntimeIntent {
+    return canonicalizeJson({
+      kind: "harden_compute_runtime",
+      blockDefaultVpc: options.blockDefaultVpc ?? true,
+      blockPublicSnapshots: options.blockPublicSnapshots ?? true,
+      requireShieldedVm: options.requireShieldedVm ?? true,
     });
   },
 });
