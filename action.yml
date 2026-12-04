@@ -1,0 +1,120 @@
+name: "Poly Policy Check & Diff"
+description: >-
+  Compile a Poly PolicySpec, run `poly check` (waiver expiry, AWS SCP byte budgets), optionally
+  `poly diff` against a base bundle with simulated ALLOW/DENY behavior flips, and post one
+  sticky PR comment with the report.
+author: "shart-cloud"
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  spec:
+    description: "Path to the `.ts` or `.json` PolicySpec (relative to the workspace)."
+    required: true
+  version:
+    description: "Poly release tag to download, e.g. `v0.4.0`, or `latest`. Ignored when the POLY_BIN env var points at an installed binary."
+    required: false
+    default: "latest"
+  base-bundle:
+    description: "Optional baseline `policy-bundle.v1.json` to `poly diff` the compiled bundle against."
+    required: false
+    default: ""
+  conformance-suite:
+    description: "Optional ConformanceSuite file or directory; simulated against both bundles to detect ALLOW<->DENY flips."
+    required: false
+    default: ""
+  schemas:
+    description: "Optional custom `schema-pack.v1.json` (default: the SchemaPack embedded in poly)."
+    required: false
+    default: ""
+  lock:
+    description: "Optional `policy.lock.json` to honour. It is copied into `out`; the original is never modified."
+    required: false
+    default: ""
+  now:
+    description: "Optional RFC 3339 UTC clock, e.g. `2026-01-01T00:00:00Z` (default: current UTC time)."
+    required: false
+    default: ""
+  emit:
+    description: "IaC emitter: `none` (bundle only), `tf`, or `all`. The policy bundle is always written."
+    required: false
+    default: "tf"
+  out:
+    description: "Output directory for the bundle, coverage, lockfile, emitted IaC, and the Markdown report."
+    required: false
+    default: ".poly-out"
+  balance:
+    description: "Spread AWS SCP/RCP statements evenly across slots (`--balance`)."
+    required: false
+    default: "false"
+  strict:
+    description: "Fail on `poly check` warnings as well as errors (`--strict`)."
+    required: false
+    default: "false"
+  fail-on-regression:
+    description: "Fail when `poly diff --suite` finds a DENY -> ALLOW behavioral regression. Requires `conformance-suite`."
+    required: false
+    default: "false"
+  warn-expiring-days:
+    description: "Warn on waivers expiring within this many days (W_WAIVER_EXPIRING_SOON)."
+    required: false
+    default: "30"
+  warn-budget-pct:
+    description: "Warn on AWS SCPs/RCPs at or above this byte utilization percentage (W_SCP_BUDGET_HIGH)."
+    required: false
+    default: "85"
+  comment:
+    description: "Create or update one sticky PR comment (`<!-- poly-policy-diff -->`) on pull_request events."
+    required: false
+    default: "true"
+  github-token:
+    description: "Token used for the PR comment; needs `pull-requests: write`."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  bundle-path:
+    description: "Path to the compiled `policy-bundle.v1.json` (empty if compile failed)."
+    value: ${{ steps.poly.outputs.bundle-path }}
+  coverage-path:
+    description: "Path to `coverage.json` (written even when compile fails)."
+    value: ${{ steps.poly.outputs.coverage-path }}
+  check-status:
+    description: "`pass`, `warn`, or `fail`."
+    value: ${{ steps.poly.outputs.check-status }}
+  has-changes:
+    description: "`true` when `poly diff` found semantic changes vs `base-bundle`, else `false`."
+    value: ${{ steps.poly.outputs.has-changes }}
+  regressions:
+    description: "Number of DENY -> ALLOW behavioral regressions found by `poly diff --suite` (0 when not run)."
+    value: ${{ steps.poly.outputs.regressions }}
+  comment-path:
+    description: "Path to the generated Markdown report (`<out>/poly-summary.md`)."
+    value: ${{ steps.poly.outputs.comment-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: poly
+      shell: bash
+      # Every input crosses into the shell as data through env:, never as interpolated source.
+      env:
+        POLY_ACTION_PATH: ${{ github.action_path }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BASE_BUNDLE: ${{ inputs.base-bundle }}
+        INPUT_CONFORMANCE_SUITE: ${{ inputs.conformance-suite }}
+        INPUT_SCHEMAS: ${{ inputs.schemas }}
+        INPUT_LOCK: ${{ inputs.lock }}
+        INPUT_NOW: ${{ inputs.now }}
+        INPUT_EMIT: ${{ inputs.emit }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_BALANCE: ${{ inputs.balance }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        INPUT_WARN_EXPIRING_DAYS: ${{ inputs.warn-expiring-days }}
+        INPUT_WARN_BUDGET_PCT: ${{ inputs.warn-budget-pct }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash "$POLY_ACTION_PATH/scripts/action-run.sh"

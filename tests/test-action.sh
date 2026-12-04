@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# Offline tests for the composite GitHub Action (action.yml + scripts/action-run.sh).
+#
+# Uses the locally built poly (POLY_BIN), temp GITHUB_OUTPUT / GITHUB_STEP_SUMMARY files, a
+# file:// fake release for the checksum-verified download path, and stub `gh` / `curl` binaries
+# for the sticky PR comment. No network access.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+SCRIPT="$ROOT/scripts/action-run.sh"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/poly-test-action.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+pass() {
+  PASS=$((PASS + 1))
+  printf '  ok   %s\n' "$1"
+}
+fail() {
+  FAIL=$((FAIL + 1))
+  printf '  FAIL %s\n' "$1"
+}
+check() { # <description> <command...>
+  local desc="$1"
+  shift
+  if "$@"; then pass "$desc"; else fail "$desc"; fi
+}
+
+# --- static checks ---------------------------------------------------------------------------
+
+echo "== static checks"
+check "bash -n scripts/action-run.sh" bash -n "$SCRIPT"
+check "action-run.sh is executable" test -x "$SCRIPT"
+
+validate_action_yml() {
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' 2>/dev/null; then
+    python3 -I - "$ROOT/action.yml" <<'PY'
+import re, sys, yaml
+doc = yaml.safe_load(open(sys.argv[1]))
+assert doc["name"] == "Poly Policy Check & Diff", doc["name"]
+assert doc["description"].strip()
+inputs = doc["inputs"]
+expected = {
+    "spec": None, "version": "latest", "base-bundle": "", "conformance-suite": "", "schemas": "",
+    "lock": "", "now": "", "emit": "tf", "out": ".poly-out", "balance": "false",
+    "strict": "false", "fail-on-regression": "false", "warn-expiring-days": "30",
+    "warn-budget-pct": "85", "comment": "true", "github-token": "${{ github.token }}",
+}
+assert set(inputs) == set(expected), sorted(set(inputs) ^ set(expected))
+assert inputs["spec"]["required"] is True
+for name, default in expected.items():
+    if default is not None:
+        assert inputs[name].get("default") == default, (name, inputs[name].get("default"))
+outputs = doc["outputs"]
+want = {"bundle-path", "coverage-path", "check-status", "has-changes", "regressions", "comment-path"}
+assert set(outputs) == want, sorted(set(outputs) ^ want)
+runs = doc["runs"]
+assert runs["using"] == "composite"
+step_ids = {s.get("id") for s in runs["steps"]}
+for name, out in outputs.items():
+    m = re.fullmatch(r"\$\{\{ steps\.([a-z]+)\.outputs\.([a-z-]+) \}\}", out["value"])
+    assert m and m.group(1) in step_ids and m.group(2) == name, out["value"]
+for step in runs["steps"]:
+    run = step.get("run", "")
+    # Hardening: no expression may be interpolated into shell source.
+    assert "${{" not in run, f"expression interpolated into run: {run!r}"
+    assert "scripts/action-run.sh" in run
+    env = step["env"]
+    for name in inputs:
+        var = "INPUT_" + name.upper().replace("-", "_")
+        assert env.get(var) == "${{ inputs.%s }}" % name, (var, env.get(var))
+print("action.yml OK")
+PY
+  elif command -v bun >/dev/null 2>&1; then
+    bun -e '
+      const text = await Bun.file(process.argv[1]).text();
+      for (const k of ["name: \"Poly Policy Check & Diff\"", "using: \"composite\"", "scripts/action-run.sh"])
+        if (!text.includes(k)) throw new Error("missing " + k);
+      for (const line of text.split("\n"))
+        if (/^\s*run:/.test(line) && line.includes("${{")) throw new Error("interpolated run: " + line);
+      console.log("action.yml OK (bun text check)");
+    ' "$ROOT/action.yml"
+  else
+    echo "  (no python3+yaml or bun; skipping YAML validation)"
+  fi
+}
+check "action.yml structure + env-only input hardening" validate_action_yml
+
+# --- build poly ------------------------------------------------------------------------------
+
+echo "== cargo build -p poly-cli --bin poly"
+cargo build -q -p poly-cli --bin poly
+POLY="$ROOT/target/debug/poly"
+test -x "$POLY"
+
+# --- harness ---------------------------------------------------------------------------------
+
+# run_action <name> [VAR=value...]: runs the script in a clean environment (no GITHUB_* leakage
+# from a real CI job) and sets RC, LOG, GHO (GITHUB_OUTPUT), GHS (GITHUB_STEP_SUMMARY), OUT.
+run_action() {
+  local name="$1"
+  shift
+  local dir="$WORK/$name"
+  mkdir -p "$dir"
+  OUT="$dir/out"
+  GHO="$dir/github_output"
+  GHS="$dir/step_summary"
+  LOG="$dir/log"
+  : >"$GHO"
+  : >"$GHS"
+  RC=0
+  env -i PATH="${TEST_PATH:-$PATH}" HOME="$HOME" TMPDIR="$dir" \
+    GITHUB_OUTPUT="$GHO" GITHUB_STEP_SUMMARY="$GHS" INPUT_OUT="$OUT" \
+    "$@" bash "$SCRIPT" >"$LOG" 2>&1 || RC=$?
+}
+
+# output <name>: value of a heredoc-style GITHUB_OUTPUT entry.
+output() {
+  awk -v key="$1" '
+    !inside && index($0, key "<<") == 1 { delim = substr($0, length(key) + 3); inside = 1; next }
+    inside && $0 == delim { exit }
+    inside { print }
+  ' "$GHO"
+}
+
+expect_rc() { # <0|nonzero>
+  if [ "$1" = "0" ]; then [ "$RC" -eq 0 ]; else [ "$RC" -ne 0 ]; fi
+}
+expect_output() { [ "$(output "$1")" = "$2" ]; }
+file_has() { grep -qF -- "$2" "$1"; }
+show_log_on_fail() { if [ "$FAIL" -gt "$1" ]; then sed 's/^/      | /' "$LOG" | tail -40; fi; }
+
+G01="tests/golden/01-restrict-regions/spec.json"
+G02="tests/golden/02-block-public-storage/spec.json"
+FINOS="tests/v02-controls/spec-finos-ccc-baseline.json"
+NOW_PIN="2026-06-01T00:00:00Z"
+
+# Baseline bundle for the diff scenarios: Golden 01 compiled outside the action.
+"$POLY" compile "$G01" --out "$WORK/base01" --emit bundle --now "$NOW_PIN" >/dev/null 2>&1
+BASE01="$WORK/base01/policy-bundle.v1.json"
+test -f "$BASE01"
+
+# --- 1. clean compile + check ----------------------------------------------------------------
+
+echo "== 1. Golden 01: clean compile + check"
+f0=$FAIL
+run_action s1 POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+check "exits 0" expect_rc 0
+check "bundle-path output" expect_output bundle-path "$OUT/policy-bundle.v1.json"
+check "bundle written" test -f "$OUT/policy-bundle.v1.json"
+check "coverage-path output" expect_output coverage-path "$OUT/coverage.json"
+check "check-status=pass" expect_output check-status pass
+check "has-changes=false (no base bundle)" expect_output has-changes false
+check "regressions=0" expect_output regressions 0
+check "comment-path output" expect_output comment-path "$OUT/poly-summary.md"
+check "summary starts with sticky marker" test "$(head -n 1 "$OUT/poly-summary.md")" = "<!-- poly-policy-diff -->"
+check "summary headline passed" file_has "$OUT/poly-summary.md" "✅ Passed"
+check "summary includes poly --version" file_has "$OUT/poly-summary.md" "poly 0.4.0"
+check "summary includes poly check" file_has "$OUT/poly-summary.md" "## poly check"
+check "summary includes collapsible coverage" file_has "$OUT/poly-summary.md" "<summary><b>Coverage</b>"
+check "emit=tf writes Terraform roots" test -f "$OUT/tf/aws/main.tf.json"
+check "GITHUB_STEP_SUMMARY appended" file_has "$GHS" "<!-- poly-policy-diff -->"
+check "non-PR run skips the comment" file_has "$LOG" "skipping PR comment"
+show_log_on_fail "$f0"
+
+# --- 2. FINOS CCC strict, unbalanced -> budget warnings fail --------------------------------
+
+echo "== 2. FINOS CCC: strict without balance fails on SCP budget warnings"
+f0=$FAIL
+run_action s2 POLY_BIN="$POLY" INPUT_SPEC="$FINOS" INPUT_NOW="$NOW_PIN" INPUT_STRICT=true INPUT_BALANCE=false
+check "exits non-zero" expect_rc nonzero
+check "poly-summary.md still written" test -s "$OUT/poly-summary.md"
+check "check-status=fail" expect_output check-status fail
+check "summary headline failed" file_has "$OUT/poly-summary.md" "❌ Failed"
+check "summary reports W_SCP_BUDGET_HIGH" file_has "$OUT/poly-summary.md" "W_SCP_BUDGET_HIGH"
+check "bundle still compiled" test -f "$OUT/policy-bundle.v1.json"
+show_log_on_fail "$f0"
+
+# --- 3. FINOS CCC strict + balance -> passes -------------------------------------------------
+
+echo "== 3. FINOS CCC: strict + balance passes"
+f0=$FAIL
+run_action s3 POLY_BIN="$POLY" INPUT_SPEC="$FINOS" INPUT_NOW="$NOW_PIN" INPUT_STRICT=true INPUT_BALANCE=true
+check "exits 0" expect_rc 0
+check "check-status=pass" expect_output check-status pass
+check "summary notes --balance" file_has "$OUT/poly-summary.md" "--balance"
+show_log_on_fail "$f0"
+
+# --- 4. diff with behavioral suite -----------------------------------------------------------
+
+echo "== 4. Diff: Golden 01 bundle -> Golden 02 with block_public_storage suite"
+f0=$FAIL
+run_action s4 POLY_BIN="$POLY" INPUT_SPEC="$G02" INPUT_NOW="$NOW_PIN" \
+  INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE=conformance/block_public_storage.json
+check "exits 0 (warnings are not fatal without strict)" expect_rc 0
+check "has-changes=true" expect_output has-changes true
+check "regressions=0" expect_output regressions 0
+check "summary renders ## Poly policy diff" file_has "$OUT/poly-summary.md" "## Poly policy diff"
+check "summary renders behavior flips" file_has "$OUT/poly-summary.md" "block_public_storage"
+check "diff.json written" test -s "$OUT/diff.json"
+show_log_on_fail "$f0"
+
+# --- 5. regression gate ----------------------------------------------------------------------
+
+echo "== 5. Regression gate: removing a deny policy vs restrict_regions suite"
+f0=$FAIL
+jq 'del(.policies[] | select(.id == "restrict-regions-global"))' "$G01" >"$WORK/no-global.json"
+run_action s5 POLY_BIN="$POLY" INPUT_SPEC="$WORK/no-global.json" INPUT_NOW="$NOW_PIN" \
+  INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE=conformance/restrict_regions.json \
+  INPUT_FAIL_ON_REGRESSION=true
+check "exits non-zero" expect_rc nonzero
+check "regressions > 0" test "$(output regressions)" -gt 0
+check "has-changes=true" expect_output has-changes true
+check "check itself still passes" expect_output check-status pass
+check "summary flags the regression" file_has "$OUT/poly-summary.md" "regression"
+check "log explains the gate" file_has "$LOG" "fail-on-regression is set"
+show_log_on_fail "$f0"
+
+echo "== 5b. Same regression without the gate is reported but not fatal"
+f0=$FAIL
+run_action s5b POLY_BIN="$POLY" INPUT_SPEC="$WORK/no-global.json" INPUT_NOW="$NOW_PIN" \
+  INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE=conformance/restrict_regions.json
+check "exits 0" expect_rc 0
+check "regressions > 0" test "$(output regressions)" -gt 0
+check "headline warns" file_has "$OUT/poly-summary.md" "⚠️ Warnings"
+show_log_on_fail "$f0"
+
+# --- 6. input validation ---------------------------------------------------------------------
+
+echo "== 6. Input validation"
+f0=$FAIL
+run_action s6a POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$BASE01" INPUT_FAIL_ON_REGRESSION=true
+check "fail-on-regression without suite exits non-zero" expect_rc nonzero
+check "  ...with an actionable message" file_has "$LOG" "needs conformance-suite"
+check "  ...before running poly" test ! -e "$OUT/policy-bundle.v1.json"
+run_action s6b POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_EMIT=pulumi
+check "unknown emit rejected" expect_rc nonzero
+run_action s6c POLY_BIN="$POLY" INPUT_SPEC="does/not/exist.json"
+check "missing spec rejected" expect_rc nonzero
+run_action s6d POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_WARN_BUDGET_PCT=150
+check "warn-budget-pct > 100 rejected" expect_rc nonzero
+run_action s6e POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_VERSION='v1.0.0; rm -rf /'
+check "malformed version rejected" expect_rc nonzero
+run_action s6f POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN" INPUT_EMIT=none \
+  INPUT_BASE_BUNDLE="$WORK/missing.json"
+check "missing base-bundle skips diff without failing" expect_rc 0
+check "  ...and says so in the report" file_has "$OUT/poly-summary.md" "not found"
+check "emit=none still writes the bundle" test -f "$OUT/policy-bundle.v1.json"
+check "emit=none writes no Terraform" test ! -e "$OUT/tf"
+show_log_on_fail "$f0"
+
+# --- 7. checksum-verified release download (file:// fake release) ----------------------------
+
+echo "== 7. Release download with SHA-256 verification"
+f0=$FAIL
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64 | Linux/amd64) ASSET=poly-linux-x86_64 ;;
+  Darwin/arm64 | Darwin/aarch64) ASSET=poly-darwin-aarch64 ;;
+  *) ASSET="" ;;
+esac
+if [ -z "$ASSET" ]; then
+  echo "  (no release asset for this platform; skipping)"
+else
+  sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+  REL="$WORK/release"
+  mkdir -p "$REL/stage/$ASSET" "$REL/download/v9.9.9" "$REL/bad/download/v9.9.9"
+  cp "$POLY" "$REL/stage/$ASSET/poly"
+  tar -C "$REL/stage" -czf "$REL/download/v9.9.9/$ASSET.tar.gz" "$ASSET"
+  (cd "$REL/download/v9.9.9" && sha256 "$ASSET.tar.gz" >SHA256SUMS.txt)
+  run_action s7a INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN" INPUT_VERSION=v9.9.9 \
+    POLY_RELEASE_BASE_URL="file://$REL"
+  check "verified download compiles" expect_rc 0
+  check "  ...and checks" expect_output check-status pass
+
+  cp "$REL/download/v9.9.9/$ASSET.tar.gz" "$REL/bad/download/v9.9.9/"
+  printf '%064d  %s\n' 0 "$ASSET.tar.gz" >"$REL/bad/download/v9.9.9/SHA256SUMS.txt"
+  run_action s7b INPUT_SPEC="$G01" INPUT_VERSION=9.9.9 POLY_RELEASE_BASE_URL="file://$REL/bad"
+  check "checksum mismatch fails closed" expect_rc nonzero
+  check "  ...with a checksum error" file_has "$LOG" "checksum mismatch"
+  check "  ...without running poly" test ! -e "$OUT/policy-bundle.v1.json"
+
+  printf '%s  %s\n' "$(printf '%064d' 1)" "other.tar.gz" >"$REL/bad/download/v9.9.9/SHA256SUMS.txt"
+  run_action s7c INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="file://$REL/bad"
+  check "missing SHA256SUMS entry fails closed" expect_rc nonzero
+
+  run_action s7d INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="http://example.invalid"
+  check "non-https release URL rejected" expect_rc nonzero
+fi
+show_log_on_fail "$f0"
+
+# --- 8. sticky PR comment (stub gh / curl) ----------------------------------------------------
+
+echo "== 8. Sticky PR comment upsert"
+f0=$FAIL
+STUBS="$WORK/stubs"
+mkdir -p "$STUBS"
+# Stub `gh`: /user is forbidden (installation token), comment listing comes from $STUB_COMMENTS,
+# writes are logged with their payload.
+cat >"$STUBS/gh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'gh %s\n' "$*" >>"$STUB_LOG"
+[ -n "${GH_TOKEN:-}" ] || { echo "no GH_TOKEN" >&2; exit 4; }
+method=GET input="" path=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api | --paginate) ;;
+    --method) method="$2"; shift ;;
+    -H) shift ;;
+    --input) input="$2"; shift ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+case "$method $path" in
+  "GET user") echo '{"message":"Resource not accessible by integration"}'; exit 1 ;;
+  GET\ repos/*/comments*) cat "$STUB_COMMENTS" ;;
+  PATCH* | POST*) printf '%s %s\n' "$method" "$path" >>"$STUB_LOG"; cp "$input" "$STUB_PAYLOAD"; echo '{"id":1}' ;;
+  *) echo "unexpected $method $path" >&2; exit 1 ;;
+esac
+SH
+# Stub `curl` for the REST fallback: same contract, HTTP status via -w.
+cat >"$STUBS/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'curl %s\n' "$*" >>"$STUB_LOG"
+method=GET out=/dev/stdout data="" url="" hdr=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) method="$2"; shift ;;
+    -o) out="$2"; shift ;;
+    -w | --proto | --retry | --retry-delay) shift ;;
+    -H) hdr="$2"; shift ;;
+    --data-binary) data="${2#@}"; shift ;;
+    -*) ;;
+    *) url="$1" ;;
+  esac
+  shift
+done
+grep -q '^Authorization: Bearer test-token$' "${hdr#@}" || { echo 401; exit 0; }
+case "$method $url" in
+  "GET https://api.example.test/user") echo '{"login":"poly-bot"}' >"$out"; echo 200 ;;
+  GET\ *comments*) cat "$STUB_COMMENTS" >"$out"; echo 200 ;;
+  PATCH* | POST*) printf '%s %s\n' "$method" "$url" >>"$STUB_LOG"; cp "$data" "$STUB_PAYLOAD"; echo '{}' >"$out"; echo 201 ;;
+  *) echo 404 ;;
+esac
+SH
+chmod +x "$STUBS/gh" "$STUBS/curl"
+
+printf '{"pull_request":{"number":7}}\n' >"$WORK/event.json"
+STUB_LOG="$WORK/stub.log"
+STUB_PAYLOAD="$WORK/payload.json"
+PR_ENV=(POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+  GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event.json"
+  GITHUB_REPOSITORY=acme/policies INPUT_GITHUB_TOKEN=test-token
+  STUB_LOG="$STUB_LOG" STUB_PAYLOAD="$STUB_PAYLOAD")
+
+# Existing marker comments: one by a human (must never be edited), one by the Actions bot.
+cat >"$WORK/comments-existing.json" <<'JSON'
+[{"id":11,"user":{"login":"mallory","type":"User"},"body":"<!-- poly-policy-diff -->\nfake"},
+ {"id":12,"user":{"login":"github-actions[bot]","type":"Bot"},"body":"unrelated"},
+ {"id":42,"user":{"login":"github-actions[bot]","type":"Bot"},"body":"<!-- poly-policy-diff -->\nold"}]
+JSON
+printf '[]\n' >"$WORK/comments-none.json"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8a "${PR_ENV[@]}" POLY_ACTION_HTTP=gh STUB_COMMENTS="$WORK/comments-existing.json"
+check "gh: exits 0" expect_rc 0
+check "gh: patches the bot's sticky comment" file_has "$STUB_LOG" "PATCH repos/acme/policies/issues/comments/42"
+check "gh: never touches the human's marker comment" bash -c '! grep -q "comments/11" "$1"' _ "$STUB_LOG"
+payload_has_marker() { jq -e '.body | startswith("<!-- poly-policy-diff -->")' "$STUB_PAYLOAD" >/dev/null; }
+check "gh: payload carries the marker" payload_has_marker
+check "gh: token never on argv" bash -c '! grep -q test-token "$1"' _ "$STUB_LOG"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8b "${PR_ENV[@]}" POLY_ACTION_HTTP=gh STUB_COMMENTS="$WORK/comments-none.json"
+check "gh: creates a comment when none exists" file_has "$STUB_LOG" "POST repos/acme/policies/issues/7/comments"
+
+: >"$STUB_LOG"
+cat >"$WORK/comments-pat.json" <<'JSON'
+[{"id":99,"user":{"login":"poly-bot","type":"User"},"body":"<!-- poly-policy-diff -->\nold"}]
+JSON
+TEST_PATH="$STUBS:$PATH" run_action s8c "${PR_ENV[@]}" POLY_ACTION_HTTP=curl \
+  GITHUB_API_URL=https://api.example.test STUB_COMMENTS="$WORK/comments-pat.json"
+check "curl: exits 0" expect_rc 0
+check "curl: patches the token owner's comment" file_has "$STUB_LOG" "PATCH https://api.example.test/repos/acme/policies/issues/comments/99"
+check "curl: token never on argv" bash -c '! grep -q test-token "$1"' _ "$STUB_LOG"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8d "${PR_ENV[@]}" POLY_ACTION_HTTP=curl \
+  INPUT_GITHUB_TOKEN=wrong-token GITHUB_API_URL=https://api.example.test STUB_COMMENTS="$WORK/comments-none.json"
+check "curl: rejected token warns but does not fail" expect_rc 0
+check "  ...with a clear warning" file_has "$LOG" "skipping sticky comment"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8e "${PR_ENV[@]}" GITHUB_EVENT_NAME=push POLY_ACTION_HTTP=gh \
+  STUB_COMMENTS="$WORK/comments-none.json"
+check "push event: no API calls" test ! -s "$STUB_LOG"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8f "${PR_ENV[@]}" INPUT_COMMENT=false POLY_ACTION_HTTP=gh \
+  STUB_COMMENTS="$WORK/comments-none.json"
+check "comment=false: no API calls" test ! -s "$STUB_LOG"
+show_log_on_fail "$f0"
+
+# --- result ----------------------------------------------------------------------------------
+
+echo
+echo "test-action: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
