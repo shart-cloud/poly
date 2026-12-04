@@ -9,7 +9,10 @@
 pub mod capability;
 pub mod check;
 pub mod diff;
+pub mod drift;
 pub mod import;
+pub mod import_azure;
+pub mod import_gcp;
 pub mod lowering;
 pub mod packing;
 pub mod regions;
