@@ -24,7 +24,10 @@ export interface PciDssBaseOptions<S extends string> {
   readonly clouds?: readonly Cloud[] | undefined;
   /** Accountable owner recorded on every policy (default `"platform-security"`). */
   readonly owner?: string | undefined;
-  /** IMDSv2 PUT response hop limit (default `1`; `null` emits no hop limit). */
+  /**
+   * IMDSv2 PUT response hop limit (default `2`, AWS's recommendation so containers/EKS pods on EC2
+   * keep working; pass `1` for strict non-container hosts; `null` emits no hop limit).
+   */
   readonly maxImdsHopLimit?: number | null | undefined;
 }
 
@@ -48,7 +51,7 @@ export function pciDssBaseline<S extends string>(options: PciDssOptions<S>): Pol
     throw new Error("pciDssBaseline: `regions` must name at least one approved CDE region");
   }
   const clouds = normalizeClouds("pciDssBaseline", options.clouds);
-  const maxHopLimit = options.maxImdsHopLimit === undefined ? 1 : options.maxImdsHopLimit;
+  const maxHopLimit = options.maxImdsHopLimit === undefined ? 2 : options.maxImdsHopLimit;
   const common = {
     owner: options.owner ?? "platform-security",
     pack: PCI_DSS_PACK_ID,

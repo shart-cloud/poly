@@ -575,6 +575,10 @@ mod tests {
         assert!(eval_op("StringNotEqualsIfExists", json!("o-1"), None));
         assert!(eval_op("Null", json!("true"), None));
         assert!(!eval_op("Null", json!("true"), Some(json!("x"))));
+        assert!(eval_op("Null", json!("false"), Some(json!("x"))));
+        assert!(!eval_op("Null", json!("false"), None));
+        assert!(eval_op("Null", json!(false), Some(json!(3))));
+        assert!(eval_op("Null", json!(true), None));
         assert!(!eval_op("ForAnyValue:StringEquals", json!("a"), None));
         assert!(eval_op("ForAllValues:StringEquals", json!("a"), None));
     }

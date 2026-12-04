@@ -284,9 +284,15 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
             ),
         ),
 
-        (ControlIntent::ProtectKmsKeys { .. }, Cloud::Aws | Cloud::Azure | Cloud::Gcp) => {
+        (ControlIntent::ProtectKmsKeys { .. }, Cloud::Aws | Cloud::Azure) => {
             (Fidelity::PreventiveFull, None)
         }
+        (ControlIntent::ProtectKmsKeys { .. }, Cloud::Gcp) => (
+            Fidelity::PreventivePartial,
+            Some(
+                "GCP `constraints/cloudkms.disableBeforeDestroy` enforces a disable-before-destroy two-step workflow on Cloud KMS key versions, but does not block disabling keys directly.",
+            ),
+        ),
 
         (ControlIntent::RequireImdsv2 { .. }, Cloud::Aws) => (Fidelity::PreventiveFull, None),
         (ControlIntent::RequireImdsv2 { .. }, Cloud::Azure) => (
@@ -321,11 +327,16 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
                 (
                     Fidelity::PreventivePartial,
                     Some(
-                        "AWS SCP denies default VPC creation, disabling EBS encryption-by-default, and disabling snapshot block-public-access; Shielded VM boot integrity is GCP-specific.",
+                        "AWS SCP blocks recreating default VPCs and disabling account-level EBS encryption-by-default / snapshot block-public-access, but does not remediate pre-existing default VPCs or enable defaults that were never turned on; Shielded VM boot integrity is GCP-specific.",
                     ),
                 )
             } else {
-                (Fidelity::PreventiveFull, None)
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "AWS SCP blocks recreating default VPCs and disabling account-level EBS encryption-by-default / snapshot block-public-access, but does not remediate pre-existing default VPCs or enable defaults that were never turned on.",
+                    ),
+                )
             }
         }
         (
@@ -344,12 +355,17 @@ pub fn intent_fidelity(intent: &ControlIntent, cloud: Cloud) -> (Fidelity, Optio
                     ),
                 )
             } else if !*block_default_vpc && !*require_shielded_vm {
-                (Fidelity::PreventiveFull, None)
+                (
+                    Fidelity::PreventivePartial,
+                    Some(
+                        "Azure built-in denies public network access/export on `Microsoft.Compute/disks`, not standalone snapshots.",
+                    ),
+                )
             } else {
                 (
                     Fidelity::PreventivePartial,
                     Some(
-                        "Azure Policy denies managed disks with public network access/export enabled; default VPC blocking and GCP Shielded VM enforcement are not covered.",
+                        "Azure built-in denies public network access/export on `Microsoft.Compute/disks`, not standalone snapshots; default VPC blocking and GCP Shielded VM enforcement are not covered.",
                     ),
                 )
             }

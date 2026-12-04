@@ -16,7 +16,12 @@
 #   POLY_ACTION_HTTP        PR comment transport: auto (default; gh if installed, else curl), gh, curl.
 #   GITHUB_*                Standard Actions runtime variables (OUTPUT, STEP_SUMMARY, EVENT_*, ...).
 #
-# Exit status: 0 on success; 1 if inputs are invalid, the binary cannot be verified, compile fails,
+# poly itself always runs with GITHUB_TOKEN / INPUT_GITHUB_TOKEN / GH_TOKEN (and other runner
+# credentials) removed from its environment, because `.ts` specs are executed by Bun.
+#
+# Exit status: 0 on success; 1 if inputs are invalid (including fail-on-regression without an
+# existing base-bundle, unless allow-missing-base), `out`/`lock` involve a symlink, the binary
+# cannot be verified, compile fails,
 # `poly check` fails (errors, or warnings under strict), `poly diff` errors, or the regression gate
 # trips. The report, outputs, and PR comment are always written before a policy failure exits.
 set -euo pipefail
@@ -123,6 +128,7 @@ done
 BALANCE="$(bool_input balance "${INPUT_BALANCE:-false}")"
 STRICT="$(bool_input strict "${INPUT_STRICT:-false}")"
 FAIL_ON_REGRESSION="$(bool_input fail-on-regression "${INPUT_FAIL_ON_REGRESSION:-false}")"
+ALLOW_MISSING_BASE="$(bool_input allow-missing-base "${INPUT_ALLOW_MISSING_BASE:-false}")"
 COMMENT="$(bool_input comment "${INPUT_COMMENT:-true}")"
 WARN_EXPIRING_DAYS="$(uint_input warn-expiring-days "${INPUT_WARN_EXPIRING_DAYS:-30}")"
 WARN_BUDGET_PCT="$(uint_input warn-budget-pct "${INPUT_WARN_BUDGET_PCT:-85}" 100)"
@@ -151,11 +157,25 @@ esac
 if [ "$FAIL_ON_REGRESSION" = "true" ] && [ -z "$SUITE" ]; then
   die "fail-on-regression: true needs conformance-suite: <file|dir>. Behavioral regressions are only detected by simulating a ConformanceSuite against both bundles (e.g. conformance-suite: conformance/)."
 fi
+# The regression gate fails closed: a PR must not be able to disable it by deleting, renaming,
+# or emptying the baseline. Skipping it needs an explicit opt-in (initial bootstrap only).
+if [ "$FAIL_ON_REGRESSION" = "true" ] && [ "$ALLOW_MISSING_BASE" != "true" ]; then
+  if [ -z "$BASE_BUNDLE" ]; then
+    die "fail-on-regression: true requires base-bundle: <policy-bundle.v1.json>, but base-bundle is empty. The regression gate fails closed so a pull request cannot bypass it by removing the baseline. Point base-bundle at a bundle compiled from the base branch, or set allow-missing-base: \"true\" only to bootstrap a repo that has no baseline yet."
+  fi
+  if [ ! -f "$BASE_BUNDLE" ]; then
+    die "fail-on-regression: true requires an existing base-bundle, but \`$BASE_BUNDLE\` was not found. The regression gate fails closed so a pull request cannot bypass it by deleting or renaming the baseline. Make sure the baseline step produced it, or set allow-missing-base: \"true\" only to bootstrap a repo that has no baseline yet."
+  fi
+fi
 if [ -n "$SUITE" ] && [ ! -e "$SUITE" ]; then
   die "conformance-suite \`$SUITE\` not found"
 fi
 if [ -n "$SCHEMAS" ] && [ ! -f "$SCHEMAS" ]; then die "schemas \`$SCHEMAS\` not found"; fi
-if [ -n "$LOCK" ] && [ ! -f "$LOCK" ]; then die "lock \`$LOCK\` not found"; fi
+if [ -n "$LOCK" ]; then
+  # Refuse a symlinked lockfile: it could point the copy at any file readable by the runner.
+  if [ -L "$LOCK" ]; then die "lock \`$LOCK\` is a symlink; refusing to follow it (pass the real file)"; fi
+  [ -f "$LOCK" ] || die "lock \`$LOCK\` not found"
+fi
 
 command -v jq >/dev/null 2>&1 || die "jq is required (preinstalled on GitHub-hosted runners)"
 
@@ -217,8 +237,12 @@ download_poly() {
     die "SHA-256 checksum mismatch for $asset.tar.gz; refusing to run an unverified binary"
   fi
 
-  # Only extract the expected member; reject absolute or parent-relative paths outright.
-  if tar -tzf "$dl/$asset.tar.gz" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+  # Only extract the expected member; reject absolute or parent-relative paths outright. The
+  # listing is captured first: `tar | grep -q` under pipefail would let grep's early exit SIGPIPE
+  # tar, turning a match into a pipeline failure and the check into a silent pass.
+  local listing
+  listing="$(tar -tzf "$dl/$asset.tar.gz")" || die "$asset.tar.gz is not a readable gzip tarball"
+  if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$listing"; then
     die "$asset.tar.gz contains unsafe paths; refusing to extract"
   fi
   tar -xzf "$dl/$asset.tar.gz" -C "$TMP_ROOT/bin" "$asset/poly" ||
@@ -226,6 +250,14 @@ download_poly() {
   POLY="$TMP_ROOT/bin/$asset/poly"
   [ -f "$POLY" ] && [ ! -L "$POLY" ] || die "extracted poly is not a regular file"
   chmod 0755 "$POLY"
+}
+
+# Run poly without any GitHub credential in its environment: `.ts` specs are evaluated by Bun as
+# code from the (possibly untrusted) PR, so they must never be able to read the comment token.
+# The token stays in the unexported shell variable TOKEN for the comment step only.
+run_poly() {
+  env -u GITHUB_TOKEN -u INPUT_GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN \
+    -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN "$POLY" "$@"
 }
 
 if [ -n "${POLY_BIN:-}" ]; then
@@ -237,12 +269,57 @@ else
   download_poly
 fi
 
-POLY_VERSION="$("$POLY" --version 2>/dev/null)" || die "\`$POLY --version\` failed"
+POLY_VERSION="$(run_poly --version 2>/dev/null)" || die "\`$POLY --version\` failed"
 log "$POLY_VERSION"
 
 # --- prepare the output directory ------------------------------------------------------------
 
+# A repository can commit symlinks. If `out` (or a directory on its path, or any file inside it)
+# were a symlink, the action would write the report, lockfile copy, or emitted IaC wherever that
+# link points. Refuse instead of following.
+#
+# Checks every component of OUT that lies inside the workspace (relative paths, or absolute paths
+# under $PWD); parents outside the workspace (e.g. /tmp -> /private/tmp) belong to the runner.
+assert_out_path_has_no_symlinks() {
+  local rel prefix part
+  case "$OUT" in
+    /*)
+      case "$OUT" in
+        "$PWD"/*) rel="${OUT#"$PWD"/}" prefix="$PWD" ;;
+        *) rel="" prefix="$OUT" ;;
+      esac
+      ;;
+    *) rel="$OUT" prefix="" ;;
+  esac
+  if [ -z "$rel" ]; then
+    if [ -L "$prefix" ]; then die "out \`$OUT\` is a symlink; refusing to write through it"; fi
+    return 0
+  fi
+  while [ -n "$rel" ]; do
+    part="${rel%%/*}"
+    case "$rel" in */*) rel="${rel#*/}" ;; *) rel="" ;; esac
+    [ -n "$part" ] || continue
+    if [ -z "$prefix" ]; then prefix="$part"; else prefix="$prefix/$part"; fi
+    if [ -L "$prefix" ]; then
+      die "out \`$OUT\` contains a symlink (\`$prefix\`); refusing to write through it"
+    fi
+  done
+}
+
+# Any symlink anywhere under OUT (stale or committed) is refused, not followed.
+assert_out_tree_has_no_symlinks() {
+  local links nl=$'\n'
+  links="$(find "$(safe_path "$OUT")" -type l -print 2>/dev/null)" ||
+    die "could not scan out \`$OUT\` for symlinks"
+  if [ -n "$links" ]; then
+    die "out \`$OUT\` contains symlinks (first: \`${links%%"$nl"*}\`); refusing to write through them. Remove them or use a fresh out directory."
+  fi
+}
+
+assert_out_path_has_no_symlinks
 mkdir -p "$OUT"
+[ -d "$OUT" ] && [ ! -L "$OUT" ] || die "out \`$OUT\` is not a directory"
+assert_out_tree_has_no_symlinks
 BUNDLE_PATH="$OUT/policy-bundle.v1.json"
 COVERAGE_PATH="$OUT/coverage.json"
 LOCK_PATH="$OUT/policy.lock.json"
@@ -252,9 +329,12 @@ rm -f "$BUNDLE_PATH" "$COVERAGE_PATH" "$SUMMARY_PATH" \
   "$OUT/compile.log" "$OUT/check.json" "$OUT/check.md" "$OUT/check.err" \
   "$OUT/diff.json" "$OUT/diff.md" "$OUT/diff.err" "$OUT/coverage.md"
 
-# Never mutate the caller's lockfile: honour it from a copy inside OUT.
+# Never mutate the caller's lockfile: honour it from a copy inside OUT (no symlinks either side).
 if [ -n "$LOCK" ]; then
-  if ! [ "$LOCK" -ef "$LOCK_PATH" ] 2>/dev/null; then cp "$LOCK" "$LOCK_PATH"; fi
+  if ! [ "$LOCK" -ef "$LOCK_PATH" ] 2>/dev/null; then
+    rm -f "$LOCK_PATH"
+    cp "$(safe_path "$LOCK")" "$LOCK_PATH"
+  fi
 fi
 
 # One clock for compile and check so both see identical waiver/budget state.
@@ -275,13 +355,13 @@ CHECK_ARGS=(check "$SPEC_ARG" "${COMMON_ARGS[@]}" ${LOCK_ARGS[@]+"${LOCK_ARGS[@]
 if [ "$STRICT" = "true" ]; then CHECK_ARGS+=(--strict); fi
 
 check_rc=0
-"$POLY" "${CHECK_ARGS[@]}" --format json >"$OUT/check.json" 2>"$OUT/check.err" || check_rc=$?
-"$POLY" "${CHECK_ARGS[@]}" --format markdown >"$OUT/check.md" 2>>"$OUT/check.err" || true
+run_poly "${CHECK_ARGS[@]}" --format json >"$OUT/check.json" 2>"$OUT/check.err" || check_rc=$?
+run_poly "${CHECK_ARGS[@]}" --format markdown >"$OUT/check.md" 2>>"$OUT/check.err" || true
 
 # --- compile ---------------------------------------------------------------------------------
 
 compile_rc=0
-"$POLY" compile "$SPEC_ARG" --out "$OUT_ARG" --emit "$EMIT_FLAG" \
+run_poly compile "$SPEC_ARG" --out "$OUT_ARG" --emit "$EMIT_FLAG" \
   "${COMMON_ARGS[@]}" ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} >"$OUT/compile.log" 2>&1 || compile_rc=$?
 print_untrusted "poly compile" "$OUT/compile.log"
 if [ "$compile_rc" -ne 0 ] || [ ! -f "$BUNDLE_PATH" ]; then
@@ -325,15 +405,19 @@ regression_gate_tripped=false
 if [ -n "$BASE_BUNDLE" ]; then
   if [ ! -f "$BASE_BUNDLE" ]; then
     DIFF_STATE=missing-base
-    warn "base-bundle \`$BASE_BUNDLE\` not found; skipping poly diff"
+    if [ "$FAIL_ON_REGRESSION" = "true" ]; then
+      warn "base-bundle \`$BASE_BUNDLE\` not found and allow-missing-base is set: skipping poly diff, the regression gate is INACTIVE"
+    else
+      warn "base-bundle \`$BASE_BUNDLE\` not found; skipping poly diff"
+    fi
   elif [ ! -f "$BUNDLE_PATH" ]; then
     DIFF_STATE=no-bundle
   else
     DIFF_ARGS=(diff "$(safe_path "$BASE_BUNDLE")" "$(safe_path "$BUNDLE_PATH")")
     if [ -n "$SUITE" ]; then DIFF_ARGS+=(--suite "$(safe_path "$SUITE")"); fi
-    "$POLY" "${DIFF_ARGS[@]}" --format json >"$OUT/diff.json" 2>"$OUT/diff.err" || diff_rc=$?
+    run_poly "${DIFF_ARGS[@]}" --format json >"$OUT/diff.json" 2>"$OUT/diff.err" || diff_rc=$?
     if [ "$diff_rc" -eq 0 ]; then
-      "$POLY" "${DIFF_ARGS[@]}" --format markdown >"$OUT/diff.md" 2>>"$OUT/diff.err" || diff_rc=$?
+      run_poly "${DIFF_ARGS[@]}" --format markdown >"$OUT/diff.md" 2>>"$OUT/diff.err" || diff_rc=$?
     fi
     if [ "$diff_rc" -eq 0 ] && jq -e 'has("hasChanges")' "$OUT/diff.json" >/dev/null 2>&1; then
       DIFF_STATE=ran
@@ -353,14 +437,14 @@ if [ -n "$BASE_BUNDLE" ]; then
     fi
   fi
 elif [ "$FAIL_ON_REGRESSION" = "true" ]; then
-  warn "fail-on-regression is set but base-bundle is empty: nothing to compare, the gate is inactive"
+  warn "fail-on-regression is set but base-bundle is empty and allow-missing-base is set: nothing to compare, the regression gate is INACTIVE"
 fi
 
 # --- coverage --------------------------------------------------------------------------------
 
 coverage_entries=0
 if [ -f "$COVERAGE_PATH" ]; then
-  "$POLY" coverage "$(safe_path "$COVERAGE_PATH")" --format markdown >"$OUT/coverage.md" 2>/dev/null ||
+  run_poly coverage "$(safe_path "$COVERAGE_PATH")" --format markdown >"$OUT/coverage.md" 2>/dev/null ||
     rm -f "$OUT/coverage.md"
   coverage_entries="$(jq 'if type == "array" then length elif (.entries? | type) == "array" then (.entries | length) else 0 end' "$COVERAGE_PATH" 2>/dev/null || printf 0)"
 fi
@@ -383,9 +467,32 @@ fi
 
 # --- report ----------------------------------------------------------------------------------
 
+# md_fence <file>: a `~` code fence longer than any `~` run in the file (minimum 4), so untrusted
+# text (compile/check/diff stderr can echo spec content) can never close the fence early.
+md_fence() {
+  local longest fence='~~~~'
+  longest="$(awk '{ while (match($0, /~+/)) { if (RLENGTH > m) m = RLENGTH; $0 = substr($0, RSTART + RLENGTH) } } END { print m + 0 }' "$1" 2>/dev/null || printf 0)"
+  case "$longest" in '' | *[!0-9]*) longest=0 ;; esac
+  while [ "${#fence}" -le "$longest" ]; do fence="$fence~"; done
+  printf '%s' "$fence"
+}
+
+# md_code_block <file>: the file's text inside a fenced `text` block.
+md_code_block() {
+  local fence
+  fence="$(md_fence "$1")"
+  printf '%stext\n' "$fence"
+  cat "$1"
+  printf '\n%s\n' "$fence"
+}
+
 md_code() { # inline code span that survives backticks in the value
   case "$1" in *'`'*) printf '`` %s ``' "$1" ;; *) printf '`%s`' "$1" ;; esac
 }
+
+# poly has run (and a `.ts` spec with it); re-check before this script writes the report.
+assert_out_path_has_no_symlinks
+assert_out_tree_has_no_symlinks
 
 {
   printf '%s\n' "$MARKER"
@@ -423,27 +530,27 @@ md_code() { # inline code span that survives backticks in the value
   printf '\n'
 
   if [ "$compile_rc" -ne 0 ] && [ -s "$OUT/compile.log" ]; then
-    printf '<details open>\n<summary><b>Compile diagnostics</b></summary>\n\n~~~~text\n'
-    cat "$OUT/compile.log"
-    printf '\n~~~~\n\n</details>\n\n'
+    printf '<details open>\n<summary><b>Compile diagnostics</b></summary>\n\n'
+    md_code_block "$OUT/compile.log"
+    printf '\n</details>\n\n'
   fi
 
   if [ -s "$OUT/check.md" ]; then
     cat "$OUT/check.md"
     printf '\n'
   elif [ -s "$OUT/check.err" ]; then
-    printf '### poly check\n\n~~~~text\n'
-    cat "$OUT/check.err"
-    printf '\n~~~~\n\n'
+    printf '### poly check\n\n'
+    md_code_block "$OUT/check.err"
+    printf '\n'
   fi
 
   if [ "$DIFF_STATE" = "ran" ] && [ -s "$OUT/diff.md" ]; then
     cat "$OUT/diff.md"
     printf '\n'
   elif [ "$DIFF_STATE" = "error" ] && [ -s "$OUT/diff.err" ]; then
-    printf '### poly diff\n\n~~~~text\n'
-    cat "$OUT/diff.err"
-    printf '\n~~~~\n\n'
+    printf '### poly diff\n\n'
+    md_code_block "$OUT/diff.err"
+    printf '\n'
   fi
 
   if [ -s "$OUT/coverage.md" ]; then
@@ -488,8 +595,11 @@ http_api() {
     GH_TOKEN="$TOKEN" GH_ENTERPRISE_TOKEN="$TOKEN" gh "${args[@]}" >"$API_BODY" 2>"$API_ERR"
   else
     local code
-    local args=(-sS --proto '=https' --tlsv1.2 --retry 2 -H "@$HDR_FILE" -X "$method"
+    local args=(-sS --proto '=https' --tlsv1.2 -H "@$HDR_FILE" -X "$method"
       -o "$API_BODY" -w '%{http_code}')
+    # Retry only idempotent requests: a POST that timed out after the server accepted it would
+    # otherwise create a duplicate comment.
+    if [ "$method" != "POST" ]; then args+=(--retry 2); fi
     if [ -n "$payload" ]; then args+=(--data-binary "@$payload"); fi
     code="$(curl "${args[@]}" "${API_URL%/}/${path#/}" 2>"$API_ERR")" || return 1
     case "$code" in 2??) return 0 ;; *)
@@ -529,10 +639,10 @@ upsert_comment() {
     warn "could not list PR #$PR_NUMBER comments ($(api_failure_detail)); skipping sticky comment"
     return 0
   fi
-  existing="$(jq -r --arg m "$MARKER" --arg login "$login" '
-      .[]? | select((.body // "") | startswith($m))
+  existing="$(jq -rn --arg m "$MARKER" --arg login "$login" '
+      first(inputs | .[]? | select((.body // "") | startswith($m))
       | select(if $login != "" then .user.login == $login else .user.type == "Bot" end)
-      | .id' "$comments" 2>/dev/null | head -n 1)"
+      | .id) // empty' "$comments" 2>/dev/null || true)"
   case "$existing" in '' | *[!0-9]*) existing="" ;; esac
 
   body="$TMP_ROOT/comment.md"

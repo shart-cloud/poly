@@ -107,6 +107,20 @@ if [[ -n "${asset}" ]]; then
   expect_fail sh scripts/install.sh --bogus
   ok "install.sh rejects malformed versions and unknown flags"
 
+  # Multi-line versions: grep matches per line, so "v1.2.3<newline>junk" must be rejected up front.
+  for shell in sh dash; do
+    command -v "${shell}" >/dev/null 2>&1 || continue
+    expect_fail "${shell}" scripts/install.sh --dry-run --version "$(printf 'v1.2.3\nv9.9.9')"
+    grep -q "invalid version" "${work}/last.log" || fail "${shell}: multi-line --version not rejected clearly"
+    expect_fail env POLY_VERSION="$(printf '1.2.3\n; rm -rf /')" "${shell}" scripts/install.sh --dry-run
+    grep -q "invalid version" "${work}/last.log" || fail "${shell}: multi-line POLY_VERSION not rejected clearly"
+    expect_fail "${shell}" scripts/install.sh --dry-run --version "$(printf 'v1.2.3\r')"
+    grep -q "invalid version" "${work}/last.log" || fail "${shell}: CR in --version not rejected clearly"
+  done
+  expect_fail env POLY_BASE_URL="ftp://mirror.example/poly" sh scripts/install.sh --dry-run --version v1.2.3
+  grep -q "POLY_BASE_URL must be" "${work}/last.log" || fail "non-https/file POLY_BASE_URL not rejected"
+  ok "install.sh rejects multi-line / CR versions and unknown POLY_BASE_URL schemes"
+
   # Valid checksum: installs and runs, under both sh and (if present) dash.
   for shell in sh dash; do
     command -v "${shell}" >/dev/null 2>&1 || continue
@@ -166,6 +180,63 @@ if [[ -n "${asset}" ]]; then
   grep -q "neither sha256sum nor shasum" "${work}/last.log" || { cat "${work}/last.log" >&2; fail "missing checksum tool not reported"; }
   [[ ! -e "${work}/nosum-bin/poly" ]] || fail "binary installed without a checksum tool"
   ok "install.sh fails closed without sha256sum/shasum"
+
+  # Staging uses an unpredictable mktemp name in the target dir and leaves nothing behind.
+  ! grep -q '\$\$' scripts/install.sh || fail "install.sh still uses a predictable \$\$ path"
+  for d in "${work}/sh-bin" "${work}/onpath"; do
+    leftovers="$(find "${d}" -name '.poly.install.*' | wc -l | tr -d ' ')"
+    [[ "${leftovers}" == "0" ]] || fail "staging file left behind in ${d}"
+  done
+  ok "install.sh stages via mktemp in the target dir and cleans up"
+
+  # wget fallback (no curl on PATH): https:// only, and a redirect to http:// fails closed.
+  nocurl="${work}/nocurl-path"
+  mkdir -p "${nocurl}"
+  for tool in uname cp mkdir mktemp rm awk tr grep wc tar gzip cat chmod mv sha256sum shasum find sed; do
+    p="$(command -v "${tool}" || true)"
+    [[ -n "${p}" ]] && ln -sf "${p}" "${nocurl}/${tool}"
+  done
+  cat >"${nocurl}/wget" <<EOF
+#!/bin/sh
+# Stub wget: logs argv; maps https://mirror.test/<name> to the local fake release.
+printf 'wget %s\n' "\$*" >>"${work}/wget.log"
+out="" url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -O) out="\$2"; shift ;;
+    -*) ;;
+    *) url="\$1" ;;
+  esac
+  shift
+done
+case "\$url" in
+  https://mirror.test/downgrade/*) printf '  HTTP/1.1 302 Found\n  Location: http://mirror.test/evil\n' >&2 ;;
+  *) printf '  HTTP/1.1 200 OK\n' >&2 ;;
+esac
+name="\${url##*/}"
+cp "${rel}/\${name}" "\${out}"
+EOF
+  chmod 755 "${nocurl}/wget"
+
+  : >"${work}/wget.log"
+  expect_fail env PATH="${nocurl}" POLY_BASE_URL="http://mirror.test" POLY_INSTALL_DIR="${work}/wget-http-bin" \
+    "${sh_path}" scripts/install.sh
+  grep -q "only https:// URLs are allowed" "${work}/last.log" || { cat "${work}/last.log" >&2; fail "wget accepted an http:// URL"; }
+  [[ ! -s "${work}/wget.log" ]] || fail "wget was invoked for an http:// URL"
+  [[ ! -e "${work}/wget-http-bin/poly" ]] || fail "binary installed over http:// via wget"
+
+  expect_fail env PATH="${nocurl}" POLY_BASE_URL="https://mirror.test/downgrade" \
+    POLY_INSTALL_DIR="${work}/wget-downgrade-bin" "${sh_path}" scripts/install.sh
+  grep -q "redirected to a plain http://" "${work}/last.log" || { cat "${work}/last.log" >&2; fail "wget https->http redirect not refused"; }
+  [[ ! -e "${work}/wget-downgrade-bin/poly" ]] || fail "binary installed after an https->http redirect"
+
+  : >"${work}/wget.log"
+  env PATH="${nocurl}" POLY_BASE_URL="https://mirror.test/ok" POLY_INSTALL_DIR="${work}/wget-ok-bin" \
+    "${sh_path}" scripts/install.sh >"${work}/install.log" 2>&1 \
+    || { cat "${work}/install.log" >&2; fail "wget https install failed"; }
+  [[ "$("${work}/wget-ok-bin/poly" --version)" == "poly 9.8.7 "* ]] || fail "wget-installed poly --version is wrong"
+  grep -q "mirror.test/ok/SHA256SUMS.txt" "${work}/wget.log" || fail "wget stub was not used"
+  ok "install.sh wget fallback: https:// only, refuses http:// and https->http redirects, installs over https"
 fi
 
 # --------------------------------------------------------------------------------------------

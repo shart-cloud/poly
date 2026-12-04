@@ -563,8 +563,9 @@ const PROTECT_KMS_KEYS = `import { defineOrg, definePolicySet, policy, controls 
 ${orgBlock({ sandbox: true })}
 
 // v0.7 — Prevent cryptographic key destruction / ransomware wipeout across all 3 clouds:
-// AWS KMS SCP (ScheduleKeyDeletion, DisableKey, DisableKeyRotation, PutKeyPolicy),
-// Azure Key Vault soft-delete + purge-protection Deny, GCP cloudkms.disableBeforeDestroy.
+// AWS KMS SCP (ScheduleKeyDeletion, DisableKey, DisableKeyRotation, DeleteImportedKeyMaterial,
+// PutKeyPolicy), Azure Key Vault soft-delete + purge-protection Deny, and GCP
+// cloudkms.disableBeforeDestroy (partial per ADR 0004: it cannot block disabling keys).
 export default definePolicySet({
   org,
   policies: [
@@ -576,6 +577,7 @@ export default definePolicySet({
       })
       .in(org.scopes.root)
       .clouds("aws", "azure", "gcp")
+      .onPartial("allow_with_warning")
       .prevent(controls.protectKmsKeys({ protectKeyPolicy: true }))
       .exempt(org.scopes.sandbox, {
         id: "wv-sandbox-kms",

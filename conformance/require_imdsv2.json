@@ -138,7 +138,7 @@
     },
     {
       "id": "aws-deny-modify-metadata-options-imdsv1",
-      "description": "Deny ModifyInstanceMetadataOptions downgrading a running instance to IMDSv1",
+      "description": "Deny ModifyInstanceMetadataOptions downgrading an IMDSv2 instance to HttpTokens=optional",
       "cloud": "aws",
       "targetPath": [
         "r-ab12",
@@ -153,14 +153,15 @@
         "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
         "context": {
           "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
-          "ec2:MetadataHttpTokens": "optional"
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:Attribute/HttpTokens": "optional"
         },
         "isRcpCheck": false
       }
     },
     {
       "id": "aws-allow-modify-metadata-options-imdsv2",
-      "description": "Allow ModifyInstanceMetadataOptions that keeps HttpTokens=required",
+      "description": "Allow ModifyInstanceMetadataOptions remediating an IMDSv1 instance to HttpTokens=required",
       "cloud": "aws",
       "targetPath": [
         "r-ab12",
@@ -175,7 +176,76 @@
         "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
         "context": {
           "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
-          "ec2:MetadataHttpTokens": "required"
+          "ec2:MetadataHttpTokens": "optional",
+          "ec2:Attribute/HttpTokens": "required"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-allow-modify-metadata-options-unrelated",
+      "description": "Allow ModifyInstanceMetadataOptions that leaves HttpTokens unchanged (only InstanceMetadataTags)",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:ModifyInstanceMetadataOptions",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:Attribute/InstanceMetadataTags": "enabled"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-modify-metadata-options-hop-limit-raised",
+      "description": "Deny ModifyInstanceMetadataOptions raising the hop limit to 3 above maxHopLimit 2",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:ModifyInstanceMetadataOptions",
+        "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc1234def567890",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:Attribute/HttpPutResponseHopLimit": 3
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
+      "id": "aws-deny-modify-metadata-defaults-imdsv1",
+      "description": "Deny ModifyInstanceMetadataDefaults downgrading account defaults to HttpTokens=optional",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "ec2:ModifyInstanceMetadataDefaults",
+        "resource": "*",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333",
+          "ec2:Attribute/HttpTokens": "optional"
         },
         "isRcpCheck": false
       }

@@ -45,7 +45,8 @@ inputs = doc["inputs"]
 expected = {
     "spec": None, "version": "latest", "base-bundle": "", "conformance-suite": "", "schemas": "",
     "lock": "", "now": "", "emit": "tf", "out": ".poly-out", "balance": "false",
-    "strict": "false", "fail-on-regression": "false", "warn-expiring-days": "30",
+    "strict": "false", "fail-on-regression": "false", "allow-missing-base": "false",
+    "warn-expiring-days": "30",
     "warn-budget-pct": "85", "comment": "true", "github-token": "${{ github.token }}",
 }
 assert set(inputs) == set(expected), sorted(set(inputs) ^ set(expected))
@@ -111,9 +112,9 @@ run_action() {
   : >"$GHO"
   : >"$GHS"
   RC=0
-  env -i PATH="${TEST_PATH:-$PATH}" HOME="$HOME" TMPDIR="$dir" \
-    GITHUB_OUTPUT="$GHO" GITHUB_STEP_SUMMARY="$GHS" INPUT_OUT="$OUT" \
-    "$@" bash "$SCRIPT" >"$LOG" 2>&1 || RC=$?
+  (cd "${RUN_CWD:-$ROOT}" && env -i PATH="${TEST_PATH:-$PATH}" HOME="$HOME" TMPDIR="$dir" \
+    GITHUB_OUTPUT="$GHO" GITHUB_STEP_SUMMARY="$GHS" INPUT_OUT="${RUN_OUT:-$OUT}" \
+    "$@" bash "$SCRIPT") >"$LOG" 2>&1 || RC=$?
 }
 
 # output <name>: value of a heredoc-style GITHUB_OUTPUT entry.
@@ -157,7 +158,7 @@ check "regressions=0" expect_output regressions 0
 check "comment-path output" expect_output comment-path "$OUT/poly-summary.md"
 check "summary starts with sticky marker" test "$(head -n 1 "$OUT/poly-summary.md")" = "<!-- poly-policy-diff -->"
 check "summary headline passed" file_has "$OUT/poly-summary.md" "✅ Passed"
-check "summary includes poly --version" file_has "$OUT/poly-summary.md" "poly 0.4.0"
+check "summary includes poly --version" file_has "$OUT/poly-summary.md" "$("$POLY" --version)"
 check "summary includes poly check" file_has "$OUT/poly-summary.md" "## poly check"
 check "summary includes collapsible coverage" file_has "$OUT/poly-summary.md" "<summary><b>Coverage</b>"
 check "emit=tf writes Terraform roots" test -f "$OUT/tf/aws/main.tf.json"
@@ -287,6 +288,24 @@ else
 
   run_action s7d INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="http://example.invalid"
   check "non-https release URL rejected" expect_rc nonzero
+
+  # An unsafe member listed first, followed by a listing far larger than a pipe buffer: a
+  # `tar -t | grep -q` check under pipefail would SIGPIPE tar and silently pass.
+  UNSAFE="$REL/unsafe"
+  mkdir -p "$UNSAFE/stage/$ASSET/pad" "$UNSAFE/download/v9.9.9"
+  cp "$POLY" "$UNSAFE/stage/$ASSET/poly"
+  printf 'evil\n' >"$UNSAFE/evil.txt"
+  i=0
+  while [ "$i" -lt 3000 ]; do
+    : >"$UNSAFE/stage/$ASSET/pad/padding-file-with-a-reasonably-long-name-$i"
+    i=$((i + 1))
+  done
+  (cd "$UNSAFE/stage" && tar -P -czf "$UNSAFE/download/v9.9.9/$ASSET.tar.gz" ../evil.txt "$ASSET")
+  (cd "$UNSAFE/download/v9.9.9" && sha256 "$ASSET.tar.gz" >SHA256SUMS.txt)
+  run_action s7e INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="file://$UNSAFE"
+  check "tarball with ../ member + huge listing fails closed" expect_rc nonzero
+  check "  ...with an unsafe-paths error" file_has "$LOG" "contains unsafe paths"
+  check "  ...without running poly" test ! -e "$OUT/policy-bundle.v1.json"
 fi
 show_log_on_fail "$f0"
 
@@ -403,6 +422,184 @@ check "push event: no API calls" test ! -s "$STUB_LOG"
 TEST_PATH="$STUBS:$PATH" run_action s8f "${PR_ENV[@]}" INPUT_COMMENT=false POLY_ACTION_HTTP=gh \
   STUB_COMMENTS="$WORK/comments-none.json"
 check "comment=false: no API calls" test ! -s "$STUB_LOG"
+
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s8g "${PR_ENV[@]}" POLY_ACTION_HTTP=curl \
+  GITHUB_API_URL=https://api.example.test STUB_COMMENTS="$WORK/comments-none.json"
+check "curl: creates a comment when none exists" file_has "$STUB_LOG" "POST https://api.example.test/repos/acme/policies/issues/7/comments"
+post_without_retry() {
+  grep -F -- '-X POST' "$STUB_LOG" >"$WORK/post-lines" || return 1
+  ! grep -qF -- '--retry' "$WORK/post-lines"
+}
+check "curl: POST is never retried (no duplicate comments)" post_without_retry
+check "curl: GETs still retry" bash -c 'grep -F -- "-X GET" "$1" | grep -qF -- "--retry"' _ "$STUB_LOG"
+show_log_on_fail "$f0"
+
+# --- 9. regression gate fails closed without a baseline ----------------------------------------
+
+echo "== 9. fail-on-regression fails closed on a missing or empty base-bundle"
+f0=$FAIL
+GATE=(POLY_BIN="$POLY" INPUT_SPEC="$WORK/no-global.json" INPUT_NOW="$NOW_PIN"
+  INPUT_CONFORMANCE_SUITE=conformance/restrict_regions.json INPUT_FAIL_ON_REGRESSION=true)
+run_action s9a "${GATE[@]}" INPUT_BASE_BUNDLE="$WORK/deleted-by-pr.json"
+check "missing base-bundle: exits non-zero" expect_rc nonzero
+check "  ...explains the fail-closed gate" file_has "$LOG" "fails closed"
+check "  ...names the bootstrap opt-in" file_has "$LOG" "allow-missing-base"
+check "  ...before running poly" test ! -e "$OUT/policy-bundle.v1.json"
+run_action s9b "${GATE[@]}" INPUT_BASE_BUNDLE=""
+check "empty base-bundle: exits non-zero" expect_rc nonzero
+check "  ...with an actionable message" file_has "$LOG" "base-bundle is empty"
+run_action s9c "${GATE[@]}" INPUT_BASE_BUNDLE="$WORK" # a directory is not a bundle
+check "base-bundle that is a directory: exits non-zero" expect_rc nonzero
+run_action s9d "${GATE[@]}" INPUT_BASE_BUNDLE="$WORK/deleted-by-pr.json" INPUT_ALLOW_MISSING_BASE=true
+check "allow-missing-base: missing base-bundle passes" expect_rc 0
+check "  ...warns the gate is inactive" file_has "$LOG" "regression gate is INACTIVE"
+check "  ...and the report says the diff was skipped" file_has "$OUT/poly-summary.md" "not found"
+run_action s9e "${GATE[@]}" INPUT_BASE_BUNDLE="" INPUT_ALLOW_MISSING_BASE=true
+check "allow-missing-base: empty base-bundle passes" expect_rc 0
+check "  ...warns the gate is inactive" file_has "$LOG" "regression gate is INACTIVE"
+run_action s9f "${GATE[@]}" INPUT_BASE_BUNDLE="$BASE01" INPUT_ALLOW_MISSING_BASE=true
+check "allow-missing-base does not weaken the gate when the base exists" expect_rc nonzero
+check "  ...regressions still reported" test "$(output regressions)" -gt 0
+run_action s9g "${GATE[@]}" INPUT_BASE_BUNDLE="$WORK/deleted-by-pr.json" INPUT_ALLOW_MISSING_BASE=maybe
+check "allow-missing-base must be a boolean" expect_rc nonzero
+show_log_on_fail "$f0"
+
+# --- 10. credentials never reach poly (or a Bun-evaluated .ts spec) ----------------------------
+
+echo "== 10. GitHub tokens are stripped from poly's environment"
+f0=$FAIL
+ENV_PROBE="$WORK/poly-env-probe"
+cat >"$ENV_PROBE" <<'SH'
+#!/usr/bin/env bash
+# Records which credentials poly would see, then runs the real binary.
+printf '%s GITHUB_TOKEN=%s INPUT_GITHUB_TOKEN=%s GH_TOKEN=%s GH_ENTERPRISE_TOKEN=%s\n' "${1:-}" \
+  "${GITHUB_TOKEN-unset}" "${INPUT_GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" \
+  "${GH_ENTERPRISE_TOKEN-unset}" >>"$PROBE_LOG"
+exec "$REAL_POLY" "$@"
+SH
+chmod +x "$ENV_PROBE"
+PROBE_LOG="$WORK/probe.log"
+: >"$PROBE_LOG"
+: >"$STUB_LOG"
+TEST_PATH="$STUBS:$PATH" run_action s10 POLY_BIN="$ENV_PROBE" REAL_POLY="$POLY" PROBE_LOG="$PROBE_LOG" \
+  INPUT_SPEC="$G02" INPUT_NOW="$NOW_PIN" INPUT_BASE_BUNDLE="$BASE01" \
+  INPUT_CONFORMANCE_SUITE=conformance/block_public_storage.json \
+  GITHUB_TOKEN=secret-gt INPUT_GITHUB_TOKEN=test-token GH_TOKEN=secret-gh GH_ENTERPRISE_TOKEN=secret-ghe \
+  GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event.json" GITHUB_REPOSITORY=acme/policies \
+  POLY_ACTION_HTTP=gh STUB_LOG="$STUB_LOG" STUB_PAYLOAD="$STUB_PAYLOAD" STUB_COMMENTS="$WORK/comments-none.json"
+check "exits 0" expect_rc 0
+for sub in --version check compile diff coverage; do
+  check "poly $sub ran under the probe" grep -q "^$sub " "$PROBE_LOG"
+done
+check "no token in any poly environment" bash -c '! grep -E "(secret-|test-token)" "$1"' _ "$PROBE_LOG"
+check "every poly call saw all four token vars unset" bash -c \
+  '! grep -v "GITHUB_TOKEN=unset INPUT_GITHUB_TOKEN=unset GH_TOKEN=unset GH_ENTERPRISE_TOKEN=unset$" "$1"' _ "$PROBE_LOG"
+check "the comment step still gets the token" file_has "$STUB_LOG" "POST repos/acme/policies/issues/7/comments"
+if command -v bun >/dev/null 2>&1; then
+  # End to end: a .ts spec evaluated by Bun cannot see the token either.
+  TS_DIR="$WORK/ts-spec"
+  mkdir -p "$TS_DIR"
+  cat >"$TS_DIR/spec.ts" <<TS
+const leaked = ["GITHUB_TOKEN", "INPUT_GITHUB_TOKEN", "GH_TOKEN"].filter((k) => process.env[k] !== undefined);
+if (leaked.length > 0) throw new Error("token visible to spec: " + leaked.join(","));
+export default $(cat "$G01");
+TS
+  run_action s10ts POLY_BIN="$POLY" INPUT_SPEC="$TS_DIR/spec.ts" INPUT_NOW="$NOW_PIN" \
+    GITHUB_TOKEN=secret-gt INPUT_GITHUB_TOKEN=secret-it GH_TOKEN=secret-gh
+  if file_has "$LOG" "token visible to spec"; then
+    fail ".ts spec cannot read GITHUB_TOKEN / INPUT_GITHUB_TOKEN / GH_TOKEN"
+  elif [ "$RC" -eq 0 ]; then
+    pass ".ts spec cannot read GITHUB_TOKEN / INPUT_GITHUB_TOKEN / GH_TOKEN"
+  else
+    echo "  (.ts spec did not compile in this environment; probe test above covers stripping)"
+  fi
+else
+  echo "  (bun not installed; skipping the end-to-end .ts spec probe)"
+fi
+show_log_on_fail "$f0"
+
+# --- 11. symlinked out / lock are refused -----------------------------------------------------
+
+echo "== 11. Symlinks in out or lock are refused"
+f0=$FAIL
+VICTIM="$WORK/victim"
+mkdir -p "$VICTIM"
+printf 'original\n' >"$VICTIM/file"
+victim_untouched() {
+  [ "$(cat "$VICTIM/file")" = "original" ] && [ "$(find "$VICTIM" -type f | wc -l | tr -d ' ')" = "1" ]
+}
+
+mkdir -p "$WORK/s11a"
+ln -s "$VICTIM" "$WORK/s11a/out"
+run_action s11a POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+check "out is a symlink: exits non-zero" expect_rc nonzero
+check "  ...says why" file_has "$LOG" "symlink"
+check "  ...writes nothing through it" victim_untouched
+
+mkdir -p "$WORK/s11b/out"
+ln -s "$VICTIM/file" "$WORK/s11b/out/poly-summary.md"
+run_action s11b POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+check "out/poly-summary.md is a symlink: exits non-zero" expect_rc nonzero
+check "  ...victim file untouched" victim_untouched
+
+mkdir -p "$WORK/s11c/out"
+ln -s "$VICTIM/file" "$WORK/s11c/out/policy.lock.json"
+"$POLY" compile "$G01" --out "$WORK/lockgen" --emit bundle --now "$NOW_PIN" >/dev/null 2>&1
+run_action s11c POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN" INPUT_LOCK="$WORK/lockgen/policy.lock.json"
+check "out/policy.lock.json is a symlink: exits non-zero" expect_rc nonzero
+check "  ...lock copy not written through it" victim_untouched
+
+mkdir -p "$WORK/s11d/out"
+ln -s "$VICTIM" "$WORK/s11d/out/tf"
+run_action s11d POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+check "out/tf is a symlink: exits non-zero" expect_rc nonzero
+check "  ...no Terraform written through it" victim_untouched
+
+ln -s "$WORK/lockgen/policy.lock.json" "$WORK/lock-link.json"
+run_action s11e POLY_BIN="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN" INPUT_LOCK="$WORK/lock-link.json"
+check "lock is a symlink: exits non-zero" expect_rc nonzero
+check "  ...says why" file_has "$LOG" "is a symlink"
+check "  ...before running poly" test ! -e "$OUT/policy-bundle.v1.json"
+
+# Relative out whose parent directory is a symlink (as a committed `build -> /elsewhere` would be).
+mkdir -p "$WORK/s11f-cwd"
+ln -s "$VICTIM" "$WORK/s11f-cwd/build"
+RUN_CWD="$WORK/s11f-cwd" RUN_OUT=build/poly-out run_action s11f POLY_BIN="$POLY" \
+  INPUT_SPEC="$ROOT/$G01" INPUT_NOW="$NOW_PIN"
+check "relative out under a symlinked parent: exits non-zero" expect_rc nonzero
+check "  ...names the symlinked component" file_has "$LOG" "(\`build\`)"
+check "  ...writes nothing through it" victim_untouched
+
+RUN_CWD="$WORK/s11f-cwd" RUN_OUT=real-out run_action s11g POLY_BIN="$POLY" \
+  INPUT_SPEC="$ROOT/$G01" INPUT_NOW="$NOW_PIN"
+check "relative out without symlinks still works" expect_rc 0
+check "  ...writes the report" test -s "$WORK/s11f-cwd/real-out/poly-summary.md"
+show_log_on_fail "$f0"
+
+# --- 12. compile.log cannot break out of its code fence ---------------------------------------
+
+echo "== 12. Untrusted compile output stays inside its Markdown fence"
+f0=$FAIL
+FENCE_PROBE="$WORK/poly-fence-probe"
+cat >"$FENCE_PROBE" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "compile" ]; then
+  printf 'error in spec:\n~~~~~~~~~\n## Injected heading\n<!-- poly-policy-diff -->\n'
+  exit 2
+fi
+exec "$REAL_POLY" "$@"
+SH
+chmod +x "$FENCE_PROBE"
+run_action s12 POLY_BIN="$FENCE_PROBE" REAL_POLY="$POLY" INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN"
+check "compile failure exits non-zero" expect_rc nonzero
+check "fence is longer than the longest ~ run" grep -qxE '~{10}text' "$OUT/poly-summary.md"
+check "  ...and closes with the same fence" grep -qxE '~{10}' "$OUT/poly-summary.md"
+fence_contains_injection() {
+  awk '$0 == "~~~~~~~~~~text" { inside = 1; next } inside && $0 == "~~~~~~~~~~" { exit }
+       inside && $0 == "## Injected heading" { found = 1 } END { exit !found }' "$OUT/poly-summary.md"
+}
+check "  ...with the injected text inside it" fence_contains_injection
 show_log_on_fail "$f0"
 
 # --- result ----------------------------------------------------------------------------------

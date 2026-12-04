@@ -2280,16 +2280,19 @@ fn harden_compute_runtime_assigns_disk_public_network_builtin_and_passes_vectors
         out.diagnostics
     );
 
-    // Snapshots-only is a full Azure lowering (no partial warning).
+    // Snapshots-only is still partial: the built-in governs managed disks, not standalone
+    // snapshots (ADR 0004 honest fidelity).
     let (out, b) = compile_clean(
         "harden-snapshots",
         vec![policy("harden", &["root"], harden(false, true, false))],
     );
     assert_builtin_assignment(&b, COMPUTE_DISK_PUBLIC_NETWORK);
     assert!(
-        !out.diagnostics
+        out.diagnostics
             .iter()
-            .any(|d| d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT),
+            .any(|d| d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT
+                && d.cloud == Some(Cloud::Azure)
+                && d.message.contains("standalone snapshots")),
         "{:#?}",
         out.diagnostics
     );

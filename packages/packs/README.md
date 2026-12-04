@@ -100,7 +100,7 @@ import {
   startupBaseline,
 } from "@poly/packs";
 
-// Day-1 baseline: public storage/network blocks, IMDSv2 (hop limit 1), no static keys,
+// Day-1 baseline: public storage/network blocks, IMDSv2 (hop limit 2), no static keys,
 // audit-log + KMS key protection, hardened compute. Add `regions` to fence regions.
 startupBaseline({ scope: org.scopes.root, regions: ["us-east-1", "eu-west-1"] });
 

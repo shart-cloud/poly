@@ -11,7 +11,8 @@
 //!    the custom (or exported built-in) definition it references when that definition is in the
 //!    same batch,
 //! 2. audits enforcement (`DoNotEnforce`, non-`deny` effects), assignment scope (resource-group /
-//!    resource scopes, `notScopes`), and the live `SchemaPack` (built-in GUIDs, parameters, and
+//!    resource scopes, `notScopes`, `overrides`, `resourceSelectors`, unrecognized scopes), and
+//!    the live `SchemaPack` (built-in GUIDs, parameters, and
 //!    `policyRule` field aliases),
 //! 3. lifts recognized preventive patterns into portable `controls.*` intents and keeps every
 //!    other custom `deny` rule verbatim behind `escapeHatch.azurePolicy(...)`,
@@ -122,6 +123,12 @@ pub enum AzureFindingKind {
     NarrowScope,
     /// Assignment carries `notScopes` exclusions the generated policy does not reproduce.
     ScopeExclusions,
+    /// Assignment carries `overrides` (e.g. an `Audit` effect override) or `resourceSelectors`
+    /// that narrow or weaken it; the generated policy does not reproduce them.
+    AssignmentModifiers,
+    /// Assignment `scope` is missing or is not a Management Group, subscription, resource
+    /// group, or resource path; the generated policy is bound to the default scope instead.
+    UnrecognizedScope,
     /// Built-in GUID / parameter or `policyRule` field alias missing from the live `SchemaPack`.
     SchemaDrift,
     /// `Allowed locations` entry outside Poly's canonical region table (preserved verbatim).
@@ -134,7 +141,9 @@ pub enum AzureFindingKind {
     MissingParameterValue,
     /// Valid custom `deny` rule with no portable control, preserved via `escapeHatch.azurePolicy`.
     UnsupportedPattern,
-    /// Custom definition with no assignment in the batch, attached to the default scope.
+    /// Custom definition with no assignment in the batch. It is never imported: binding it to
+    /// the default scope could enforce a rule (e.g. "deny all VMs") org-wide that the source
+    /// never enforced anywhere.
     UnassignedDefinition,
 }
 
@@ -145,6 +154,8 @@ impl AzureFindingKind {
             Self::NonPreventiveEffect => "non_preventive_effect",
             Self::NarrowScope => "narrow_scope",
             Self::ScopeExclusions => "scope_exclusions",
+            Self::AssignmentModifiers => "assignment_modifiers",
+            Self::UnrecognizedScope => "unrecognized_scope",
             Self::SchemaDrift => "schema_drift",
             Self::UnmappedLocation => "unmapped_location",
             Self::UnsupportedAssignment => "unsupported_assignment",
@@ -162,12 +173,15 @@ impl AzureFindingKind {
             Self::NonPreventiveEffect
             | Self::NarrowScope
             | Self::ScopeExclusions
+            | Self::AssignmentModifiers
+            | Self::UnrecognizedScope
             | Self::SchemaDrift
             | Self::UnmappedLocation
             | Self::UnsupportedAssignment
             | Self::UnresolvedDefinition
-            | Self::MissingParameterValue => FindingSeverity::Warning,
-            Self::UnsupportedPattern | Self::UnassignedDefinition => FindingSeverity::Info,
+            | Self::MissingParameterValue
+            | Self::UnassignedDefinition => FindingSeverity::Warning,
+            Self::UnsupportedPattern => FindingSeverity::Info,
         }
     }
 }
@@ -395,6 +409,8 @@ struct ImportPlan {
     used_ids: BTreeSet<String>,
     /// `scopes[0]` is always the default (`opts.target_*`) scope.
     scopes: Vec<ScopeBinding>,
+    /// `(document, label)` of custom definitions skipped because nothing assigns them.
+    unassigned: Vec<(String, String)>,
 }
 
 impl ImportPlan {
@@ -409,6 +425,7 @@ impl ImportPlan {
                 kind: opts.target_kind,
                 id: opts.target_id.clone(),
             }],
+            unassigned: Vec::new(),
         }
     }
 
@@ -870,6 +887,18 @@ fn plan_assignment(
         );
         return Outcome::Skipped;
     }
+    if let Some(effect) = overrides_disable_enforcement(&entry.obj) {
+        plan.finding(
+            doc,
+            Some(&label),
+            AzureFindingKind::NonPreventiveEffect,
+            format!(
+                "`{doc}` assignment `{label}` overrides its effect to `{effect}` for every resource via `overrides`; Poly emits preventive guardrails only (ADR 0004), so it was not imported"
+            ),
+            Some("Remove the effect override (or scope it with `selectors`) before importing, or keep managing it outside Poly."),
+        );
+        return Outcome::Skipped;
+    }
 
     let definition = definition_index.and_then(|i| ctx.entries.get(i));
     let mut id_seeds = vec![label.clone()];
@@ -915,6 +944,10 @@ fn plan_assignment(
     plan_rule(ctx, plan, &unit, &def.obj, &params)
 }
 
+/// A custom definition nothing in the batch assigns is never enforced in the source estate,
+/// so it is audited (invalid rules, non-preventive effects, schema drift, ...) but never
+/// emitted as a policy: the scaffold carries a NOTE comment instead, so compiling it can never
+/// enforce an unassigned rule (e.g. "deny all VMs") at the default scope.
 fn plan_standalone_definition(ctx: &Ctx<'_>, entry: &Entry, plan: &mut ImportPlan) -> Outcome {
     let doc = ctx.doc_name(entry);
     let label = entry.label();
@@ -927,23 +960,31 @@ fn plan_standalone_definition(ctx: &Ctx<'_>, entry: &Entry, plan: &mut ImportPla
         id_seeds,
         scope: None,
     };
+    let (policies_before, findings_before) = (plan.policies.len(), plan.findings.len());
     let outcome = plan_rule(ctx, plan, &unit, &entry.obj, &BTreeMap::new());
-    if outcome != Outcome::Skipped {
-        let scope = plan.scopes.first().cloned();
-        let target = scope.map_or_else(String::new, |s| {
-            format!(" `{}` ({} `{}`)", s.name, target_kind_str(s.kind), s.id)
-        });
-        plan.finding(
-            doc,
-            Some(&label),
-            AzureFindingKind::UnassignedDefinition,
-            format!(
-                "`{doc}` definition `{label}` has no assignment in the input batch; the generated policy attaches it to the default scope{target}"
-            ),
-            Some("Import the definition's assignments alongside it so Poly binds the policy to the scopes it is actually enforced at."),
-        );
+    for analyzed in plan.policies.drain(policies_before..) {
+        plan.used_ids.remove(&analyzed.id);
     }
-    outcome
+    if outcome == Outcome::Skipped {
+        return Outcome::Skipped;
+    }
+    // "Preserved verbatim" no longer applies: nothing is emitted for this definition.
+    let mut index = 0usize;
+    plan.findings.retain(|f| {
+        index += 1;
+        index <= findings_before || f.kind != AzureFindingKind::UnsupportedPattern
+    });
+    plan.finding(
+        doc,
+        Some(&label),
+        AzureFindingKind::UnassignedDefinition,
+        format!(
+            "`{doc}` definition `{label}` has no assignment in the input batch, so it is not enforced anywhere in the source estate; it was not imported (binding it to a scope implicitly could enforce it org-wide)"
+        ),
+        Some("Import the definition's assignments alongside it, or bind it to a scope manually in the generated policy set if it should be enforced."),
+    );
+    plan.unassigned.push((doc.to_owned(), label));
+    Outcome::Skipped
 }
 
 /// Analyze a definition's `policyRule` (with an assignment's parameter values, if any).
@@ -1341,7 +1382,28 @@ fn audit_assignment_scope(
             Some("Model each excluded scope as a time-bound Poly waiver (`.exempt(org.scopes.<name>, ...)`) before applying."),
         );
     }
-    let scope = str_prop(obj, "scope")?;
+    audit_assignment_modifiers(plan, doc, label, obj);
+    let scope = str_prop(obj, "scope")
+        .map(str::to_owned)
+        .or_else(|| str_prop(obj, "id").and_then(assignment_scope_from_id));
+    let unrecognized = |plan: &mut ImportPlan, what: String| {
+        let fallback = plan.scopes.first().map_or_else(String::new, |s| {
+            format!(" `{}` ({} `{}`)", s.name, target_kind_str(s.kind), s.id)
+        });
+        plan.finding(
+            doc,
+            Some(label),
+            AzureFindingKind::UnrecognizedScope,
+            format!(
+                "`{doc}` assignment `{label}` {what}; the generated policy is bound to the default scope{fallback}, which may be broader than the source"
+            ),
+            Some("Check the exported assignment's `scope`, or re-run with `--target-kind` / `--target-id` matching where it was actually assigned."),
+        );
+    };
+    let Some(scope) = scope else {
+        unrecognized(plan, "has no `scope` (or assignment `id`)".to_owned());
+        return None;
+    };
     let narrow = |plan: &mut ImportPlan, what: String, subscription: &str| {
         plan.finding(
             doc,
@@ -1353,7 +1415,7 @@ fn audit_assignment_scope(
             Some("Review the broadened blast radius, re-home the guardrail at a Management Group / subscription, or keep this assignment outside Poly."),
         );
     };
-    match parse_scope(scope) {
+    match parse_scope(&scope) {
         ScopeShape::ManagementGroup(id) => Some(TargetChoice {
             kind: AzureTargetKind::ManagementGroup,
             id,
@@ -1379,8 +1441,73 @@ fn audit_assignment_scope(
                 id: subscription,
             })
         }
-        ScopeShape::Unknown => None,
+        ScopeShape::Unknown => {
+            unrecognized(
+                plan,
+                format!("has unrecognized scope {}", compact(&Value::String(scope))),
+            );
+            None
+        }
     }
+}
+
+/// ARM scope prefix of a `.../providers/Microsoft.Authorization/policyAssignments/<name>` id.
+fn assignment_scope_from_id(id: &str) -> Option<String> {
+    let lower = id.to_ascii_lowercase();
+    let at = lower.find("/providers/microsoft.authorization/policyassignments/")?;
+    let scope = id.get(..at)?;
+    (!scope.is_empty()).then(|| scope.to_owned())
+}
+
+/// Report `overrides` / `resourceSelectors`, which narrow or weaken an assignment in ways the
+/// generated (whole-scope, base-effect) policy does not reproduce.
+fn audit_assignment_modifiers(
+    plan: &mut ImportPlan,
+    doc: &str,
+    label: &str,
+    obj: &Map<String, Value>,
+) {
+    for (field, effect) in [
+        ("overrides", "overrides the effect or properties of"),
+        ("resourceSelectors", "limits enforcement to a subset of"),
+    ] {
+        let Some(value) = prop(obj, field) else {
+            continue;
+        };
+        if matches!(value, Value::Array(items) if items.is_empty()) {
+            continue;
+        }
+        plan.finding(
+            doc,
+            Some(label),
+            AzureFindingKind::AssignmentModifiers,
+            format!(
+                "`{doc}` assignment `{label}` sets `{field}` ({}), which {effect} the resources it governs; the generated policy enforces the base definition across the whole scope, so the source narrowing / effect change is NOT reproduced",
+                compact(value)
+            ),
+            Some("Review the broadened enforcement before applying: model excluded resources as time-bound Poly waivers, or keep this assignment outside Poly."),
+        );
+    }
+}
+
+/// True when `overrides` replaces the effect for every resource (no `selectors`) with a
+/// non-preventive one, so the source assignment does not actually deny anything.
+fn overrides_disable_enforcement(obj: &Map<String, Value>) -> Option<String> {
+    let Some(Value::Array(overrides)) = prop(obj, "overrides") else {
+        return None;
+    };
+    overrides.iter().find_map(|o| {
+        let o = o.as_object()?;
+        let kind = o.get("kind").and_then(Value::as_str)?;
+        if !kind.eq_ignore_ascii_case("policyEffect") {
+            return None;
+        }
+        let scoped = o.get("selectors").is_some_and(|s| {
+            !matches!(s, Value::Null) && s.as_array().is_none_or(|a| !a.is_empty())
+        });
+        let value = o.get("value").and_then(Value::as_str)?;
+        (!scoped && !is_preventive_effect(value)).then(|| value.to_owned())
+    })
 }
 
 fn audit_builtin(
@@ -2184,6 +2311,20 @@ fn render_ts(inputs: &[AzureImportInput], plan: &ImportPlan, opts: &AzureImportO
         "// Review before applying: lifted portable controls lower to Poly's own Deny definitions\n\
          // (which may be broader than the source), and non-preventive assignments were skipped.\n",
     );
+    if !plan.unassigned.is_empty() {
+        out.push_str(
+            "//\n// NOTE: unassigned custom definitions were skipped (nothing in the export assigns\n\
+             // them, so the source never enforced them); bind each to a scope manually if needed:\n",
+        );
+        for (doc, label) in &plan.unassigned {
+            let _ = writeln!(
+                out,
+                "//   - definition {} ({})",
+                sanitize_comment(label),
+                sanitize_comment(doc)
+            );
+        }
+    }
 
     let mut imports: Vec<&str> = Vec::new();
     if has_controls {

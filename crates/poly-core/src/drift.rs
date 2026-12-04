@@ -38,8 +38,9 @@
 //! | Kind | Severity |
 //! |---|---|
 //! | `missing_in_cloud` | critical — a guardrail is absent |
-//! | `content_drifted` | critical — a guardrail was weakened or altered |
+//! | `content_drifted` | critical — a guardrail was weakened or altered (including Azure `notScopes` / `overrides` / `resourceSelectors` on a managed assignment) |
 //! | `attachment_drifted` | critical when a desired attachment is detached; warning when only extra attachments exist |
+//! | `content_drifted` (GCP child scope) | critical — an unmanaged org policy on a folder/project overrides a constraint the bundle manages at an ancestor scope (reported even when `!include_unmanaged`) |
 //! | `exemption_drifted` | critical when an exemption was **widened** (later/no expiry, broader member scope, re-targeted, or an unmanaged exemption on a managed assignment); warning otherwise (narrowed, re-categorized, or a desired exemption absent — enforcement is stricter than intended) |
 //! | `unmanaged_in_cloud` | info — shadow/click-ops policy not managed by this bundle (omitted when `!include_unmanaged`) |
 //!
@@ -94,8 +95,11 @@ fn is_management_group(kind: &AzureTargetKind) -> bool {
 /// Observed policy state exported from live cloud control planes (`live-snapshot.v1`).
 ///
 /// Every section defaults to empty, so single-cloud or partial snapshots deserialize cleanly.
+/// Every snapshot struct rejects unknown fields: a cloud-side field this detector does not
+/// model (and so cannot compare) must fail loudly rather than be silently dropped, since it
+/// may narrow or weaken a guardrail.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LiveOrgSnapshot {
     #[serde(default = "default_snapshot_version")]
     pub schema_version: String,
@@ -123,7 +127,7 @@ impl Default for LiveOrgSnapshot {
 
 /// Observed AWS Organizations policies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAwsState {
     #[serde(default)]
     pub policies: Vec<ObservedAwsPolicy>,
@@ -131,7 +135,7 @@ pub struct ObservedAwsState {
 
 /// One observed SCP or RCP with its attachment targets (Root, OU, or Account IDs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAwsPolicy {
     pub name: String,
     pub policy_type: AwsPolicyType,
@@ -143,7 +147,7 @@ pub struct ObservedAwsPolicy {
 
 /// Observed Azure Policy custom definitions, initiatives, assignments, and exemptions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureState {
     #[serde(default)]
     pub custom_definitions: Vec<ObservedAzureDefinition>,
@@ -159,7 +163,7 @@ pub struct ObservedAzureState {
 ///
 /// `scope` is either a full ARM scope path or a bare ID interpreted via `scopeKind`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureDefinition {
     pub name: String,
     pub scope: String,
@@ -175,7 +179,7 @@ pub struct ObservedAzureDefinition {
 
 /// Observed Azure Policy Set Definition (Initiative).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureInitiative {
     pub name: String,
     pub scope: String,
@@ -187,7 +191,7 @@ pub struct ObservedAzureInitiative {
 
 /// One observed member of an Azure Initiative.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureInitiativeMember {
     pub reference_id: String,
     /// Full ARM ID of the member definition (built-in or custom).
@@ -198,7 +202,7 @@ pub struct ObservedAzureInitiativeMember {
 
 /// Observed Azure Policy assignment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureAssignment {
     pub name: String,
     pub scope: String,
@@ -210,11 +214,23 @@ pub struct ObservedAzureAssignment {
     pub enforcement_mode: AzureEnforcementMode,
     #[serde(default)]
     pub parameter_values: BTreeMap<String, Value>,
+    /// ARM scopes excluded from the assignment. Poly never emits `notScopes`, so any entry
+    /// narrows the guardrail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_scopes: Vec<String>,
+    /// Effect/property overrides (e.g. an `Audit` effect override). Poly never emits
+    /// `overrides`, so any entry weakens the guardrail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<Value>,
+    /// Resource selectors limiting the assignment to a subset of resources. Poly never
+    /// emits `resourceSelectors`, so any entry narrows the guardrail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_selectors: Vec<Value>,
 }
 
 /// Observed Azure Policy exemption.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedAzureExemption {
     pub name: String,
     pub scope: String,
@@ -234,7 +250,7 @@ pub struct ObservedAzureExemption {
 
 /// Observed GCP custom constraints and Org Policies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedGcpState {
     #[serde(default)]
     pub custom_constraints: Vec<ObservedGcpCustomConstraint>,
@@ -244,7 +260,7 @@ pub struct ObservedGcpState {
 
 /// Observed GCP custom Org Policy constraint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedGcpCustomConstraint {
     /// Full resource name (`organizations/<id>/customConstraints/custom.<name>`).
     pub name: String,
@@ -259,7 +275,7 @@ pub struct ObservedGcpCustomConstraint {
 
 /// Observed GCP Organization Policy on an org/folder/project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObservedGcpOrgPolicy {
     pub parent_target: String,
     pub constraint_name: String,
@@ -343,6 +359,9 @@ impl LiveOrgSnapshot {
                     policy_definition_id: idx.definition_id(&a.policy_ref),
                     enforcement_mode: a.enforcement_mode,
                     parameter_values: a.parameter_values.clone(),
+                    not_scopes: Vec::new(),
+                    overrides: Vec::new(),
+                    resource_selectors: Vec::new(),
                 })
                 .collect(),
             exemptions: az
@@ -1508,7 +1527,7 @@ fn azure_assignments(
         };
         matched.insert(key);
 
-        let mut details = Vec::new();
+        let mut details = assignment_narrowing(o);
         match (a.enforcement_mode, o.enforcement_mode) {
             (AzureEnforcementMode::Default, AzureEnforcementMode::DoNotEnforce) => details.push(
                 "enforcementMode: Default -> DoNotEnforce (enforcement downgraded to audit-only)"
@@ -1545,13 +1564,44 @@ fn azure_assignments(
                 DriftResourceKind::AzureAssignment,
                 azure_display(&o.name, &o.scope, o.scope_kind),
             );
-            let details = vec![
+            let mut details = vec![
                 format!("policyDefinitionId: {}", o.policy_definition_id),
                 format!("enforcementMode: {}", enforcement_str(o.enforcement_mode)),
             ];
+            details.extend(assignment_narrowing(o));
             out.findings.push(subject.unmanaged(details));
         }
     }
+}
+
+/// Notes for assignment modifiers that narrow or weaken a guardrail in place.
+///
+/// Poly never emits `notScopes`, `overrides`, or `resourceSelectors`, so any observed entry
+/// hollows out the managed assignment (excluded scopes, an `Audit`/`Disabled` effect
+/// override, or enforcement limited to a resource subset) while it still looks assigned.
+fn assignment_narrowing(o: &ObservedAzureAssignment) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !o.not_scopes.is_empty() {
+        notes.push(format!(
+            "notScopes: [] -> {} (assignment excludes {} scope(s))",
+            list(o.not_scopes.iter().map(|s| clip(s))),
+            o.not_scopes.len()
+        ));
+    }
+    if !o.overrides.is_empty() {
+        notes.push(format!(
+            "overrides: [] -> {} (effect/property overridden on {} selector(s))",
+            compact(&Value::Array(o.overrides.clone())),
+            o.overrides.len()
+        ));
+    }
+    if !o.resource_selectors.is_empty() {
+        notes.push(format!(
+            "resourceSelectors: [] -> {} (assignment limited to a resource subset)",
+            compact(&Value::Array(o.resource_selectors.clone()))
+        ));
+    }
+    notes
 }
 
 /// Parse an exemption expiry, accepting `Z` or `+00:00` UTC suffixes.
@@ -2071,20 +2121,99 @@ fn gcp_org_policies(desired: &[GcpOrgPolicy], observed: &ObservedGcpState, out: 
         }
     }
     for (key, o) in &obs {
-        if !matched.contains(key) {
-            let subject = Subject::observed(
-                Cloud::Gcp,
-                DriftResourceKind::GcpOrgPolicy,
-                format!("{} @ {}", o.constraint_name, o.parent_target),
-            );
-            let rules: Vec<String> = norm_rules(&o.rules)
-                .iter()
-                .map(summarize_norm_rule)
-                .collect();
-            out.findings
-                .push(subject.unmanaged(vec![format!("rules: {}", rules.join("; "))]));
+        if matched.contains(key) {
+            continue;
         }
+        let name = format!("{} @ {}", o.constraint_name, o.parent_target);
+        let rules: Vec<String> = norm_rules(&o.rules)
+            .iter()
+            .map(summarize_norm_rule)
+            .collect();
+        let mut details = vec![format!("rules: {}", rules.join("; "))];
+        let ancestors = managing_ancestors(desired, key.0, key.1);
+        let Some(first) = ancestors.first() else {
+            let subject = Subject::observed(Cloud::Gcp, DriftResourceKind::GcpOrgPolicy, name);
+            out.findings.push(subject.unmanaged(details));
+            continue;
+        };
+        // An unmanaged policy on a descendant scope replaces or merges with the managed
+        // ancestor policy for every resource beneath it (`enforce: false`, `reset: true`,
+        // widened allow lists, ...). It weakens a managed guardrail, so it is critical and
+        // never hidden by `include_unmanaged == false`.
+        if o.reset {
+            details.insert(
+                0,
+                "reset: true (inherited managed policy discarded)".to_owned(),
+            );
+        }
+        if !o.inherit_from_parent {
+            details.push("inheritFromParent: false (managed ancestor rules replaced)".to_owned());
+        }
+        details.push(format!(
+            "constraint managed at {}",
+            list(
+                ancestors
+                    .iter()
+                    .map(|p| format!("{} ({})", p.parent_target, p.logical_id))
+            )
+        ));
+        let subject = Subject {
+            cloud: Cloud::Gcp,
+            resource_kind: DriftResourceKind::GcpOrgPolicy,
+            logical_id: Some(first.logical_id.clone()),
+            name,
+        };
+        out.findings.push(subject.finding(
+            DriftKind::ContentDrifted,
+            DriftSeverity::Critical,
+            format!(
+                "unmanaged child-scope override of managed constraint {} (managed at {})",
+                key.1, first.parent_target
+            ),
+            details,
+        ));
     }
+}
+
+/// GCP resource-hierarchy rank of an Org Policy parent (`organizations` < `folders` <
+/// `projects`), or `None` for an unrecognized parent.
+fn gcp_parent_rank(parent: &str) -> Option<u8> {
+    let (kind, id) = parent.split_once('/')?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    match kind {
+        "organizations" => Some(0),
+        "folders" => Some(1),
+        "projects" => Some(2),
+        _ => None,
+    }
+}
+
+/// Desired policies managing `constraint` on a scope that may be an ancestor of `parent`.
+///
+/// A snapshot does not carry the resource hierarchy, so every managed scope of a strictly
+/// higher rank is treated as a potential ancestor (an organization-level policy governs
+/// every folder and project; a folder-level policy may govern any project). Sorted by rank
+/// then parent for deterministic attribution.
+fn managing_ancestors<'a>(
+    desired: &'a [GcpOrgPolicy],
+    parent: &str,
+    constraint: &str,
+) -> Vec<&'a GcpOrgPolicy> {
+    let Some(child_rank) = gcp_parent_rank(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u8, &str, &GcpOrgPolicy)> = desired
+        .iter()
+        .filter_map(|p| {
+            let (dp, dc) = org_policy_key(&p.parent_target, &p.constraint_name);
+            let rank = gcp_parent_rank(dp)?;
+            (dc == constraint && rank < child_rank).then_some((rank, dp, p))
+        })
+        .collect();
+    found.sort_by(|a, b| (a.0, a.1, &a.2.logical_id).cmp(&(b.0, b.1, &b.2.logical_id)));
+    found.into_iter().map(|(_, _, p)| p).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,20 +2297,56 @@ pub fn format_drift_text(report: &DriftReport) -> String {
 // Markdown renderer
 // ---------------------------------------------------------------------------
 
-/// Escape a value for a Markdown table cell.
-fn cell(s: &str) -> String {
+/// Keep a value inside one Markdown table cell: escape backslashes and pipes (the GFM table
+/// splitter honours `\\|` even inside code spans) and flatten line breaks.
+fn table_safe(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace(['\r', '\n'], " ")
 }
 
-/// Inline-code cell content.
+/// Escape untrusted text (observed cloud names, rules, IDs) for a plain Markdown table cell
+/// so it renders literally: no emphasis, links, images, code spans, raw HTML, or entities.
+fn cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '|' | '~' | '&' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inline-code cell content. The fence is one backtick longer than the longest backtick
+/// run in `s`, so embedded backticks can never close the span early.
 fn code(s: &str) -> String {
     if s.is_empty() {
-        String::new()
-    } else {
-        format!("`{}`", cell(&s.replace('`', "'")))
+        return String::new();
     }
+    let mut longest = 0;
+    let mut run = 0;
+    for c in s.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    let body = table_safe(s);
+    // CommonMark strips one leading/trailing space; pad when the body touches a backtick.
+    let pad = if body.starts_with('`') || body.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{body}{pad}{fence}")
 }
 
 fn severity_badge(s: DriftSeverity) -> &'static str {

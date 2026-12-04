@@ -2281,8 +2281,8 @@ fn all_v07_aws_conformance_vectors_pass_against_compiled_bundles() {
         total += report.passed;
     }
     assert_eq!(
-        total, 30,
-        "expected all 30 v0.7 AWS vectors to be simulated"
+        total, 34,
+        "expected all 34 v0.7 AWS vectors to be simulated"
     );
 }
 
@@ -2310,10 +2310,12 @@ fn v07_controls_compile_together_in_one_spec() {
         .collect();
     for action in [
         "kms:ScheduleKeyDeletion",
+        "kms:DeleteImportedKeyMaterial",
         "kms:DisableKey",
         "kms:DisableKeyRotation",
         "kms:PutKeyPolicy",
         "ec2:RunInstances",
+        "ec2:ModifyInstanceMetadataDefaults",
         "ec2:ModifyInstanceMetadataOptions",
         "ec2:CreateDefaultVpc",
         "ec2:DisableSnapshotBlockPublicAccess",
@@ -2321,11 +2323,9 @@ fn v07_controls_compile_together_in_one_spec() {
     ] {
         assert!(actions.contains(action), "missing {action} in {actions:?}");
     }
-    assert!(
-        sids(&bundle)
-            .iter()
-            .any(|s| s == "DenyImdsHopLimitExceeded")
-    );
+    for sid in ["DenyImdsHopLimitExceeded", "DenyImdsHopLimitRaised"] {
+        assert!(sids(&bundle).iter().any(|s| s == sid), "missing {sid}");
+    }
     for (control, _) in v07_controls() {
         let mut suite: ConformanceSuite = load(&format!("conformance/{control}.json"));
         suite.vectors.retain(|v| v.cloud == Cloud::Aws);
@@ -2349,6 +2349,7 @@ fn protect_kms_keys_denies_destruction_and_optionally_key_policy() {
     assert_eq!(
         main["Action"],
         json!([
+            "kms:DeleteImportedKeyMaterial",
             "kms:DisableKey",
             "kms:DisableKeyRotation",
             "kms:PutKeyPolicy",
@@ -2371,6 +2372,7 @@ fn protect_kms_keys_denies_destruction_and_optionally_key_policy() {
     assert_eq!(
         stmt(&scps, "DenyKmsKeyDestruction")["Action"],
         json!([
+            "kms:DeleteImportedKeyMaterial",
             "kms:DisableKey",
             "kms:DisableKeyRotation",
             "kms:ScheduleKeyDeletion"
@@ -2402,15 +2404,33 @@ fn require_imdsv2_scopes_run_instances_to_instance_arns_and_gates_hop_limit() {
         run["Condition"]["StringNotEquals"],
         json!({"ec2:MetadataHttpTokens": "required"})
     );
+    let modify_actions = json!([
+        "ec2:ModifyInstanceMetadataDefaults",
+        "ec2:ModifyInstanceMetadataOptions"
+    ]);
+    // Post-launch changes are gated on the *requested* value (`ec2:Attribute/HttpTokens`), and
+    // only when the call sets it, so unrelated option changes and remediation stay allowed.
     let modify = stmt(&scps, "DenyImdsV1ModifyOptions");
-    assert_eq!(
-        modify["Action"],
-        json!(["ec2:ModifyInstanceMetadataOptions"])
-    );
+    assert_eq!(modify["Action"], modify_actions);
     assert_eq!(modify["Resource"], "*");
     assert_eq!(
         modify["Condition"]["StringNotEquals"],
-        json!({"ec2:MetadataHttpTokens": "required"})
+        json!({"ec2:Attribute/HttpTokens": "required"})
+    );
+    assert_eq!(
+        modify["Condition"]["Null"],
+        json!({"ec2:Attribute/HttpTokens": "false"})
+    );
+    let raised = stmt(&scps, "DenyImdsHopLimitRaised");
+    assert_eq!(raised["Action"], modify_actions);
+    assert_eq!(raised["Resource"], "*");
+    assert_eq!(
+        raised["Condition"]["NumericGreaterThan"],
+        json!({"ec2:Attribute/HttpPutResponseHopLimit": "2"})
+    );
+    assert_eq!(
+        raised["Condition"]["Null"],
+        json!({"ec2:Attribute/HttpPutResponseHopLimit": "false"})
     );
     let hop = stmt(&scps, "DenyImdsHopLimitExceeded");
     assert_eq!(hop["Action"], json!(["ec2:RunInstances"]));
@@ -2424,8 +2444,7 @@ fn require_imdsv2_scopes_run_instances_to_instance_arns_and_gates_hop_limit() {
     let no_hop = compile_v02("require_imdsv2", json!({"kind": "require_imdsv2"}));
     let ids = sids(&no_hop);
     assert!(
-        ids.iter()
-            .all(|s| !s.starts_with("DenyImdsHopLimitExceeded")),
+        ids.iter().all(|s| !s.starts_with("DenyImdsHopLimit")),
         "{ids:?}"
     );
     // Any hop limit is accepted when no maximum is configured.
@@ -2545,7 +2564,7 @@ fn harden_compute_runtime_shielded_vm_only_fails_closed_on_aws() {
 
 #[test]
 fn v07_controls_fail_closed_with_schema_drift_when_catalog_lacks_actions_or_keys() {
-    let cases: [(&str, Value, &str, Option<&str>); 3] = [
+    let cases: [(&str, Value, &str, Option<&str>); 4] = [
         (
             "kms",
             json!({"kind": "protect_kms_keys"}),
@@ -2557,6 +2576,12 @@ fn v07_controls_fail_closed_with_schema_drift_when_catalog_lacks_actions_or_keys
             json!({"kind": "require_imdsv2", "maxHopLimit": 1}),
             "ec2:ModifyInstanceMetadataOptions",
             Some("ec2:MetadataHttpPutResponseHopLimit"),
+        ),
+        (
+            "imds-defaults",
+            json!({"kind": "require_imdsv2"}),
+            "ec2:ModifyInstanceMetadataDefaults",
+            Some("ec2:Attribute/${AttributeName}"),
         ),
         (
             "harden",
@@ -2610,7 +2635,8 @@ fn v07_controls_fail_closed_with_schema_drift_when_catalog_lacks_actions_or_keys
             assert!(
                 out.diagnostics
                     .iter()
-                    .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains(key)),
+                    .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT
+                        && d.message.contains(key.split("${").next().unwrap_or(key))),
                 "{id}: {:#?}",
                 out.diagnostics
             );

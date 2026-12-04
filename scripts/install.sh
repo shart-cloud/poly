@@ -30,7 +30,8 @@ Options:
 Environment:
   POLY_BASE_URL    Fetch <asset>.tar.gz and SHA256SUMS.txt from this base URL instead of
                    https://github.com/shart-cloud/poly/releases/download/<tag>
-                   (http(s):// or file://, e.g. a mirror or a local release directory)
+                   (https:// or file://, e.g. a mirror or a local release directory;
+                   plain http:// is accepted only with curl, never with wget)
 
 Supported platforms: Linux x86_64, macOS arm64 (Apple Silicon).
 EOF
@@ -66,7 +67,22 @@ fetch() {
       if have curl; then
         curl --proto "${protos}" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" || die "download failed: $1"
       elif have wget; then
-        wget -q -O "$2" "$1" || die "download failed: $1"
+        # wget cannot pin protocols for redirects, so: https:// only, and any redirect that
+        # downgrades to http:// is detected from the server response headers and fails closed.
+        case "$1" in
+          https://*) ;;
+          *) die "refusing to download $1 with wget: only https:// URLs are allowed (install curl for other mirrors)" ;;
+        esac
+        wget_hdrs="$2.wget-headers"
+        wget -q -S -O "$2" "$1" 2>"${wget_hdrs}" || {
+          rm -f "$2"
+          die "download failed: $1"
+        }
+        if grep -Eiq '^[[:space:]]*location:[[:space:]]*http:' "${wget_hdrs}"; then
+          rm -f "$2"
+          die "refusing $1: the server redirected to a plain http:// URL"
+        fi
+        rm -f "${wget_hdrs}"
       else
         die "need curl or wget to download $1"
       fi
@@ -74,7 +90,14 @@ fetch() {
   esac
 }
 
+newline='
+'
 valid_tag() {
+  # grep matches line by line, so a value with an embedded newline must be rejected up front
+  # (otherwise "v1.2.3<newline>anything" would pass on its first line).
+  case "$1" in
+    *"${newline}"* | *"$(printf '\r')"*) return 1 ;;
+  esac
   printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
 }
 
@@ -187,6 +210,10 @@ main() {
     base_url="https://github.com/${POLY_REPO}/releases/download/${tag}"
   fi
   base_url="${base_url%/}"
+  case "${base_url}" in
+    https://* | http://* | file://*) ;;
+    *) die "POLY_BASE_URL must be an https:// or file:// URL (plain http:// only with curl; got '${base_url}')" ;;
+  esac
   tarball_url="${base_url}/${tarball}"
   sums_url="${base_url}/SHA256SUMS.txt"
   dest="${install_dir%/}/poly"
@@ -215,7 +242,8 @@ main() {
 
   tmp="$(mktemp -d 2>/dev/null || mktemp -d -t poly-install)"
   [ -n "${tmp}" ] && [ -d "${tmp}" ] || die "mktemp -d failed"
-  trap 'rm -rf "${tmp}"' EXIT
+  staged=""
+  trap 'rm -rf "${tmp}"; if [ -n "${staged}" ]; then rm -f "${staged}"; fi' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
@@ -247,13 +275,16 @@ main() {
   # Install (atomic rename within the target directory)
   # ---------------------------------------------------------------------------------------------
   mkdir -p "${install_dir}" || die "cannot create ${install_dir}"
-  staged="${install_dir%/}/.poly.install.$$"
+  # Unpredictable staging name (mktemp creates it exclusively, mode 0600) in the target directory
+  # so the final rename is atomic and nobody can pre-plant a symlink at a guessable path.
+  staged="$(mktemp "${install_dir%/}/.poly.install.XXXXXX" 2>/dev/null)" ||
+    die "cannot write to ${install_dir} (try --dir <path> or sudo)"
+  [ -n "${staged}" ] && [ -f "${staged}" ] && [ ! -L "${staged}" ] ||
+    die "cannot create a staging file in ${install_dir}"
   cp "${bin}" "${staged}" || die "cannot write to ${install_dir} (try --dir <path> or sudo)"
-  chmod 755 "${staged}"
-  mv -f "${staged}" "${dest}" || {
-    rm -f "${staged}"
-    die "cannot install ${dest}"
-  }
+  chmod 755 "${staged}" || die "cannot chmod ${staged}"
+  mv -f "${staged}" "${dest}" || die "cannot install ${dest}"
+  staged=""
 
   installed="$("${dest}" --version 2>/dev/null)" || die "installed ${dest} but '${dest} --version' failed"
   say "installed ${installed}"

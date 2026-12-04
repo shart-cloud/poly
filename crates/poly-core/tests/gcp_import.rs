@@ -169,8 +169,8 @@ fn all_managed() -> Value {
 
 const CMK_CEL: &str =
     "!has(resource.encryption.defaultKmsKeyName) || resource.encryption.defaultKmsKeyName == \"\"";
-const TLS_CEL: &str = "resource.settings.ipConfiguration.requireSsl == false";
-const SINK_CEL: &str = "resource.name.contains('/sinks/org-audit-')";
+const TLS_CEL: &str = "!has(resource.settings.ipConfiguration.requireSsl) || !resource.settings.ipConfiguration.requireSsl";
+const SINK_CEL: &str = "(resource.disabled) || resource.name.contains('/sinks/org-audit-') || resource.name.startsWith(\"org-audit-\")";
 const GKE_CEL: &str = "!('team' in resource.resourceLabels)";
 
 // ---------------------------------------------------------------------------
@@ -454,8 +454,8 @@ fn lifts_cmk_tls_and_log_sink_custom_constraints_from_wrapper_export() {
     let doc = json!({
         "customConstraints": [
             custom("custom.requireCmk", "storage.googleapis.com/Bucket", &["CREATE", "UPDATE"], CMK_CEL),
-            custom("custom.sqlRequireSsl", "sqladmin.googleapis.com/Instance", &["CREATE"], TLS_CEL),
-            custom("custom.lockAuditSinks", "logging.googleapis.com/LogSink", &["DELETE"], SINK_CEL),
+            custom("custom.sqlRequireSsl", "sqladmin.googleapis.com/Instance", &["UPDATE", "CREATE"], TLS_CEL),
+            custom("custom.lockAuditSinks", "logging.googleapis.com/LogSink", &["DELETE", "UPDATE"], SINK_CEL),
         ],
         "policies": [
             pol(ORG, "custom.requireCmk", json!([{ "enforce": true }])),
@@ -534,7 +534,7 @@ fn standalone_deny_custom_constraint_lifts_at_its_organization() {
         "custom.requireCmk",
         "storage.googleapis.com/Bucket",
         &["CREATE", "UPDATE"],
-        "!has(resource.encryption.defaultKmsKeyName)"
+        CMK_CEL
     )]);
     let report = import(&[input("custom.json", &doc)]);
     assert_eq!(report.summary.lifted_controls, 1);
@@ -611,6 +611,80 @@ fn unrecognized_custom_constraint_is_preserved_with_its_name_and_exemptions() {
         .unwrap();
     assert_eq!(exemption.constraint_name, "custom.requireGkeTeamLabel");
     assert_eq!(exemption.rules[0].enforce, Some(false));
+}
+
+#[test]
+fn narrower_custom_constraints_are_never_widened_by_lifting() {
+    // Each is covered by a Poly template, but lifting would add methods or clauses.
+    let cases = [
+        (
+            custom(
+                "custom.sqlRequireSslOnCreate",
+                "sqladmin.googleapis.com/Instance",
+                &["CREATE"],
+                TLS_CEL,
+            ),
+            "methodTypes [CREATE] would become [CREATE, UPDATE]",
+        ),
+        (
+            custom(
+                "custom.lockAuditSinkDeletes",
+                "logging.googleapis.com/LogSink",
+                &["DELETE"],
+                "resource.name.contains('/sinks/org-audit-')",
+            ),
+            "methodTypes [DELETE] would become [UPDATE, DELETE]",
+        ),
+        (
+            custom(
+                "custom.requireCmkKeyField",
+                "storage.googleapis.com/Bucket",
+                &["CREATE", "UPDATE"],
+                "!has(resource.encryption.defaultKmsKeyName)",
+            ),
+            "the condition would gain [`resource.encryption.defaultKmsKeyName==''`]",
+        ),
+    ];
+    for (constraint, why) in cases {
+        let short = constraint["name"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let report = import(&[input("cc.json", &json!([constraint.clone()]))]);
+        assert_eq!(report.summary.lifted_controls, 0, "{short}");
+        let hatch_id = short.trim_start_matches("custom.");
+        match hatch_of(&report, hatch_id) {
+            EscapeHatch::GcpCel {
+                method_types,
+                condition_cel,
+                ..
+            } => {
+                assert_eq!(
+                    serde_json::to_value(method_types).unwrap(),
+                    constraint["methodTypes"],
+                    "methods preserved exactly"
+                );
+                assert_eq!(
+                    condition_cel.as_str(),
+                    constraint["condition"].as_str().unwrap()
+                );
+            }
+            other => panic!("expected gcpCel for {short}, got {other:?}"),
+        }
+        let msg = report
+            .findings
+            .iter()
+            .find(|f| f.kind == GcpFindingKind::UnsupportedPattern)
+            .map(|f| f.message.as_str())
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        assert!(msg.contains("narrower than Poly's"), "{msg}");
+        assert!(msg.contains(why), "{msg}");
+        assert!(msg.contains("would broaden enforcement"), "{msg}");
+        assert_compiles(&report);
+    }
 }
 
 #[test]

@@ -16,7 +16,7 @@ const AFTER_WAIVER_CLOCK = "2027-06-02T00:00:00Z";
 /** Every preset paired with a conformance suite: Golden 5 (01–05) + v0.2 (07–11) + v0.7 (14–16). */
 const CONTROL_PRESETS = PRESETS.filter((p) => p.conformance !== null);
 const V02_PRESETS = PRESETS.filter((p) => /^(07|08|09|10|11)-/.test(p.id));
-const TOTAL_CONFORMANCE_VECTORS = 182;
+const TOTAL_CONFORMANCE_VECTORS = 186;
 
 function repoText(rel: string): string {
   return readFileSync(path.join(REPO_ROOT, rel), "utf8");

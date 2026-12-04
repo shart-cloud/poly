@@ -66,6 +66,27 @@
       }
     },
     {
+      "id": "aws-deny-delete-imported-key-material",
+      "description": "Deny kms:DeleteImportedKeyMaterial on a prod CMK with imported (BYOK) key material",
+      "cloud": "aws",
+      "targetPath": [
+        "r-ab12",
+        "ou-ab12-prod0001"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "aws_api_call",
+        "principalArn": "arn:aws:iam::111122223333:role/AppDeployer",
+        "action": "kms:DeleteImportedKeyMaterial",
+        "resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "context": {
+          "aws:PrincipalOrgPaths": "o-org1234567/r-ab12/ou-ab12-prod0001/111122223333"
+        },
+        "isRcpCheck": false
+      }
+    },
+    {
       "id": "aws-deny-put-key-policy",
       "description": "Deny kms:PutKeyPolicy when protectKeyPolicy is enabled",
       "cloud": "aws",

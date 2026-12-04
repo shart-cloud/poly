@@ -45,6 +45,8 @@ jobs:
 
 Compile the base branch's spec into a baseline bundle, then diff the PR against it. Any vector that flips from DENY to ALLOW is a regression, and the job fails on it.
 
+Take the baseline **and the ConformanceSuite** from the base branch, not from the PR head. A suite read from the PR is controlled by the PR author, who could delete or weaken the vectors that would catch their own regression.
+
 ```yaml
 name: poly
 on: pull_request
@@ -58,12 +60,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # keep the token out of .git/config, where a .ts spec could read it
 
       - name: Checkout base branch
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: .poly-base-src
+          persist-credentials: false
 
       - name: Baseline bundle (base branch)
         id: base
@@ -83,7 +88,7 @@ jobs:
           version: v0.5.0
           lock: policies/policy.lock.json
           base-bundle: .poly-base/policy-bundle.v1.json
-          conformance-suite: conformance/
+          conformance-suite: .poly-base-src/conformance/   # trusted: from the base branch
           fail-on-regression: true
           warn-expiring-days: 14
 
@@ -94,7 +99,9 @@ jobs:
           path: .poly-out/
 ```
 
-If the base branch has no spec yet, the baseline step fails. Add `continue-on-error: true` to that step. The PR step then notes the missing base bundle in its report and skips the diff instead of failing.
+With `fail-on-regression: true`, the regression gate **fails closed**: if `base-bundle` is empty or the file does not exist, the PR step fails before running poly. Otherwise a pull request could switch the gate off by deleting, renaming, or breaking the baseline.
+
+If the base branch has no spec yet (the very first PR that adds one), bootstrap once: add `continue-on-error: true` to the baseline step and `allow-missing-base: "true"` to the PR step. The PR step then warns that the gate is inactive, notes the missing base bundle in its report, and skips the diff. Remove `allow-missing-base` as soon as the base branch has a spec. Without `fail-on-regression`, a missing `base-bundle` is always reported and skipped, never fatal.
 
 ## FINOS CCC baseline: balanced SCPs, strict mode
 
@@ -116,16 +123,17 @@ Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte li
 |---|---|---|
 | `spec` | **required** | `.ts` or `.json` PolicySpec, relative to the workspace. `.ts` specs need [Bun](https://bun.sh) on the runner (`oven-sh/setup-bun`). |
 | `version` | `latest` | Release tag to download (`v0.5.0`, `0.5.0`, or `latest`). Pin a tag for reproducible CI. |
-| `base-bundle` | `""` | Baseline `policy-bundle.v1.json` for `poly diff`. A path that does not exist is reported and skipped. |
-| `conformance-suite` | `""` | ConformanceSuite file or directory, simulated against both bundles to find behavior flips. |
+| `base-bundle` | `""` | Baseline `policy-bundle.v1.json` for `poly diff`. A path that does not exist is reported and skipped, unless `fail-on-regression` is `true` (then it fails; see `allow-missing-base`). |
+| `conformance-suite` | `""` | ConformanceSuite file or directory, simulated against both bundles to find behavior flips. Check it out from the base branch, not the PR head. |
 | `schemas` | `""` | Custom `schema-pack.v1.json`. The default is the SchemaPack embedded in poly. |
-| `lock` | `""` | `policy.lock.json` to honour. It is copied to `<out>/policy.lock.json`, and the updated copy is written there. Your file is never modified. |
+| `lock` | `""` | `policy.lock.json` to honour. It is copied to `<out>/policy.lock.json`, and the updated copy is written there. Your file is never modified. A symlink is refused. |
 | `now` | `""` | RFC 3339 UTC clock. The default is the current UTC time, and `check` and `compile` use the same instant. |
 | `emit` | `tf` | `none` (bundle only), `tf`, or `all`. The bundle is always written. |
-| `out` | `.poly-out` | Output directory for the bundle, coverage, lockfile, `tf/`, and reports. |
+| `out` | `.poly-out` | Output directory for the bundle, coverage, lockfile, `tf/`, and reports. The step fails if `out`, a directory on its path inside the workspace, or anything inside it is a symlink. |
 | `balance` | `false` | Balanced AWS SCP/RCP packing (`--balance`) for both `compile` and `check`. |
 | `strict` | `false` | Treat `poly check` warnings as failures (`--strict`). |
-| `fail-on-regression` | `false` | Fail on any DENY → ALLOW behavioral regression. Requires `conformance-suite`; the action errors if it is missing. |
+| `fail-on-regression` | `false` | Fail on any DENY → ALLOW behavioral regression. Requires `conformance-suite` and an existing `base-bundle`; the action fails closed if either is missing. |
+| `allow-missing-base` | `false` | With `fail-on-regression: true`, warn and skip the gate instead of failing when `base-bundle` is empty or missing. Use only to bootstrap a repo with no baseline yet. |
 | `warn-expiring-days` | `30` | `W_WAIVER_EXPIRING_SOON` window, in days. |
 | `warn-budget-pct` | `85` | `W_SCP_BUDGET_HIGH` threshold (0–100). |
 | `comment` | `true` | Create or update the sticky PR comment on `pull_request` / `pull_request_target` events. |
@@ -150,6 +158,8 @@ Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte li
 ## The step fails when
 
 - an input is invalid, or the release download or checksum verification fails,
+- `fail-on-regression: true` is set and `base-bundle` is empty or missing (unless `allow-missing-base: true`),
+- `out` or `lock` is, or contains, a symlink,
 - `poly compile` fails,
 - `poly check` reports errors, or reports warnings with `strict: true`,
 - `poly diff` errors, or finds regressions with `fail-on-regression: true`.
@@ -162,7 +172,12 @@ Comment failures never fail the step. They log a warning instead.
 - The release tarball is checked against its `SHA256SUMS.txt` entry before extraction. A missing, duplicate, or mismatched entry fails the step. Only `<asset>/poly` is extracted.
 - poly's output is printed between `::stop-commands::` markers, so text from the spec cannot inject workflow commands.
 - The sticky comment is matched by the `<!-- poly-policy-diff -->` marker, and only on comments written by the token's own identity: the Actions bot for `GITHUB_TOKEN`, or the token's user for a PAT. A human comment that copies the marker is never edited.
-- **`pull_request_target`:** `.ts` specs are run by Bun. Never check out and compile an untrusted PR head in a `pull_request_target` workflow, because that runs fork code with a write token. Use `pull_request` for untrusted contributions.
+- poly runs with `GITHUB_TOKEN`, `INPUT_GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` removed from its environment, so a `.ts` spec evaluated by Bun cannot read the comment token from its environment. A `.ts` spec is still arbitrary code running as the runner user. Check out with `persist-credentials: false` so the token is not left in `.git/config` either.
+- The action refuses to follow symlinks in `out` (the directory, its in-workspace parents, and every file inside it) and in `lock`, so a committed symlink cannot redirect the report, the lockfile copy, or emitted IaC to another file.
+- The `fail-on-regression` gate fails closed when the baseline is missing (see `allow-missing-base`). Build the baseline and take the ConformanceSuite from the base branch, so the PR under test cannot edit what it is checked against.
+- Untrusted text in the report (compile, check, and diff stderr) is put in a code fence longer than any `~` run in it, so it cannot close the fence and inject Markdown into the PR comment.
+- The PR comment is created with a single, non-retried `POST`, so a timeout cannot create duplicate comments. With the curl transport, reads and updates (`GET`, `PATCH`) are retried.
+- **`pull_request_target`:** never check out and run the action on an untrusted PR head in a `pull_request_target` workflow, with **either** `.ts` or `.json` specs. `.ts` specs are code that Bun executes. With `.json` specs the PR head still controls every file the action reads (spec, lockfile, suite, schemas, symlinks), and the job holds a write token. Use `pull_request` for untrusted contributions. Fork PRs then get a read-only token, and the comment is skipped.
 
 ## Self-hosted runners and local runs
 

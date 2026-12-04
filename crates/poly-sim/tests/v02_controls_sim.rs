@@ -824,6 +824,11 @@ fn with_waived_constraint(bundle: &mut PolicyBundle, constraint: &str) {
     ));
 }
 
+const IMDS_MODIFY: &[&str] = &[
+    "ec2:ModifyInstanceMetadataDefaults",
+    "ec2:ModifyInstanceMetadataOptions",
+];
+
 fn tokens_not_required() -> Value {
     json!({"StringNotEquals": {"ec2:MetadataHttpTokens": "required"}})
 }
@@ -836,6 +841,7 @@ fn v07_bundle() -> PolicyBundle {
     scp.extend(guarded(
         "DenyKmsKeyDestruction",
         &[
+            "kms:DeleteImportedKeyMaterial",
             "kms:DisableKey",
             "kms:DisableKeyRotation",
             "kms:PutKeyPolicy",
@@ -852,15 +858,23 @@ fn v07_bundle() -> PolicyBundle {
     ));
     scp.extend(guarded(
         "DenyImdsV1ModifyOptions",
-        &["ec2:ModifyInstanceMetadataOptions"],
+        IMDS_MODIFY,
         "*",
-        tokens_not_required(),
+        json!({"StringNotEquals": {"ec2:Attribute/HttpTokens": "required"},
+               "Null": {"ec2:Attribute/HttpTokens": "false"}}),
     ));
     scp.extend(guarded(
         "DenyImdsHopLimitExceeded",
         &["ec2:RunInstances"],
         instance,
         json!({"NumericGreaterThan": {"ec2:MetadataHttpPutResponseHopLimit": "2"}}),
+    ));
+    scp.extend(guarded(
+        "DenyImdsHopLimitRaised",
+        IMDS_MODIFY,
+        "*",
+        json!({"NumericGreaterThan": {"ec2:Attribute/HttpPutResponseHopLimit": "2"},
+               "Null": {"ec2:Attribute/HttpPutResponseHopLimit": "false"}}),
     ));
     scp.extend(guarded(
         "DenyCreateDefaultVpc",
@@ -899,8 +913,8 @@ fn v07_bundle() -> PolicyBundle {
 fn every_v07_vector_passes_against_a_hand_built_bundle() {
     let bundle = v07_bundle();
     let expected_counts = [
-        ("protect_kms_keys", 20),
-        ("require_imdsv2", 12),
+        ("protect_kms_keys", 21),
+        ("require_imdsv2", 15),
         ("harden_compute_runtime", 24),
     ];
     let mut failures = String::new();
@@ -926,7 +940,7 @@ fn every_v07_vector_passes_against_a_hand_built_bundle() {
         }
     }
     assert!(failures.is_empty(), "v0.7 vector failures:\n{failures}");
-    assert_eq!(total, 56);
+    assert_eq!(total, 60);
 }
 
 #[test]

@@ -53,7 +53,11 @@ inputs:
     required: false
     default: "false"
   fail-on-regression:
-    description: "Fail when `poly diff --suite` finds a DENY -> ALLOW behavioral regression. Requires `conformance-suite`."
+    description: "Fail when `poly diff --suite` finds a DENY -> ALLOW behavioral regression. Requires `conformance-suite` and an existing `base-bundle` (fails closed if the baseline is missing; see `allow-missing-base`)."
+    required: false
+    default: "false"
+  allow-missing-base:
+    description: "With `fail-on-regression: true`, skip the regression gate (with a warning) instead of failing when `base-bundle` is empty or missing. Only for bootstrapping a repo that has no baseline yet."
     required: false
     default: "false"
   warn-expiring-days:
@@ -113,6 +117,7 @@ runs:
         INPUT_BALANCE: ${{ inputs.balance }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        INPUT_ALLOW_MISSING_BASE: ${{ inputs.allow-missing-base }}
         INPUT_WARN_EXPIRING_DAYS: ${{ inputs.warn-expiring-days }}
         INPUT_WARN_BUDGET_PCT: ${{ inputs.warn-budget-pct }}
         INPUT_COMMENT: ${{ inputs.comment }}

@@ -648,6 +648,9 @@ fn azure_unmanaged_assignment_and_exemptions() {
         policy_definition_id: "/providers/Microsoft.Authorization/policyDefinitions/abc".to_owned(),
         enforcement_mode: AzureEnforcementMode::DoNotEnforce,
         parameter_values: Default::default(),
+        not_scopes: vec![],
+        overrides: vec![],
+        resource_selectors: vec![],
     });
     // Shadow exemption against the *managed* assignment weakens a guardrail.
     snap.azure.exemptions.push(ObservedAzureExemption {
@@ -711,6 +714,145 @@ fn azure_unmanaged_assignment_and_exemptions() {
     );
     assert_eq!(hidden.findings.len(), 1);
     assert_eq!(hidden.findings[0].kind, DriftKind::ExemptionDrifted);
+}
+
+fn no_unmanaged() -> DriftOptions {
+    DriftOptions {
+        include_unmanaged: false,
+    }
+}
+
+#[test]
+fn azure_assignment_not_scopes_overrides_and_selectors_are_critical_content_drift() {
+    let bundle = golden(GOLDEN[4]);
+    type Tamper = fn(&mut ObservedAzureAssignment);
+    let cases: [(&str, Tamper); 3] = [
+        ("notScopes", |a| {
+            a.not_scopes = vec!["/subscriptions/00000000-0000-0000-0000-00000000beef".to_owned()];
+        }),
+        ("overrides", |a| {
+            a.overrides = vec![json!({"kind": "policyEffect", "value": "Audit"})];
+        }),
+        ("resourceSelectors", |a| {
+            a.resource_selectors = vec![json!({
+                "name": "only-westus",
+                "selectors": [{"kind": "resourceLocation", "in": ["westus"]}]
+            })];
+        }),
+    ];
+    for (field, tamper) in cases {
+        let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+        tamper(assignment(&mut snap, "ps-protect-audit-logging"));
+        // Never "in sync", and never hideable as unmanaged noise.
+        for report in [
+            drift(&bundle, &snap),
+            detect_drift(&bundle, &snap, &no_unmanaged()),
+        ] {
+            let f = only(&report);
+            assert_eq!(f.kind, DriftKind::ContentDrifted, "{field}");
+            assert_eq!(f.severity, DriftSeverity::Critical, "{field}");
+            assert_eq!(f.resource_kind, DriftResourceKind::AzureAssignment);
+            assert_eq!(
+                f.logical_id.as_deref(),
+                Some("az_assign_mg_root_protect_audit_logging")
+            );
+            assert!(
+                f.summary.starts_with(&format!("{field}: [] -> ")),
+                "{}",
+                f.summary
+            );
+            assert!(report.has_critical_drift);
+            assert_eq!(report.summary.in_sync, report.summary.desired_total - 1);
+        }
+    }
+
+    // The Audit override value is surfaced verbatim.
+    let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+    assignment(&mut snap, "ps-protect-audit-logging").overrides =
+        vec![json!({"kind": "policyEffect", "value": "Audit"})];
+    let report = drift(&bundle, &snap);
+    assert!(details(only(&report)).contains("\"value\":\"Audit\""));
+
+    // All three at once are all listed.
+    let a = assignment(&mut snap, "ps-protect-audit-logging");
+    a.not_scopes = vec!["/subscriptions/x".to_owned()];
+    a.resource_selectors = vec![json!({"name": "s"})];
+    let report = drift(&bundle, &snap);
+    let d = details(only(&report));
+    for field in ["notScopes", "overrides", "resourceSelectors"] {
+        assert!(d.contains(&format!("{field}: [] -> ")), "{d}");
+    }
+}
+
+#[test]
+fn snapshot_assignment_modifiers_deserialize_from_camel_case() {
+    let snap: LiveOrgSnapshot = serde_json::from_value(json!({
+        "azure": { "assignments": [{
+            "name": "a", "scope": "mg-root",
+            "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/x",
+            "notScopes": ["/subscriptions/s"],
+            "overrides": [{"kind": "policyEffect", "value": "Audit"}],
+            "resourceSelectors": [{"name": "r"}]
+        }]}
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let a = &snap.azure.assignments[0];
+    assert_eq!(a.not_scopes, vec!["/subscriptions/s".to_owned()]);
+    assert_eq!(a.overrides.len(), 1);
+    assert_eq!(a.resource_selectors.len(), 1);
+    // Empty modifiers are omitted on serialization.
+    let clean = LiveOrgSnapshot::from_bundle(&golden(GOLDEN[4]));
+    let v = serde_json::to_value(&clean).unwrap_or_else(|e| panic!("{e}"));
+    let asg = &v["azure"]["assignments"][0];
+    assert!(asg.get("notScopes").is_none() && asg.get("overrides").is_none());
+    assert!(asg.get("resourceSelectors").is_none());
+}
+
+#[test]
+fn snapshot_unknown_fields_are_rejected_at_every_level() {
+    let cases = [
+        json!({ "unexpected": true }),
+        json!({ "aws": { "policies": [], "extra": 1 } }),
+        json!({ "aws": { "policies": [{
+            "name": "x", "policyType": "SERVICE_CONTROL_POLICY", "documentJson": "{}",
+            "unexpected": 1
+        }]}}),
+        json!({ "azure": { "assignments": [], "extra": [] } }),
+        json!({ "azure": { "customDefinitions": [{
+            "name": "d", "scope": "mg", "policyRule": {}, "metadata": {}
+        }]}}),
+        json!({ "azure": { "initiatives": [{
+            "name": "i", "scope": "mg", "members": [{
+                "referenceId": "r", "policyDefinitionId": "p", "groupNames": []
+            }]
+        }]}}),
+        json!({ "azure": { "initiatives": [{ "name": "i", "scope": "mg", "extra": 1 }]}}),
+        // Misspelled or unmodelled assignment modifiers must never be silently dropped.
+        json!({ "azure": { "assignments": [{
+            "name": "a", "scope": "mg", "policyDefinitionId": "p",
+            "notScope": ["/subscriptions/s"]
+        }]}}),
+        json!({ "azure": { "assignments": [{
+            "name": "a", "scope": "mg", "policyDefinitionId": "p",
+            "nonComplianceMessages": []
+        }]}}),
+        json!({ "azure": { "exemptions": [{
+            "name": "e", "scope": "mg", "policyAssignmentId": "a", "resourceSelectors": []
+        }]}}),
+        json!({ "gcp": { "orgPolicies": [], "extra": 1 } }),
+        json!({ "gcp": { "customConstraints": [{
+            "name": "c", "actionType": "DENY", "extra": 1
+        }]}}),
+        json!({ "gcp": { "orgPolicies": [{
+            "parentTarget": "organizations/1", "constraintName": "c", "dryRunSpec": {}
+        }]}}),
+    ];
+    for case in cases {
+        let err = serde_json::from_value::<LiveOrgSnapshot>(case.clone())
+            .err()
+            .unwrap_or_else(|| panic!("accepted unknown field: {case}"));
+        assert!(err.to_string().contains("unknown field"), "{case}: {err}");
+    }
 }
 
 #[test]
@@ -906,6 +1048,132 @@ fn gcp_unmanaged_org_policy_is_info() {
     );
     assert_eq!(f.details, vec!["rules: allow_all".to_owned()]);
     assert!(!report.has_critical_drift);
+}
+
+fn child_policy(
+    parent: &str,
+    constraint: &str,
+    reset: bool,
+    enforce: Option<bool>,
+) -> ObservedGcpOrgPolicy {
+    ObservedGcpOrgPolicy {
+        parent_target: parent.to_owned(),
+        constraint_name: constraint.to_owned(),
+        inherit_from_parent: false,
+        reset,
+        rules: enforce
+            .map(|e| {
+                vec![GcpOrgPolicyRule {
+                    enforce: Some(e),
+                    allow_all: None,
+                    deny_all: None,
+                    allowed_values: vec![],
+                    denied_values: vec![],
+                    condition_cel: None,
+                }]
+            })
+            .unwrap_or_default(),
+    }
+}
+
+#[test]
+fn gcp_child_scope_override_of_managed_constraint_is_critical_even_without_unmanaged() {
+    let bundle = golden(GOLDEN[4]);
+    let org_id = "gcp_orgpol_organizations_123456789_custom_protect_audit_log_sink";
+    let cases = [
+        (
+            child_policy(
+                "projects/prod-1",
+                "custom.protectAuditLogSink",
+                false,
+                Some(false),
+            ),
+            "rule",
+        ),
+        (
+            child_policy(
+                "folders/55",
+                "constraints/custom.protectAuditLogSink",
+                true,
+                None,
+            ),
+            "reset: true",
+        ),
+    ];
+    for (policy, expect) in cases {
+        let name = format!("{} @ {}", policy.constraint_name, policy.parent_target);
+        let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+        snap.gcp.org_policies.push(policy);
+        for report in [
+            drift(&bundle, &snap),
+            detect_drift(&bundle, &snap, &no_unmanaged()),
+        ] {
+            let f = only(&report);
+            assert_eq!(f.kind, DriftKind::ContentDrifted, "{name}");
+            assert_eq!(f.severity, DriftSeverity::Critical, "{name}");
+            assert_eq!(f.resource_kind, DriftResourceKind::GcpOrgPolicy);
+            assert_eq!(f.name, name);
+            assert_eq!(f.logical_id.as_deref(), Some(org_id));
+            assert!(
+                f.summary
+                    .contains("child-scope override of managed constraint"),
+                "{}",
+                f.summary
+            );
+            let d = details(f);
+            assert!(d.contains(expect), "{d}");
+            assert!(d.contains("organizations/123456789"), "{d}");
+            assert!(report.has_critical_drift);
+            assert_eq!(report.summary.unmanaged, 0);
+            assert_eq!(report.summary.in_sync, report.summary.desired_total - 1);
+        }
+    }
+
+    // A project override is attributed to every managing ancestor (org first, then folder).
+    let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+    snap.gcp.org_policies.push(child_policy(
+        "projects/prod-1",
+        "custom.protectAuditLogSink",
+        false,
+        Some(false),
+    ));
+    let d = details(only(&drift(&bundle, &snap)));
+    assert!(
+        d.contains("constraint managed at [organizations/123456789 (gcp_orgpol_organizations_123456789_custom_protect_audit_log_sink), folders/111222333 (gcp_orgpol_folders_111222333_custom_protect_audit_log_sink)]"),
+        "{d}"
+    );
+}
+
+#[test]
+fn gcp_unrelated_or_peer_scope_policies_stay_unmanaged() {
+    let bundle = golden(GOLDEN[4]);
+    // Another organization, and an unmanaged constraint on a child scope, are not overrides.
+    for policy in [
+        child_policy(
+            "organizations/999",
+            "custom.protectAuditLogSink",
+            false,
+            Some(false),
+        ),
+        child_policy(
+            "projects/prod-1",
+            "compute.requireOsLogin",
+            false,
+            Some(false),
+        ),
+    ] {
+        let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+        snap.gcp.org_policies.push(policy);
+        let report = drift(&bundle, &snap);
+        let f = only(&report);
+        assert_eq!(f.kind, DriftKind::UnmanagedInCloud);
+        assert_eq!(f.severity, DriftSeverity::Info);
+        assert!(
+            detect_drift(&bundle, &snap, &no_unmanaged())
+                .findings
+                .is_empty()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,4 +1395,41 @@ fn drift_markdown_rendering() {
         "{md}"
     );
     assert!(md.contains("⚠️ warning"), "{md}");
+}
+
+#[test]
+fn drift_markdown_escapes_untrusted_observed_text() {
+    let bundle = golden(GOLDEN[0]);
+    let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+    snap.aws.policies.push(ObservedAwsPolicy {
+        name: "evil``name` | x".to_owned(),
+        policy_type: AwsPolicyType::ServiceControlPolicy,
+        document_json: "{}".to_owned(),
+        attached_target_ids: vec![
+            "[click](https://evil.example)".to_owned(),
+            "<img src=x onerror=alert(1)>".to_owned(),
+            "**bold**_em_~~s~~&amp;\\".to_owned(),
+        ],
+    });
+    let md = format_drift_markdown(&drift(&bundle, &snap));
+    let row = md
+        .lines()
+        .find(|l| l.contains("unmanaged_in_cloud"))
+        .unwrap_or_else(|| panic!("{md}"));
+    // The name's code span uses a fence longer than any embedded backtick run.
+    assert!(row.contains("| ```evil``name` \\| x``` |"), "{row}");
+    // Details render literally: no link, raw HTML, emphasis, strikethrough, or entity.
+    assert!(row.contains("\\[click\\](https://evil.example)"), "{row}");
+    assert!(row.contains("\\<img src=x onerror=alert(1)>"), "{row}");
+    assert!(
+        row.contains("\\*\\*bold\\*\\*\\_em\\_\\~\\~s\\~\\~\\&amp;\\\\"),
+        "{row}"
+    );
+    assert!(!row.contains(" <img"), "{row}");
+    // Six pipe-delimited cells survive (7 unescaped pipes).
+    let unescaped = row
+        .char_indices()
+        .filter(|&(i, c)| c == '|' && (i == 0 || row.as_bytes()[i - 1] != b'\\'))
+        .count();
+    assert_eq!(unescaped, 7, "{row}");
 }

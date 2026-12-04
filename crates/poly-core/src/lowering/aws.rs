@@ -1032,7 +1032,8 @@ fn validate_scp_catalog(
 }
 
 /// KMS key-destruction actions denied by `protect_kms_keys` (`kms:PutKeyPolicy` is opt-in).
-const KMS_DESTRUCTION_ACTIONS: [&str; 3] = [
+const KMS_DESTRUCTION_ACTIONS: [&str; 4] = [
+    "kms:DeleteImportedKeyMaterial",
     "kms:DisableKey",
     "kms:DisableKeyRotation",
     "kms:ScheduleKeyDeletion",
@@ -1060,31 +1061,31 @@ fn lower_protect_kms_keys(
 
 const KEY_IMDS_TOKENS: &str = "ec2:MetadataHttpTokens";
 const KEY_IMDS_HOP_LIMIT: &str = "ec2:MetadataHttpPutResponseHopLimit";
+/// Requested-value keys on `ec2:ModifyInstanceMetadata{Options,Defaults}` (SAR
+/// `ec2:Attribute/${AttributeName}`); absent when the call leaves that attribute unchanged.
+const KEY_ATTR_HTTP_TOKENS: &str = "ec2:Attribute/HttpTokens";
+const KEY_ATTR_HOP_LIMIT: &str = "ec2:Attribute/HttpPutResponseHopLimit";
 /// `ec2:MetadataHttp*` keys are only present on the instance resource of `ec2:RunInstances`.
 const EC2_INSTANCE_RESOURCE: &str = "arn:aws:ec2:*:*:instance/*";
+/// Post-launch IMDS weakening paths: per-instance options and account-level defaults.
+const IMDS_MODIFY_ACTIONS: [&str; 2] = [
+    "ec2:ModifyInstanceMetadataDefaults",
+    "ec2:ModifyInstanceMetadataOptions",
+];
 
 fn lower_require_imdsv2(
     ctx: &LoweringContext<'_>,
     policy: &PolicyDefinition,
     max_hop_limit: Option<u32>,
 ) -> Result<PolicyStatements, Box<Diagnostic>> {
-    let mut keys = vec![KEY_IMDS_TOKENS];
+    let mut keys = vec![KEY_IMDS_TOKENS, KEY_ATTR_HTTP_TOKENS];
     if max_hop_limit.is_some() {
         keys.push(KEY_IMDS_HOP_LIMIT);
+        keys.push(KEY_ATTR_HOP_LIMIT);
     }
-    validate_scp_catalog(
-        ctx,
-        policy,
-        &["ec2:RunInstances", "ec2:ModifyInstanceMetadataOptions"],
-        &keys,
-    )?;
-    let tokens_not_required = || {
-        condition(vec![(
-            "StringNotEquals",
-            KEY_IMDS_TOKENS.to_owned(),
-            text("required"),
-        )])
-    };
+    let mut actions = vec!["ec2:RunInstances"];
+    actions.extend(IMDS_MODIFY_ACTIONS);
+    validate_scp_catalog(ctx, policy, &actions, &keys)?;
     let mut out = PolicyStatements::default();
     out.scp.push(raw(
         "DenyImdsV1RunInstances",
@@ -1092,15 +1093,28 @@ fn lower_require_imdsv2(
             str_array(["ec2:RunInstances"]),
             false,
             text(EC2_INSTANCE_RESOURCE),
-            tokens_not_required(),
+            condition(vec![(
+                "StringNotEquals",
+                KEY_IMDS_TOKENS.to_owned(),
+                text("required"),
+            )]),
         ),
     ));
+    // `Null: false` scopes the deny to calls that actually set HttpTokens, so unrelated
+    // option changes and `optional -> required` remediation stay allowed.
     out.scp.push(raw(
         "DenyImdsV1ModifyOptions",
         deny(
-            str_array(["ec2:ModifyInstanceMetadataOptions"]),
+            str_array(IMDS_MODIFY_ACTIONS),
             false,
-            tokens_not_required(),
+            condition(vec![
+                (
+                    "StringNotEquals",
+                    KEY_ATTR_HTTP_TOKENS.to_owned(),
+                    text("required"),
+                ),
+                ("Null", KEY_ATTR_HTTP_TOKENS.to_owned(), text("false")),
+            ]),
         ),
     ));
     if let Some(limit) = max_hop_limit {
@@ -1115,6 +1129,21 @@ fn lower_require_imdsv2(
                     KEY_IMDS_HOP_LIMIT.to_owned(),
                     Value::String(limit.to_string()),
                 )]),
+            ),
+        ));
+        out.scp.push(raw(
+            "DenyImdsHopLimitRaised",
+            deny(
+                str_array(IMDS_MODIFY_ACTIONS),
+                false,
+                condition(vec![
+                    (
+                        "NumericGreaterThan",
+                        KEY_ATTR_HOP_LIMIT.to_owned(),
+                        Value::String(limit.to_string()),
+                    ),
+                    ("Null", KEY_ATTR_HOP_LIMIT.to_owned(), text("false")),
+                ]),
             ),
         ));
     }

@@ -1766,6 +1766,16 @@ fn protect_kms_keys_enforces_disable_before_destroy_with_sandbox_waiver() {
         "kms",
         json!({ "kind": "protect_kms_keys", "protectKeyPolicy": true })
     )])));
+    // disableBeforeDestroy forces a two-step destroy but cannot block DisableKey: ADR 0004
+    // classifies GCP `protect_kms_keys` as PreventivePartial, so `onPartial` must allow it.
+    assert!(
+        out.diagnostics.iter().any(|d| {
+            d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT
+                && d.message.contains("does not block disabling keys")
+        }),
+        "{:#?}",
+        out.diagnostics
+    );
     let bundle = assert_clean(&out, "kms");
     assert_eq!(
         assert_single_rule(org_policy(&bundle, ORG, KMS_DISABLE_BEFORE_DESTROY)).enforce,

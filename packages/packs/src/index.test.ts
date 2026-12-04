@@ -785,7 +785,7 @@ for (const c of NEW_PACKS) {
 describe("v0.7 baselines — control parameters", () => {
   it("startupBaseline: Day-1 defaults, optional region fence, internet gateways allowed", () => {
     const pack = startupBaseline({ scope: root });
-    expect(byId(pack, "startup-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 1 });
+    expect(byId(pack, "startup-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 2 });
     expect(byId(pack, "startup-protect-kms-keys").intent).toEqual({ kind: "protect_kms_keys", protectKeyPolicy: false });
     expect(byId(pack, "startup-block-public-storage").intent).toEqual({
       kind: "block_public_storage",
@@ -810,7 +810,7 @@ describe("v0.7 baselines — control parameters", () => {
       scope: root,
       regions: ["eu-west-1"],
       protectKeyPolicy: true,
-      maxImdsHopLimit: 2,
+      maxImdsHopLimit: 1,
       requireOrgPerimeterRcp: true,
       owner: "cto@example.com",
     });
@@ -819,7 +819,7 @@ describe("v0.7 baselines — control parameters", () => {
       regions: ["eu-west-1"],
       exemptGlobalServices: true,
     });
-    expect(byId(tuned, "startup-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 2 });
+    expect(byId(tuned, "startup-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 1 });
     expect(byId(tuned, "startup-protect-kms-keys").intent).toMatchObject({ protectKeyPolicy: true });
     expect(byId(tuned, "startup-block-public-storage").intent).toMatchObject({ requireOrgPerimeterRcp: true });
     expect(byId(tuned, "startup-require-imdsv2").metadata?.owner).toBe("cto@example.com");
@@ -880,7 +880,7 @@ describe("v0.7 baselines — control parameters", () => {
       allowedServices: ["s3", "ec2"],
     });
     expect(byId(pack, "pci-restrict-services").metadata?.frameworks).toEqual(["PCI-DSS-2.2"]);
-    expect(byId(pack, "pci-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 1 });
+    expect(byId(pack, "pci-require-imdsv2").intent).toEqual({ kind: "require_imdsv2", maxHopLimit: 2 });
     expect(byId(pack, "pci-protect-kms-keys").intent).toEqual({ kind: "protect_kms_keys", protectKeyPolicy: true });
     expect(byId(pack, "pci-protect-kms-keys").metadata?.frameworks).toEqual(["PCI-DSS-3.5", "PCI-DSS-3.6"]);
     expect(byId(pack, "pci-require-tls-in-transit").intent).toEqual({

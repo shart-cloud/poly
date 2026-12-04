@@ -1510,8 +1510,11 @@ struct CustomTemplate {
     poly_name: &'static str,
     resource_type: &'static str,
     methods: &'static [&'static str],
-    /// Whitespace-free, single-quoted CEL clauses the Poly template's condition fully covers.
-    clauses: &'static [&'static str],
+    /// The Poly template's condition is the OR of these clause groups; each group lists the
+    /// whitespace-free, single-quoted spellings of one equivalent clause. A source constraint
+    /// is lifted only when it covers every group with exactly `methods`, so lifting never
+    /// broadens enforcement.
+    clauses: &'static [&'static [&'static str]],
     intent: fn() -> ControlIntent,
 }
 
@@ -1521,8 +1524,8 @@ const CUSTOM_TEMPLATES: &[CustomTemplate] = &[
         resource_type: "storage.googleapis.com/Bucket",
         methods: &["CREATE", "UPDATE"],
         clauses: &[
-            "!has(resource.encryption.defaultKmsKeyName)",
-            "resource.encryption.defaultKmsKeyName==''",
+            &["!has(resource.encryption.defaultKmsKeyName)"],
+            &["resource.encryption.defaultKmsKeyName==''"],
         ],
         intent: || ControlIntent::RequireCmkEncryption {
             scopes: vec![EncryptionScope::ObjectStorage],
@@ -1534,8 +1537,8 @@ const CUSTOM_TEMPLATES: &[CustomTemplate] = &[
         resource_type: "sqladmin.googleapis.com/Instance",
         methods: &["CREATE", "UPDATE"],
         clauses: &[
-            "!has(resource.diskEncryptionConfiguration.kmsKeyName)",
-            "resource.diskEncryptionConfiguration.kmsKeyName==''",
+            &["!has(resource.diskEncryptionConfiguration.kmsKeyName)"],
+            &["resource.diskEncryptionConfiguration.kmsKeyName==''"],
         ],
         intent: || ControlIntent::RequireCmkEncryption {
             scopes: vec![EncryptionScope::Database],
@@ -1547,10 +1550,12 @@ const CUSTOM_TEMPLATES: &[CustomTemplate] = &[
         resource_type: "sqladmin.googleapis.com/Instance",
         methods: &["CREATE", "UPDATE"],
         clauses: &[
-            "!has(resource.settings.ipConfiguration.requireSsl)",
-            "resource.settings.ipConfiguration.requireSsl==false",
-            "!resource.settings.ipConfiguration.requireSsl",
-            "resource.settings.ipConfiguration.requireSsl!=true",
+            &["!has(resource.settings.ipConfiguration.requireSsl)"],
+            &[
+                "resource.settings.ipConfiguration.requireSsl==false",
+                "!resource.settings.ipConfiguration.requireSsl",
+                "resource.settings.ipConfiguration.requireSsl!=true",
+            ],
         ],
         intent: || ControlIntent::RequireTlsInTransit {
             services: vec![TlsService::Database],
@@ -1563,10 +1568,9 @@ const CUSTOM_TEMPLATES: &[CustomTemplate] = &[
         resource_type: "logging.googleapis.com/LogSink",
         methods: &["UPDATE", "DELETE"],
         clauses: &[
-            "resource.disabled==true",
-            "resource.disabled",
-            "resource.name.startsWith('org-audit-')",
-            "resource.name.contains('/sinks/org-audit-')",
+            &["resource.disabled==true", "resource.disabled"],
+            &["resource.name.startsWith('org-audit-')"],
+            &["resource.name.contains('/sinks/org-audit-')"],
         ],
         intent: || ControlIntent::ProtectAuditLogging {
             targets: vec![AuditTarget::AuditLogSink],
@@ -1605,7 +1609,16 @@ fn wraps_whole(s: &str) -> bool {
     false
 }
 
-fn match_template(c: &ParsedCustom) -> Option<&'static CustomTemplate> {
+/// How a custom constraint relates to a Poly template.
+enum TemplateMatch {
+    /// Same resource type, methods, and clause coverage: lifting is exact.
+    Exact(&'static CustomTemplate),
+    /// Every clause and method is covered by the template, but the source is narrower
+    /// (fewer methods or clauses): lifting would broaden enforcement, so it is not lifted.
+    Narrower(&'static CustomTemplate, String),
+}
+
+fn match_template(c: &ParsedCustom) -> Option<TemplateMatch> {
     if c.action_type != GcpActionType::Deny {
         return None;
     }
@@ -1614,14 +1627,56 @@ fn match_template(c: &ParsedCustom) -> Option<&'static CustomTemplate> {
     };
     let canonical = canonical_clause(&c.condition);
     let clauses: Vec<String> = canonical.split("||").map(canonical_clause).collect();
-    CUSTOM_TEMPLATES.iter().find(|t| {
+    let methods: BTreeSet<String> = c
+        .method_types
+        .iter()
+        .map(|m| m.trim().to_ascii_uppercase())
+        .collect();
+    let template = CUSTOM_TEMPLATES.iter().find(|t| {
         t.resource_type == resource_type
-            && c.method_types
-                .iter()
-                .all(|m| t.methods.contains(&m.as_str()))
+            && methods.iter().all(|m| t.methods.contains(&m.as_str()))
             && !clauses.is_empty()
-            && clauses.iter().all(|cl| t.clauses.contains(&cl.as_str()))
+            && clauses
+                .iter()
+                .all(|cl| t.clauses.iter().any(|group| group.contains(&cl.as_str())))
+    })?;
+
+    let mut widened = Vec::new();
+    let missing_methods: Vec<&str> = template
+        .methods
+        .iter()
+        .copied()
+        .filter(|m| !methods.contains(*m))
+        .collect();
+    if !missing_methods.is_empty() {
+        widened.push(format!(
+            "methodTypes {} would become {}",
+            fmt_list(methods.iter().map(String::as_str)),
+            fmt_list(template.methods.iter().copied())
+        ));
+    }
+    let missing_clauses: Vec<&str> = template
+        .clauses
+        .iter()
+        .filter(|group| !clauses.iter().any(|cl| group.contains(&cl.as_str())))
+        .filter_map(|group| group.first().copied())
+        .collect();
+    if !missing_clauses.is_empty() {
+        widened.push(format!(
+            "the condition would gain {}",
+            fmt_list(missing_clauses.iter().map(|cl| format!("`{cl}`")))
+        ));
+    }
+    Some(if widened.is_empty() {
+        TemplateMatch::Exact(template)
+    } else {
+        TemplateMatch::Narrower(template, widened.join(" and "))
     })
+}
+
+fn fmt_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
+    let parts: Vec<String> = items.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    format!("[{}]", parts.join(", "))
 }
 
 /// Audit resource types, methods, fields, and CEL; `true` when the CEL is valid.
@@ -1766,10 +1821,15 @@ fn plan_custom(ctx: &Ctx<'_>, c: &ParsedCustom, binds: &[&ParsedPolicy], plan: &
     let mut source_names = vec![c.name.clone()];
     source_names.extend(enforcing.iter().map(|(p, _)| p.name.clone()));
 
-    let template = (cel_ok && exemptions.is_empty() && !any_dropped)
+    let matched = (cel_ok && exemptions.is_empty() && !any_dropped)
         .then(|| match_template(c))
-        .flatten()
-        .filter(|t| !plan.lifted_templates.contains(t.poly_name));
+        .flatten();
+    let (template, narrower) = match matched {
+        Some(TemplateMatch::Exact(t)) => (Some(t), None),
+        Some(TemplateMatch::Narrower(t, why)) => (None, Some((t, why))),
+        None => (None, None),
+    };
+    let template = template.filter(|t| !plan.lifted_templates.contains(t.poly_name));
     if let Some(template) = template {
         plan.lifted_templates.insert(template.poly_name);
         let intent = (template.intent)();
@@ -1794,14 +1854,21 @@ fn plan_custom(ctx: &Ctx<'_>, c: &ParsedCustom, binds: &[&ParsedPolicy], plan: &
         return;
     }
 
+    let message = match &narrower {
+        Some((t, why)) => format!(
+            "custom constraint `{}` is narrower than Poly's `{}` template ({why}); lifting it would broaden enforcement, so it is preserved verbatim via `escapeHatch.gcpCel`",
+            c.short, t.poly_name
+        ),
+        None => format!(
+            "custom constraint `{}` has no portable control match; preserved verbatim via `escapeHatch.gcpCel`",
+            c.short
+        ),
+    };
     plan.finding(
         &doc,
         Some(&c.name),
         GcpFindingKind::UnsupportedPattern,
-        format!(
-            "custom constraint `{}` has no portable control match; preserved verbatim via `escapeHatch.gcpCel`",
-            c.short
-        ),
+        message,
         None,
     );
     // `lowering/gcp.rs` names a `gcp_cel` constraint `custom.<lowerCamel(policy id)>`: using the
@@ -2029,7 +2096,12 @@ fn ts_string(s: &str) -> String {
     canonical_json(&Value::String(s.to_owned()))
 }
 
+/// Object-literal key. `__proto__` is emitted as a computed key: a plain (even quoted)
+/// `__proto__:` in an object literal sets the prototype instead of creating a property.
 fn ts_key(key: &str) -> String {
+    if key == "__proto__" {
+        return format!("[{}]", ts_string(key));
+    }
     if is_identifier(key) {
         key.to_owned()
     } else {
@@ -2135,7 +2207,7 @@ fn sanitize_comment(raw: &str) -> String {
 }
 
 fn scope_ref(name: &str) -> String {
-    if is_identifier(name) {
+    if is_identifier(name) && name != "__proto__" {
         format!("org.scopes.{name}")
     } else {
         format!("org.scopes[{}]", ts_string(name))
@@ -2443,4 +2515,20 @@ pub fn format_gcp_import_markdown(report: &GcpImportReport) -> String {
 /// Pretty-printed JSON audit report (`GcpImportReport` serialized with camelCase fields).
 pub fn format_gcp_import_json(report: &GcpImportReport) -> String {
     serde_json::to_string_pretty(report).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto_keys_and_scopes_are_emitted_safely() {
+        assert_eq!(ts_key("__proto__"), "[\"__proto__\"]");
+        assert_eq!(ts_key("plain"), "plain");
+        assert_eq!(ts_key("needs-quote"), "\"needs-quote\"");
+        assert_eq!(scope_ref("__proto__"), "org.scopes[\"__proto__\"]");
+        let mut map = Map::new();
+        map.insert("__proto__".to_owned(), Value::from(1));
+        assert_eq!(ts_inline(&Value::Object(map)), "{ [\"__proto__\"]: 1 }");
+    }
 }

@@ -18,7 +18,10 @@ export interface StartupBaselineOptions<S extends string> {
   readonly owner?: string | undefined;
   /** AWS only: also deny `kms:PutKeyPolicy` by non-break-glass principals (default `false`). */
   readonly protectKeyPolicy?: boolean | undefined;
-  /** IMDSv2 PUT response hop limit (default `1`; `null` emits no hop limit). */
+  /**
+   * IMDSv2 PUT response hop limit (default `2`, AWS's recommendation so containers/EKS pods on EC2
+   * keep working; pass `1` for strict non-container hosts; `null` emits no hop limit).
+   */
   readonly maxImdsHopLimit?: number | null | undefined;
   /** Also confine S3 access to the AWS org perimeter with an RCP; needs `awsOrgId` (default `false`). */
   readonly requireOrgPerimeterRcp?: boolean | undefined;
@@ -35,7 +38,7 @@ export function startupBaseline<S extends string>(options: StartupBaselineOption
   if (options.regions?.length === 0) {
     throw new Error("startupBaseline: `regions` must name at least one region (omit it to skip the region fence)");
   }
-  const maxHopLimit = options.maxImdsHopLimit === undefined ? 1 : options.maxImdsHopLimit;
+  const maxHopLimit = options.maxImdsHopLimit === undefined ? 2 : options.maxImdsHopLimit;
   const common = {
     owner: options.owner ?? "platform-security",
     pack: STARTUP_PACK_ID,
