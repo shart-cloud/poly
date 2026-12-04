@@ -1,10 +1,10 @@
 //! Pass 1: Structural `PolicySpec` and `OrgGraph` validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use poly_ir::{
-    Cloud, ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity, OrgGraph,
-    POLICY_SPEC_VERSION, PolicyDefinition, PolicySpec, SourceSpan,
+    AzureTargetKind, Cloud, ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity,
+    GcpTargetKind, OrgGraph, POLICY_SPEC_VERSION, PolicyDefinition, PolicySpec, SourceSpan,
 };
 
 use crate::regions;
@@ -102,6 +102,10 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
         }
     }
 
+    validate_org_targets(&spec.org, &mut diags);
+    validate_break_glass(&spec.org, &mut diags);
+    validate_normalized_policy_ids(spec, &mut diags);
+
     // Validate policies
     let mut seen_policy_ids = BTreeSet::new();
     let mut targets_aws = false;
@@ -168,6 +172,7 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
         }
 
         validate_scope_targets(&spec.org, pol, &mut diags);
+        validate_azure_subscription_targets(&spec.org, pol, &mut diags);
         validate_intent_regions(pol, &mut diags);
         validate_v02_intents(&spec.org, pol, &mut diags);
         if aws_org_id_required_by.is_none() && requires_aws_org_id(pol) {
@@ -271,6 +276,264 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
     match parsed_now {
         Some(ts) => Ok(ts),
         None => Err(diags),
+    }
+}
+
+/// Every concrete cloud target ID must be non-empty and whitespace-free; GCP IDs must carry the
+/// resource-name prefix matching their kind. Distinct Azure / GCP target IDs must not collide
+/// after the identifier normalization the lowering backends apply to logical IDs and names.
+fn validate_org_targets(org: &OrgGraph, diags: &mut Vec<Diagnostic>) {
+    let mut azure_keys: BTreeMap<String, &str> = BTreeMap::new();
+    let mut gcp_keys: BTreeMap<String, &str> = BTreeMap::new();
+    for (scope, node) in &org.scopes {
+        let ids = node
+            .targets
+            .aws
+            .iter()
+            .map(|t| (Cloud::Aws, t.id.as_str()))
+            .chain(node.targets.azure.iter().map(|t| (Cloud::Azure, t.id.as_str())))
+            .chain(node.targets.gcp.iter().map(|t| (Cloud::Gcp, t.id.as_str())));
+        for (cloud, id) in ids {
+            if id.is_empty() || id.chars().any(char::is_whitespace) {
+                diags.push(invalid_spec(
+                    None,
+                    Some(cloud),
+                    Some(scope),
+                    None,
+                    format!(
+                        "scope `{scope}` binds a `{}` target with an empty or whitespace-containing id `{id}`",
+                        cloud.as_str()
+                    ),
+                    "Use the exact cloud target identifier (no empty values or whitespace).",
+                ));
+            }
+        }
+        for target in &node.targets.gcp {
+            let prefix = match target.kind {
+                GcpTargetKind::Organization => "organizations/",
+                GcpTargetKind::Folder => "folders/",
+                GcpTargetKind::Project => "projects/",
+            };
+            let suffix_ok = target
+                .id
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+            if !suffix_ok {
+                diags.push(invalid_spec(
+                    None,
+                    Some(Cloud::Gcp),
+                    Some(scope),
+                    None,
+                    format!(
+                        "scope `{scope}` binds GCP target `{}` whose id does not match its kind (expected `{prefix}<id>`)",
+                        target.id
+                    ),
+                    "Use GCP resource names: `organizations/<id>`, `folders/<id>`, or `projects/<id>`.",
+                ));
+            }
+            check_normalized_collision(
+                &mut gcp_keys,
+                snake_key(&target.id),
+                &target.id,
+                Cloud::Gcp,
+                scope,
+                diags,
+            );
+        }
+        for target in &node.targets.azure {
+            check_normalized_collision(
+                &mut azure_keys,
+                ident_key(&target.id),
+                &target.id,
+                Cloud::Azure,
+                scope,
+                diags,
+            );
+        }
+    }
+}
+
+fn check_normalized_collision<'a>(
+    seen: &mut BTreeMap<String, &'a str>,
+    key: String,
+    raw: &'a str,
+    cloud: Cloud,
+    scope: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match seen.get(&key) {
+        Some(prev) if *prev != raw => diags.push(invalid_spec(
+            None,
+            Some(cloud),
+            Some(scope),
+            None,
+            format!(
+                "`{}` target ids `{prev}` and `{raw}` both normalize to identifier `{key}`, which would collide in emitted logical ids and resource names",
+                cloud.as_str()
+            ),
+            "Give each cloud target an id that stays distinct after lowercasing and collapsing non-alphanumerics to `_`.",
+        )),
+        Some(_) => {}
+        None => {
+            seen.insert(key, raw);
+        }
+    }
+}
+
+/// A bare `*` break-glass ARN would exempt every principal from all SCP denies.
+fn validate_break_glass(org: &OrgGraph, diags: &mut Vec<Diagnostic>) {
+    for arn in &org.break_glass.aws_principal_arns {
+        let trimmed = arn.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            diags.push(invalid_spec(
+                None,
+                Some(Cloud::Aws),
+                None,
+                None,
+                format!(
+                    "break-glass ARN `{arn}` is empty or a bare `*`; a bare `*` would exempt every principal from all SCP denies"
+                ),
+                "List concrete break-glass role ARNs (e.g., `arn:aws:iam::*:role/OrgBreakGlass*`).",
+            ));
+        }
+    }
+}
+
+type Normalizer = fn(&str) -> String;
+
+/// Distinct policy ids must stay distinct under every identifier normalization the backends use
+/// (Azure `ident`, GCP `snake_case`, GCP custom-constraint `lowerCamelCase`).
+fn validate_normalized_policy_ids(spec: &PolicySpec, diags: &mut Vec<Diagnostic>) {
+    let normalizers: [(&str, Normalizer); 3] = [
+        ("identifier", ident_key),
+        ("snake_case identifier", snake_key),
+        ("custom constraint name", lower_camel_key),
+    ];
+    for (label, normalize) in normalizers {
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for pol in &spec.policies {
+            if pol.id.trim().is_empty() {
+                continue; // reported separately
+            }
+            let key = normalize(&pol.id);
+            match seen.get(&key) {
+                Some(prev) if *prev != pol.id => diags.push(invalid_spec(
+                    Some(&pol.id),
+                    None,
+                    None,
+                    pol.source_span.as_ref(),
+                    format!(
+                        "policy ids `{prev}` and `{}` both normalize to {label} `{key}`, which would collide in emitted artifact names",
+                        pol.id
+                    ),
+                    "Rename one policy so ids differ in more than case or punctuation.",
+                )),
+                Some(_) => {}
+                None => {
+                    seen.insert(key, pol.id.as_str());
+                }
+            }
+        }
+    }
+}
+
+/// Azure `ident`: lowercase ASCII alphanumerics, every other run collapsed to `_`.
+fn ident_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// GCP `snake_case`: like [`ident_key`] but also splits camelCase boundaries.
+fn snake_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut prev_lower_or_digit = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower_or_digit && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            prev_lower_or_digit = false;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// GCP custom constraint `lowerCamelCase` (`deny-external-ip` -> `denyExternalIp`).
+fn lower_camel_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut upper_next = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if out.is_empty() {
+                if !ch.is_ascii_alphabetic() {
+                    out.push('p');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else if upper_next {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(ch);
+            }
+            upper_next = false;
+        } else {
+            upper_next = true;
+        }
+    }
+    out
+}
+
+/// Azure subscription-scoped assignments are not representable in the v0.3 `PolicyBundle`
+/// (it carries no Azure scope kind), so fail closed instead of emitting Management Group resources.
+fn validate_azure_subscription_targets(
+    org: &OrgGraph,
+    pol: &PolicyDefinition,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !pol.clouds.contains(&Cloud::Azure) {
+        return;
+    }
+    for scope in &pol.scopes {
+        let Some(node) = org.scopes.get(scope) else {
+            continue;
+        };
+        for target in &node.targets.azure {
+            if target.kind == AzureTargetKind::Subscription {
+                diags.push(Diagnostic {
+                    code: DiagnosticCode::E_UNSUPPORTED_CONTROL,
+                    severity: DiagnosticSeverity::Error,
+                    policy_id: Some(pol.id.clone()),
+                    cloud: Some(Cloud::Azure),
+                    scope: Some(scope.clone()),
+                    source_span: pol.source_span.clone(),
+                    message: format!(
+                        "policy `{}` targets Azure subscription `{}` in scope `{scope}`; Azure subscription-scoped assignments are not yet supported in v0.3",
+                        pol.id, target.id
+                    ),
+                    remediation: Some(
+                        "Bind a `management_group` target instead (subscription scopes are planned for v0.4).".to_owned(),
+                    ),
+                });
+            }
+        }
     }
 }
 

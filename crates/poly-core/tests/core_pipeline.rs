@@ -737,7 +737,7 @@ fn golden_specs_pass_structural_validation() {
 }
 
 #[test]
-fn compiled_golden_5_bundles_pass_all_62_multi_cloud_conformance_vectors() {
+fn compiled_golden_5_bundles_pass_all_69_multi_cloud_conformance_vectors() {
     let pack = fixture_schema_pack();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let pairs = [
@@ -796,8 +796,9 @@ fn compiled_golden_5_bundles_pass_all_62_multi_cloud_conformance_vectors() {
         passed += report.passed;
     }
 
-    assert_eq!(total, 64);
-    assert_eq!(passed, 64);
+    // 11 restrict_regions + 16 block_public_storage + 10 tags + 13 cmk + 19 audit logging.
+    assert_eq!(total, 69);
+    assert_eq!(passed, 69);
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,7 +1056,7 @@ fn v0_2_capability_matrix_classifies_every_cloud() {
 }
 
 #[test]
-fn compiled_v0_2_controls_pass_all_55_multi_cloud_conformance_vectors() {
+fn compiled_v0_2_controls_pass_all_57_multi_cloud_conformance_vectors() {
     let pack = fixture_schema_pack();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let spec_raw = match std::fs::read_to_string(root.join("tests/v02-controls/spec-all-five.json"))
@@ -1145,6 +1146,228 @@ fn compiled_v0_2_controls_pass_all_55_multi_cloud_conformance_vectors() {
         }
     }
 
-    assert_eq!(total, 55, "expected 55 multi-cloud v0.2 conformance vectors");
+    assert_eq!(total, 57, "expected 57 multi-cloud v0.2 conformance vectors");
     assert_eq!(passed, total);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3 Pass 1 totality blockers
+// ---------------------------------------------------------------------------
+
+fn regions_policy(id: &str) -> PolicyDefinition {
+    simple_policy(
+        id,
+        ControlIntent::RestrictRegions {
+            regions: vec!["us-east-1".to_owned()],
+            exempt_global_services: true,
+        },
+    )
+}
+
+fn assert_rejected(out: &CompileOutput, code: DiagnosticCode, needle: &str) {
+    assert!(out.bundle.is_none(), "{needle}: no bundle on rejection");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == code && d.is_error() && d.message.contains(needle)),
+        "expected {code:?} containing `{needle}`: {:#?}",
+        out.diagnostics
+    );
+}
+
+type OrgMutation = fn(&mut OrgGraph);
+
+#[test]
+fn rejects_empty_whitespace_and_misprefixed_cloud_target_ids() {
+    let mutations: [(&str, OrgMutation); 6] = [
+        ("empty aws", |org| {
+            if let Some(p) = org.scopes.get_mut("prod") {
+                p.targets.aws[0].id = String::new();
+            }
+        }),
+        ("space azure", |org| {
+            if let Some(p) = org.scopes.get_mut("prod") {
+                p.targets.azure[0].id = "mg prod".to_owned();
+            }
+        }),
+        ("trailing gcp", |org| {
+            if let Some(p) = org.scopes.get_mut("prod") {
+                p.targets.gcp[0].id = "folders/987654321 ".to_owned();
+            }
+        }),
+        ("empty gcp org", |org| {
+            if let Some(r) = org.scopes.get_mut("root") {
+                r.targets.gcp[0].id = String::new();
+            }
+        }),
+        ("folder as org", |org| {
+            if let Some(r) = org.scopes.get_mut("root") {
+                r.targets.gcp[0].id = "folders/1".to_owned();
+            }
+        }),
+        ("empty suffix", |org| {
+            if let Some(p) = org.scopes.get_mut("prod") {
+                p.targets.gcp[0].id = "folders/".to_owned();
+            }
+        }),
+    ];
+    for (label, mutate) in mutations {
+        let mut org = base_org();
+        mutate(&mut org);
+        let out = compile_spec(org, vec![regions_policy("regions")]);
+        assert!(out.bundle.is_none(), "{label}: rejected");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("target")),
+            "{label}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn gcp_lowering_returns_invalid_spec_instead_of_panicking_on_empty_org_id() {
+    let mut org = base_org();
+    if let Some(r) = org.scopes.get_mut("root") {
+        r.targets.gcp[0].id = String::new();
+    }
+    let mut pol = simple_policy(
+        "cmk",
+        ControlIntent::RequireCmkEncryption {
+            scopes: vec![EncryptionScope::ObjectStorage],
+            kms_key_pattern: None,
+        },
+    );
+    pol.clouds = vec![Cloud::Gcp];
+    let spec = PolicySpec {
+        schema_version: POLICY_SPEC_VERSION.to_owned(),
+        org,
+        policies: vec![pol],
+    };
+    let pack = fixture_schema_pack();
+    let waivers = BTreeMap::new();
+    let ctx = poly_core::lowering::LoweringContext {
+        spec: &spec,
+        schemas: &pack,
+        lockfile: &Lockfile::default(),
+        active_waivers: &waivers,
+        repack: false,
+        max_scps_per_target: 5,
+    };
+    let item = poly_core::LoweringItem {
+        policy_id: "cmk".to_owned(),
+        cloud: Cloud::Gcp,
+        scope: "prod".to_owned(),
+        fidelity: Fidelity::PreventiveFull,
+        rationale: None,
+    };
+    let result = poly_core::lowering::gcp::lower_gcp(&ctx, &[&item]);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("organizations/")),
+        "{:#?}",
+        result.diagnostics
+    );
+    assert!(result.bundle.custom_constraints.is_empty());
+}
+
+#[test]
+fn azure_subscription_targets_fail_closed_until_v0_4() {
+    let mut org = base_org();
+    if let Some(p) = org.scopes.get_mut("prod") {
+        p.targets.azure = vec![AzureTarget {
+            kind: AzureTargetKind::Subscription,
+            id: "00000000-1111-2222-3333-444444444444".to_owned(),
+        }];
+    }
+    let out = compile_spec(org.clone(), vec![regions_policy("regions")]);
+    assert_rejected(
+        &out,
+        DiagnosticCode::E_UNSUPPORTED_CONTROL,
+        "Azure subscription-scoped assignments are not yet supported in v0.3",
+    );
+    let diag = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL)
+        .map(|d| (d.cloud, d.scope.clone()));
+    assert_eq!(diag, Some((Some(Cloud::Azure), Some("prod".to_owned()))));
+
+    // Policies that do not target Azure are unaffected by the subscription binding.
+    let mut no_azure = regions_policy("regions");
+    no_azure.clouds = vec![Cloud::Aws, Cloud::Gcp];
+    let ok = compile_spec(org, vec![no_azure]);
+    assert!(
+        !ok.diagnostics.iter().any(|d| d.is_error()),
+        "{:#?}",
+        ok.diagnostics
+    );
+}
+
+#[test]
+fn rejects_bare_wildcard_and_empty_break_glass_arns() {
+    for arn in ["*", " * ", "", "  "] {
+        let mut org = base_org();
+        org.break_glass
+            .aws_principal_arns
+            .push(arn.to_owned());
+        let out = compile_spec(org, vec![regions_policy("regions")]);
+        assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "break-glass ARN");
+    }
+}
+
+#[test]
+fn rejects_policy_and_target_ids_that_collide_after_normalization() {
+    let out = compile_spec(
+        base_org(),
+        vec![regions_policy("deny.x"), regions_policy("deny-x")],
+    );
+    assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "both normalize to");
+    assert!(has_invalid_spec(&out, "`deny.x`") && has_invalid_spec(&out, "`deny-x`"));
+
+    let out = compile_spec(
+        base_org(),
+        vec![regions_policy("denyX"), regions_policy("deny_x")],
+    );
+    assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "both normalize to");
+
+    let mut org = base_org();
+    if let Some(r) = org.scopes.get_mut("root") {
+        r.targets.azure[0].id = "mg.a".to_owned();
+    }
+    if let Some(p) = org.scopes.get_mut("prod") {
+        p.targets.azure[0].id = "mg-a".to_owned();
+    }
+    let out = compile_spec(org, vec![regions_policy("regions")]);
+    assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "both normalize to");
+    assert!(has_invalid_spec(&out, "`mg.a`") && has_invalid_spec(&out, "`mg-a`"));
+
+    let mut org = base_org();
+    if let Some(p) = org.scopes.get_mut("prod") {
+        p.targets.gcp.push(GcpTarget {
+            kind: GcpTargetKind::Folder,
+            id: "folders/ABC".to_owned(),
+        });
+        p.targets.gcp.push(GcpTarget {
+            kind: GcpTargetKind::Folder,
+            id: "folders/abc".to_owned(),
+        });
+    }
+    let out = compile_spec(org, vec![regions_policy("regions")]);
+    assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "both normalize to");
+
+    // The same target id bound in two scopes is one target, not a collision.
+    let mut org = base_org();
+    if let Some(p) = org.scopes.get_mut("prod") {
+        p.targets.azure[0].id = "mg-root".to_owned();
+    }
+    let out = compile_spec(org, vec![regions_policy("regions")]);
+    assert!(
+        !has_invalid_spec(&out, "both normalize to"),
+        "{:#?}",
+        out.diagnostics
+    );
 }

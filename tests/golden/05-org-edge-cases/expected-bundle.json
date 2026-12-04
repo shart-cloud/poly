@@ -109,7 +109,7 @@
           "UPDATE",
           "DELETE"
         ],
-        "conditionCel": "resource.disabled == true || resource.name.startsWith('org-audit-')",
+        "conditionCel": "resource.disabled == true || resource.name.startsWith('org-audit-') || resource.name.contains('/sinks/org-audit-')",
         "actionType": "DENY",
         "sourcePolicyId": "protect-audit-logging"
       }

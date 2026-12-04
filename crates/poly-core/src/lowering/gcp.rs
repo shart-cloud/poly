@@ -12,12 +12,17 @@
 //!   `E_GCP_CONSTRAINT_CONFLICT`. A time-bound waiver survives the merge only when every
 //!   contributing binding is waived (earliest expiry wins), so an unwaived policy is never relaxed.
 //!
-//! **Hierarchy region guard:** after merging, `constraints/gcp.resourceLocations` allowlists are
-//! resolved top-down through the `OrgGraph` (ancestors first). Each descendant allowlist is
-//! intersected with the effective allowlist of its nearest enforcing ancestor scope, so a child
-//! folder/project can never widen past its org/folder: narrowing is kept as-is, widening is clamped
-//! to `child ∩ ancestor`, and a disjoint child is `E_GCP_CONSTRAINT_CONFLICT`. A deny-only child
-//! inherits the ancestor allowlist (it would otherwise replace it, since `inheritFromParent` is off).
+//! A merged list rule never carries both `allowedValues` and `deniedValues` (GCP Org Policy v2
+//! rejects that): the deny list is folded into the allowlist (`allowed - denied`), and an emptied
+//! allowlist is `E_GCP_CONSTRAINT_CONFLICT`.
+//!
+//! **Hierarchy list guard:** after merging, every list constraint is resolved top-down through the
+//! `OrgGraph` (ancestors first), since org policies are emitted with `inheritFromParent: false`.
+//! Each descendant rule is clamped to the effective rule of its nearest enforcing ancestor scope:
+//! an ancestor `denyAll` forces `denyAll` (a child allowlist conflicts); an ancestor allowlist is
+//! intersected (or inherited by a deny-only child) and the child deny list subtracted; an ancestor
+//! deny list is unioned into the child's (or subtracted from a child allowlist). Widening is
+//! clamped, and an emptied child allowlist is `E_GCP_CONSTRAINT_CONFLICT`.
 //!
 //! Active scope waivers on boolean / custom constraints emit a conditional override on the waived
 //! child target: `enforce: false` while `request.time < timestamp(expiresAt)`, then `enforce: true`.
@@ -88,7 +93,7 @@ const PROTECT_AUDIT_LOG_SINK: CustomTemplate = CustomTemplate {
     description: "Deny disabling Cloud Logging sinks or deleting/mutating org-audit-* log sinks.",
     resource_type: "logging.googleapis.com/LogSink",
     method_types: METHODS_UPDATE_DELETE,
-    condition_cel: "resource.disabled == true || resource.name.startsWith('org-audit-')",
+    condition_cel: "resource.disabled == true || resource.name.startsWith('org-audit-') || resource.name.contains('/sinks/org-audit-')",
 };
 
 const REQUIRE_SSL_CLOUD_SQL: CustomTemplate = CustomTemplate {
@@ -713,10 +718,16 @@ fn resolve_parent_org(
             .iter()
             .find(|t| t.kind == GcpTargetKind::Organization)
         {
-            assert!(
-                !org.id.is_empty(),
-                "resolved GCP organization id is non-empty"
-            );
+            if !is_org_resource_name(&org.id) {
+                return Err(invalid_spec_err(
+                    policy_id,
+                    Some(name),
+                    format!(
+                        "GCP organization target `{}` on scope `{name}` is not an `organizations/<id>` resource name",
+                        org.id
+                    ),
+                ));
+            }
             return Ok(org.id.clone());
         }
         current = node.parent.as_deref();
@@ -725,7 +736,7 @@ fn resolve_parent_org(
     let orgs: BTreeSet<&str> = scopes
         .values()
         .flat_map(|n| n.targets.gcp.iter())
-        .filter(|t| t.kind == GcpTargetKind::Organization)
+        .filter(|t| t.kind == GcpTargetKind::Organization && is_org_resource_name(&t.id))
         .map(|t| t.id.as_str())
         .collect();
     match orgs.into_iter().collect::<Vec<_>>().as_slice() {
@@ -738,6 +749,13 @@ fn resolve_parent_org(
             ),
         )),
     }
+}
+
+/// `organizations/<id>` with a non-empty, whitespace-free, slash-free `<id>`.
+fn is_org_resource_name(id: &str) -> bool {
+    id.strip_prefix("organizations/").is_some_and(|rest| {
+        !rest.is_empty() && !rest.contains('/') && !rest.chars().any(char::is_whitespace)
+    })
 }
 
 /// True when `candidate` is a strict or non-strict descendant of `ancestor` in the OrgGraph.
@@ -816,7 +834,7 @@ fn merge_contributions(
         }
     }
 
-    clamp_resource_locations_to_ancestors(ctx, &mut merged, diagnostics);
+    clamp_list_hierarchy(ctx, &mut merged, diagnostics);
 
     let mut out: Vec<GcpOrgPolicy> = merged
         .into_iter()
@@ -844,130 +862,232 @@ fn merge_contributions(
 }
 
 // ---------------------------------------------------------------------------
-// Hierarchy region guard (`constraints/gcp.resourceLocations`)
+// Hierarchy list guard (every list constraint)
 // ---------------------------------------------------------------------------
 
-/// Effective `resourceLocations` allowlist enforced at one OrgGraph scope.
+/// Effective list policy enforced at one OrgGraph scope for one list constraint (normalized:
+/// never both `allowed` and `denied`, never values alongside `deny_all`).
 #[derive(Debug)]
-struct ScopeAllowlist {
+struct ScopeListPolicy {
     allowed: BTreeSet<String>,
+    denied: BTreeSet<String>,
+    deny_all: bool,
     policy_ids: BTreeSet<String>,
 }
 
-/// Outcome of clamping one descendant binding against its nearest enforcing ancestor.
-enum Clamp {
-    Keep,
-    Conflict(Box<Diagnostic>),
+impl ScopeListPolicy {
+    /// Fold another target's rule at the same scope into this one, keeping the most restrictive.
+    fn absorb(&mut self, allowed: &BTreeSet<String>, denied: &BTreeSet<String>, deny_all: bool) {
+        if self.deny_all || deny_all {
+            self.set_deny_all();
+            return;
+        }
+        match (self.allowed.is_empty(), allowed.is_empty()) {
+            (true, _) => self.allowed.clone_from(allowed),
+            (_, true) => {}
+            (false, false) => {
+                self.allowed = self.allowed.intersection(allowed).cloned().collect();
+                if self.allowed.is_empty() {
+                    self.set_deny_all();
+                    return;
+                }
+            }
+        }
+        self.denied.extend(denied.iter().cloned());
+        if !self.allowed.is_empty() && !self.denied.is_empty() {
+            self.allowed = self.allowed.difference(&self.denied).cloned().collect();
+            self.denied.clear();
+            if self.allowed.is_empty() {
+                self.set_deny_all();
+            }
+        }
+    }
+
+    fn set_deny_all(&mut self) {
+        self.allowed.clear();
+        self.denied.clear();
+        self.deny_all = true;
+    }
+
+    fn describe(&self) -> String {
+        if self.deny_all {
+            "sets denyAll".to_owned()
+        } else {
+            format!(
+                "allows [{}] denies [{}]",
+                join_set(&self.allowed),
+                join_set(&self.denied)
+            )
+        }
+    }
 }
 
-/// Resolve scopes ancestors-first and clamp every descendant `resourceLocations` allowlist to the
-/// effective allowlist of its nearest enforcing ancestor (transitively, since ancestors are
-/// resolved first). Disjoint descendants fail closed and their binding is dropped.
-fn clamp_resource_locations_to_ancestors(
+/// For every list constraint, resolve scopes ancestors-first and clamp each descendant binding to
+/// the effective policy of its nearest enforcing ancestor (transitively, since ancestors resolve
+/// first). Org policies are emitted with `inheritFromParent: false`, so without this a child rule
+/// would silently replace — and widen past — its ancestor's. Conflicting descendants fail closed
+/// (`E_GCP_CONSTRAINT_CONFLICT`) and their binding is dropped.
+fn clamp_list_hierarchy(
     ctx: &LoweringContext<'_>,
     merged: &mut BTreeMap<BindingKey, MergedBinding>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let scopes = &ctx.spec.org.scopes;
-    let mut ordered: Vec<(usize, &str)> = scopes
+    let list_constraints: BTreeSet<String> = merged
+        .iter()
+        .filter(|(_, b)| matches!(b.rule, RuleSpec::List { .. }))
+        .map(|((_, constraint), _)| constraint.clone())
+        .collect();
+    let mut ordered: Vec<(usize, &str)> = ctx
+        .spec
+        .org
+        .scopes
         .keys()
         .map(|name| (scope_depth(ctx, name), name.as_str()))
         .collect();
     ordered.sort_unstable();
 
-    let mut effective: BTreeMap<&str, ScopeAllowlist> = BTreeMap::new();
-    for (_, scope) in ordered {
-        let ancestor = nearest_enforcing_ancestor(ctx, scope, &effective);
-        let mut scope_allowed: Option<ScopeAllowlist> = None;
-        for target in gcp_targets(ctx, scope) {
-            let key: BindingKey = (target, RESOURCE_LOCATIONS.to_owned());
-            let Some(binding) = merged.get_mut(&key) else {
-                continue;
-            };
-            let outcome = match ancestor {
-                Some((anc_scope, anc)) => clamp_binding(scope, &key.0, binding, anc_scope, anc),
-                None => Clamp::Keep,
-            };
-            match outcome {
-                Clamp::Conflict(diag) => {
+    for constraint in &list_constraints {
+        let mut effective: BTreeMap<&str, ScopeListPolicy> = BTreeMap::new();
+        for &(_, scope) in &ordered {
+            let ancestor = nearest_enforcing_ancestor(ctx, scope, &effective);
+            let mut scope_policy: Option<ScopeListPolicy> = None;
+            for target in gcp_targets(ctx, scope) {
+                let key: BindingKey = (target, constraint.clone());
+                let Some(binding) = merged.get_mut(&key) else {
+                    continue;
+                };
+                if let Some((anc_scope, anc)) = ancestor
+                    && let Err(diag) =
+                        clamp_binding(constraint, scope, &key.0, binding, anc_scope, anc)
+                {
                     diagnostics.push(*diag);
                     merged.remove(&key);
+                    continue;
                 }
-                Clamp::Keep => {
-                    if let RuleSpec::List { allowed, .. } = &binding.rule
-                        && !allowed.is_empty()
-                    {
-                        let entry = scope_allowed.get_or_insert_with(|| ScopeAllowlist {
-                            allowed: allowed.clone(),
-                            policy_ids: BTreeSet::new(),
-                        });
-                        entry.allowed = entry.allowed.intersection(allowed).cloned().collect();
-                        entry
-                            .policy_ids
-                            .extend(binding.contribs.iter().map(|c| c.policy_id.clone()));
+                let RuleSpec::List {
+                    allowed,
+                    denied,
+                    deny_all,
+                } = &binding.rule
+                else {
+                    continue;
+                };
+                let ids = binding.contribs.iter().map(|c| c.policy_id.clone());
+                match &mut scope_policy {
+                    Some(policy) => {
+                        policy.policy_ids.extend(ids);
+                        policy.absorb(allowed, denied, *deny_all);
+                    }
+                    None => {
+                        let mut policy = ScopeListPolicy {
+                            allowed: BTreeSet::new(),
+                            denied: BTreeSet::new(),
+                            deny_all: false,
+                            policy_ids: ids.collect(),
+                        };
+                        policy.absorb(allowed, denied, *deny_all);
+                        scope_policy = Some(policy);
                     }
                 }
             }
-        }
-        if let Some(allowlist) = scope_allowed
-            && !allowlist.allowed.is_empty()
-        {
-            effective.insert(scope, allowlist);
+            if let Some(policy) = scope_policy {
+                effective.insert(scope, policy);
+            }
         }
     }
 }
 
-/// Intersect one descendant binding with its ancestor's effective allowlist in place.
+/// Clamp one descendant list binding in place against its ancestor's effective policy.
 fn clamp_binding(
+    constraint: &str,
     scope: &str,
     target: &str,
     binding: &mut MergedBinding,
     anc_scope: &str,
-    anc: &ScopeAllowlist,
-) -> Clamp {
-    assert!(
-        !anc.allowed.is_empty(),
-        "only scopes with a non-empty effective allowlist clamp descendants"
-    );
-    let RuleSpec::List { allowed, .. } = &mut binding.rule else {
-        return Clamp::Keep;
+    anc: &ScopeListPolicy,
+) -> Result<(), Box<Diagnostic>> {
+    let child_desc = describe_rule(&binding.rule);
+    let fail = |detail: &str, contribs: &[Contribution]| {
+        Box::new(hierarchy_conflict(
+            constraint, scope, target, contribs, &child_desc, detail, anc_scope, anc,
+        ))
     };
-    let clamped: BTreeSet<String> = if allowed.is_empty() {
-        // Deny-only child: keep the ancestor allowlist instead of silently replacing it.
-        anc.allowed.clone()
-    } else {
-        allowed.intersection(&anc.allowed).cloned().collect()
+    let RuleSpec::List {
+        allowed,
+        denied,
+        deny_all,
+    } = &mut binding.rule
+    else {
+        return Ok(());
     };
-    if clamped.is_empty() {
-        return Clamp::Conflict(Box::new(hierarchy_conflict(
-            scope,
-            target,
-            &binding.contribs,
-            allowed,
-            anc_scope,
-            anc,
-        )));
+    if anc.deny_all {
+        if !allowed.is_empty() {
+            return Err(fail(
+                "an allowlist cannot reopen values the ancestor denies entirely",
+                &binding.contribs,
+            ));
+        }
+        allowed.clear();
+        denied.clear();
+        *deny_all = true;
+        return Ok(());
     }
-    assert!(
-        clamped.is_subset(&anc.allowed),
-        "a clamped descendant allowlist never widens past its ancestor"
-    );
-    *allowed = clamped;
-    Clamp::Keep
+    if *deny_all {
+        // `denyAll` is already at least as strict as any ancestor list.
+        return Ok(());
+    }
+    if anc.allowed.is_empty() {
+        // Deny-only ancestor: its deny list must survive into the child rule.
+        let union: BTreeSet<String> = denied.union(&anc.denied).cloned().collect();
+        if allowed.is_empty() {
+            *denied = union;
+        } else {
+            let clamped: BTreeSet<String> = allowed.difference(&union).cloned().collect();
+            if clamped.is_empty() {
+                return Err(fail(
+                    "every allowed value is denied by the ancestor",
+                    &binding.contribs,
+                ));
+            }
+            *allowed = clamped;
+            denied.clear();
+        }
+    } else {
+        // Allowlisting ancestor: narrow (or inherit) its allowlist, then apply the child deny list.
+        let base: BTreeSet<String> = if allowed.is_empty() {
+            anc.allowed.clone()
+        } else {
+            allowed.intersection(&anc.allowed).cloned().collect()
+        };
+        let clamped: BTreeSet<String> = base.difference(denied).cloned().collect();
+        if clamped.is_empty() {
+            return Err(fail(
+                "disjoint from the ancestor allowlist",
+                &binding.contribs,
+            ));
+        }
+        assert!(
+            clamped.is_subset(&anc.allowed),
+            "a clamped descendant allowlist never widens past its ancestor"
+        );
+        *allowed = clamped;
+        denied.clear();
+    }
+    Ok(())
 }
 
-/// Nearest strict ancestor of `scope` that already resolved a non-empty effective allowlist.
+/// Nearest strict ancestor of `scope` that already resolved an effective list policy.
 fn nearest_enforcing_ancestor<'a>(
     ctx: &'a LoweringContext<'_>,
     scope: &str,
-    effective: &'a BTreeMap<&str, ScopeAllowlist>,
-) -> Option<(&'a str, &'a ScopeAllowlist)> {
+    effective: &'a BTreeMap<&str, ScopeListPolicy>,
+) -> Option<(&'a str, &'a ScopeListPolicy)> {
     let scopes = &ctx.spec.org.scopes;
     let mut current = scopes.get(scope).and_then(|n| n.parent.as_deref());
     for _ in 0..=scopes.len() {
         let name = current?;
-        if let Some(allowlist) = effective.get(name) {
-            return Some((name, allowlist));
+        if let Some(policy) = effective.get(name) {
+            return Some((name, policy));
         }
         current = scopes.get(name).and_then(|n| n.parent.as_deref());
     }
@@ -1002,7 +1122,39 @@ fn merge_rules(contribs: &[Contribution]) -> Result<RuleSpec, String> {
             return Err("allowedValues intersection is empty".to_owned());
         }
     }
-    Ok(merged)
+    normalize_list(merged)
+}
+
+/// GCP Org Policy v2 rejects a rule carrying both `allowedValues` and `deniedValues`: fold the
+/// deny list into the allowlist (`allowed - denied`). An allowlist emptied by its own deny list
+/// is contradictory (`E_GCP_CONSTRAINT_CONFLICT`).
+fn normalize_list(rule: RuleSpec) -> Result<RuleSpec, String> {
+    match rule {
+        RuleSpec::List {
+            allowed,
+            denied,
+            deny_all: false,
+        } if !allowed.is_empty() && !denied.is_empty() => {
+            let remaining: BTreeSet<String> = allowed.difference(&denied).cloned().collect();
+            if remaining.is_empty() {
+                return Err(format!(
+                    "allowedValues [{}] minus deniedValues [{}] is empty",
+                    join_set(&allowed),
+                    join_set(&denied)
+                ));
+            }
+            Ok(RuleSpec::List {
+                allowed: remaining,
+                denied: BTreeSet::new(),
+                deny_all: false,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+fn join_set(set: &BTreeSet<String>) -> String {
+    set.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
 fn merge_pair(left: RuleSpec, right: &RuleSpec) -> Result<RuleSpec, String> {
@@ -1106,8 +1258,26 @@ fn render_rules(rule: &RuleSpec) -> Vec<GcpOrgPolicyRule> {
             allowed,
             denied,
             deny_all: false,
+        } if !allowed.is_empty() => {
+            // Never emit both value lists (GCP rejects it); an emptied allowlist fails closed.
+            let remaining: Vec<String> = allowed.difference(denied).cloned().collect();
+            if remaining.is_empty() {
+                vec![GcpOrgPolicyRule {
+                    deny_all: Some(true),
+                    ..base
+                }]
+            } else {
+                vec![GcpOrgPolicyRule {
+                    allowed_values: remaining,
+                    ..base
+                }]
+            }
+        }
+        RuleSpec::List {
+            denied,
+            deny_all: false,
+            ..
         } => vec![GcpOrgPolicyRule {
-            allowed_values: allowed.iter().cloned().collect(),
             denied_values: denied.iter().cloned().collect(),
             ..base
         }],
@@ -1279,16 +1449,18 @@ fn conflict(target: &str, constraint: &str, contribs: &[Contribution], detail: &
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hierarchy_conflict(
+    constraint: &str,
     scope: &str,
     target: &str,
     contribs: &[Contribution],
-    child_allowed: &BTreeSet<String>,
+    child_desc: &str,
+    detail: &str,
     anc_scope: &str,
-    anc: &ScopeAllowlist,
+    anc: &ScopeListPolicy,
 ) -> Diagnostic {
     let child_ids: BTreeSet<&str> = contribs.iter().map(|c| c.policy_id.as_str()).collect();
-    let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(", ");
     Diagnostic {
         code: DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT,
         severity: DiagnosticSeverity::Error,
@@ -1297,18 +1469,13 @@ fn hierarchy_conflict(
         scope: Some(scope.to_owned()),
         source_span: None,
         message: format!(
-            "`{RESOURCE_LOCATIONS}` on `{target}` (scope `{scope}`, policies [{}]) allows [{}], which is disjoint from the effective allowlist [{}] of ancestor scope `{anc_scope}` (policies [{}]); a descendant can never widen past its ancestor",
+            "`{constraint}` on `{target}` (scope `{scope}`, policies [{}]) {child_desc}, which conflicts with ancestor scope `{anc_scope}` (policies [{}]) that {} ({detail}); a descendant can never widen past its ancestor",
             child_ids.into_iter().collect::<Vec<_>>().join(", "),
-            join(child_allowed),
-            join(&anc.allowed),
-            anc.policy_ids
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", "),
+            join_set(&anc.policy_ids),
+            anc.describe(),
         ),
         remediation: Some(format!(
-            "Restrict scope `{scope}` to regions allowed by ancestor scope `{anc_scope}`, or widen the ancestor allowlist."
+            "Restrict scope `{scope}` to values permitted by ancestor scope `{anc_scope}`, or relax the ancestor policy."
         )),
     }
 }

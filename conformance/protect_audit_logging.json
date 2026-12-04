@@ -298,6 +298,29 @@
       }
     },
     {
+      "id": "gcp-allow-update-non-audit-sink-full-path",
+      "description": "Allow updating an enabled non-audit log sink addressed by its parent-qualified GCP resource name",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "allow",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "UPDATE",
+        "location": null,
+        "resource": {
+          "name": "organizations/123456789/sinks/app-debug-sink",
+          "destination": "storage.googleapis.com/team-logs",
+          "disabled": false,
+          "filter": "severity>=WARNING"
+        }
+      }
+    },
+    {
       "id": "gcp-deny-delete-org-audit-log-sink",
       "description": "Deny deleting an org-audit-* Cloud Logging sink via Custom Org Policy CEL",
       "cloud": "gcp",
@@ -314,6 +337,29 @@
         "location": null,
         "resource": {
           "name": "org-audit-central-sink",
+          "destination": "storage.googleapis.com/org-audit-logs",
+          "disabled": false,
+          "filter": ""
+        }
+      }
+    },
+    {
+      "id": "gcp-deny-delete-org-audit-log-sink-full-path",
+      "description": "Deny deleting an org-audit log sink addressed by its parent-qualified GCP resource name",
+      "cloud": "gcp",
+      "targetPath": [
+        "organizations/123456789",
+        "folders/987654321"
+      ],
+      "nowUtc": "2026-12-02T00:00:00Z",
+      "expected": "deny",
+      "input": {
+        "kind": "gcp_resource_op",
+        "resourceType": "logging.googleapis.com/LogSink",
+        "method": "DELETE",
+        "location": null,
+        "resource": {
+          "name": "organizations/123456789/sinks/org-audit-central-sink",
           "destination": "storage.googleapis.com/org-audit-logs",
           "disabled": false,
           "filter": ""

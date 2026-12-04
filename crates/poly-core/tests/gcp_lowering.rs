@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use poly_core::{CompileOptions, compile};
 use poly_ir::{
-    Cloud, CompileOutput, ConformanceSuite, CoverageStatus, DiagnosticCode, GcpBundle, Lockfile,
-    PolicyBundle, PolicySpec, SchemaPack,
+    Cloud, CompileOutput, ConformanceSuite, CoverageStatus, DiagnosticCode, ExpectedDecision,
+    GcpBundle, Lockfile, PolicyBundle, PolicySpec, SchemaPack,
 };
 use poly_sim::evaluate_suite;
 
@@ -111,8 +111,8 @@ fn golden_specs_compile_cleanly_and_pass_every_gcp_conformance_vector() {
         total += report.total;
         passed += report.passed;
     }
-    // 3 restrict_regions + 4 block_public_storage + 0 tags + 2 cmk + 5 audit logging.
-    assert_eq!(total, 14, "every GCP conformance vector is exercised");
+    // 3 restrict_regions + 4 block_public_storage + 0 tags + 2 cmk + 7 audit logging.
+    assert_eq!(total, 16, "every GCP conformance vector is exercised");
     assert_eq!(passed, total, "100% of GCP conformance vectors pass");
 }
 
@@ -726,7 +726,8 @@ fn deny_only_child_inherits_ancestor_allowlist_instead_of_replacing_it() {
         op.rules[0].allowed_values,
         ["in:europe-west1-locations", "in:us-east1-locations"]
     );
-    assert_eq!(op.rules[0].denied_values, ["in:asia-southeast1-locations"]);
+    // GCP forbids allowedValues + deniedValues on one rule; the deny list folds into the allowlist.
+    assert!(op.rules[0].denied_values.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,10 +1198,8 @@ fn restrict_services_allowlists_intersect_denylists_union_and_disjoint_conflicts
         rule.allowed_values,
         ["cloudkms.googleapis.com", "compute.googleapis.com"]
     );
-    assert_eq!(
-        rule.denied_values,
-        ["iam.googleapis.com", "sqladmin.googleapis.com"]
-    );
+    // Denied services are folded into the allowlist (`allowed - denied`), never emitted alongside it.
+    assert!(rule.denied_values.is_empty());
 
     let out = compile_spec(&gcp_only_spec(json!([
         restrict_services("allow-storage", "allowedServices", &["object_storage"]),
@@ -1359,4 +1358,228 @@ fn all_five_v02_controls_compile_together_against_live_schema_pack() {
     reversed.policies.reverse();
     let again = assert_clean(&compile_spec(&reversed), "all five reversed");
     assert_eq!(again.gcp, bundle.gcp);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3 blockers: list normalization, ancestor clamping for every list constraint
+// ---------------------------------------------------------------------------
+
+fn service_usage_vector(target_path: &[&str], service: &str) -> poly_ir::ConformanceVector {
+    serde_json::from_value(json!({
+        "id": format!("svc-{service}"),
+        "description": "service usage probe",
+        "cloud": "gcp",
+        "targetPath": target_path,
+        "nowUtc": NOW,
+        "expected": "deny",
+        "input": {
+            "kind": "gcp_resource_op",
+            "resourceType": "serviceusage.googleapis.com/Service",
+            "method": "CREATE",
+            "resource": {
+                "name": format!("projects/prod-app/services/{service}"),
+                "service": service
+            }
+        }
+    }))
+    .unwrap()
+}
+
+fn simulated(bundle: &PolicyBundle, target_path: &[&str], service: &str) -> ExpectedDecision {
+    let result = poly_sim::evaluate_vector(bundle, &service_usage_vector(target_path, service));
+    assert!(result.unsimulated.is_empty(), "{:?}", result.unsimulated);
+    result.decision
+}
+
+fn assert_no_rule_sets_both_value_lists(bundle: &PolicyBundle) {
+    for op in &bundle.gcp.org_policies {
+        for rule in &op.rules {
+            assert!(
+                rule.allowed_values.is_empty() || rule.denied_values.is_empty(),
+                "GCP forbids allowedValues + deniedValues on one rule: {op:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn child_service_deny_list_keeps_ancestor_denials() {
+    let out = compile_spec(&gcp_only_spec(json!([
+        intent_policy(
+            "org-deny-compute",
+            "root",
+            json!({ "kind": "restrict_services", "deniedServices": ["compute.googleapis.com"] })
+        ),
+        restrict_services("prod-deny-sql", "deniedServices", &["sqladmin.googleapis.com"])
+    ])));
+    let bundle = assert_clean(&out, "nested deny lists");
+    let org_rule = assert_single_rule(org_policy(&bundle, ORG, SERVICE_USAGE));
+    assert_eq!(org_rule.denied_values, ["compute.googleapis.com"]);
+    let prod = org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE);
+    assert_eq!(prod.source_policy_ids, ["prod-deny-sql"]);
+    let prod_rule = assert_single_rule(prod);
+    assert_eq!(
+        prod_rule.denied_values,
+        ["compute.googleapis.com", "sqladmin.googleapis.com"]
+    );
+    assert!(prod_rule.allowed_values.is_empty());
+
+    // The child folder replaces its parent (`inheritFromParent: false`), so the org denial must
+    // be carried into the child rule to stay enforced there.
+    let prod_path = [ORG, PROD_FOLDER];
+    assert_eq!(
+        simulated(&bundle, &prod_path, "compute.googleapis.com"),
+        ExpectedDecision::Deny
+    );
+    assert_eq!(
+        simulated(&bundle, &prod_path, "sqladmin.googleapis.com"),
+        ExpectedDecision::Deny
+    );
+    assert_eq!(
+        simulated(&bundle, &prod_path, "storage.googleapis.com"),
+        ExpectedDecision::Allow
+    );
+    // Sibling project without its own policy inherits the org denial natively.
+    assert_eq!(
+        simulated(&bundle, &[ORG, SANDBOX_PROJECT], "sqladmin.googleapis.com"),
+        ExpectedDecision::Allow
+    );
+}
+
+#[test]
+fn child_member_domains_cannot_widen_past_ancestor_allowlist() {
+    let out = compile_spec(&gcp_only_spec(json!([
+        perimeter("org-perimeter", "root", &["C03abc123", "C0partner"]),
+        perimeter("prod-perimeter", "prod", &["C03abc123", "C0evil"])
+    ])));
+    let bundle = assert_clean(&out, "member domains widening");
+    assert_eq!(
+        assert_single_rule(org_policy(&bundle, ORG, MEMBER_DOMAINS)).allowed_values,
+        ["C03abc123", "C0partner"]
+    );
+    let prod = assert_single_rule(org_policy(&bundle, PROD_FOLDER, MEMBER_DOMAINS));
+    assert_eq!(prod.allowed_values, ["C03abc123"]);
+
+    // A child perimeter disjoint from its ancestor fails closed.
+    let out = compile_spec(&gcp_only_spec(json!([
+        perimeter("org-perimeter", "root", &["C03abc123"]),
+        perimeter("prod-perimeter", "prod", &["C0evil"])
+    ])));
+    assert!(out.bundle.is_none());
+    let found = conflicts(&out);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].scope.as_deref(), Some("prod"));
+    for needle in [MEMBER_DOMAINS, "org-perimeter", "prod-perimeter", "C0evil"] {
+        assert!(found[0].message.contains(needle), "{}", found[0].message);
+    }
+}
+
+#[test]
+fn ancestor_deny_all_forces_child_deny_all_and_rejects_child_allowlists() {
+    let block = json!({ "kind": "block_public_network", "targets": ["compute_vm"] });
+    let out = compile_spec(&gcp_only_spec(json!([
+        intent_policy("org-block-vm-ip", "root", block.clone()),
+        vm_ip_hatch("prod-deny-one", &[], &["projects/p/zones/z/instances/a"])
+    ])));
+    let bundle = assert_clean(&out, "denyAll ancestor + child deny list");
+    let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, VM_EXTERNAL_IP));
+    assert_eq!(rule.deny_all, Some(true));
+    assert!(rule.allowed_values.is_empty() && rule.denied_values.is_empty());
+
+    let out = compile_spec(&gcp_only_spec(json!([
+        intent_policy("org-block-vm-ip", "root", block),
+        vm_ip_hatch("prod-allow-bastion", &["projects/p/zones/z/instances/bastion"], &[])
+    ])));
+    assert!(out.bundle.is_none());
+    let found = conflicts(&out);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].message.contains("denyAll"), "{}", found[0].message);
+    assert!(found[0].message.contains("prod-allow-bastion"));
+}
+
+#[test]
+fn mixed_allow_and_deny_services_normalize_to_allowlist_or_conflict() {
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([
+            restrict_services("allow-core", "allowedServices", &["compute", "kms", "logs"]),
+            restrict_services("deny-kms", "deniedServices", &["kms"])
+        ]))),
+        "allow minus deny",
+    );
+    assert_no_rule_sets_both_value_lists(&bundle);
+    let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE));
+    assert!(rule.denied_values.is_empty());
+    assert!(
+        !rule.allowed_values.iter().any(|v| v == "cloudkms.googleapis.com"),
+        "{rule:?}"
+    );
+    assert!(rule.allowed_values.iter().any(|v| v == "compute.googleapis.com"));
+
+    // Deny list subtracting the whole allowlist is contradictory.
+    let out = compile_spec(&gcp_only_spec(json!([
+        restrict_services("allow-compute", "allowedServices", &["compute.googleapis.com"]),
+        restrict_services("deny-compute", "deniedServices", &["compute.googleapis.com"])
+    ])));
+    assert!(out.bundle.is_none());
+    let found = conflicts(&out);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for needle in ["allow-compute", "deny-compute", SERVICE_USAGE, "compute.googleapis.com"] {
+        assert!(found[0].message.contains(needle), "{}", found[0].message);
+    }
+
+    // A single escape hatch carrying both lists is normalized too.
+    let bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([vm_ip_hatch(
+            "vm-mixed",
+            &["projects/p/zones/z/instances/a", "projects/p/zones/z/instances/b"],
+            &["projects/p/zones/z/instances/b"]
+        )]))),
+        "single mixed hatch",
+    );
+    assert_no_rule_sets_both_value_lists(&bundle);
+    let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, VM_EXTERNAL_IP));
+    assert_eq!(rule.allowed_values, ["projects/p/zones/z/instances/a"]);
+}
+
+#[test]
+fn schema_gate_rejects_rules_with_both_allowed_and_denied_values() {
+    let mut bundle = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([restrict_services(
+            "allow-core",
+            "allowedServices",
+            &["compute.googleapis.com"]
+        )]))),
+        "allowlist",
+    );
+    bundle.gcp.org_policies[0].rules[0].denied_values = vec!["iam.googleapis.com".to_owned()];
+    let diags = poly_core::validate_bundle_against_schemas(&bundle, &schema_pack());
+    assert!(
+        diags.iter().any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT
+            && d.message.contains("allowedValues")
+            && d.message.contains("deniedValues")),
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn protect_audit_log_sink_cel_matches_parent_qualified_sink_names() {
+    let bundle = assert_clean(
+        &compile_spec(&golden_spec(
+            "05-org-edge-cases",
+            "spec-break-glass-and-waivers.json",
+        )),
+        "05",
+    );
+    let cc = bundle
+        .gcp
+        .custom_constraints
+        .iter()
+        .find(|c| c.name.ends_with("custom.protectAuditLogSink"))
+        .expect("protectAuditLogSink constraint");
+    assert!(
+        cc.condition_cel
+            .contains("resource.name.contains('/sinks/org-audit-')"),
+        "{}",
+        cc.condition_cel
+    );
 }

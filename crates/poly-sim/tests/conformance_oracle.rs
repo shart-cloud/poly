@@ -25,7 +25,7 @@ const PAIRS: [(&str, &str); 5] = [
     ("protect_audit_logging", "05-org-edge-cases"),
 ];
 
-const TOTAL_VECTORS: usize = 64;
+const TOTAL_VECTORS: usize = 69;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -211,7 +211,7 @@ fn result_serializes_camel_case() {
     let bundle = golden("05-org-edge-cases");
     let report = evaluate_suite(&bundle, &suite("protect_audit_logging"));
     let json = serde_json::to_value(&report).expect("serializable");
-    assert_eq!(json["total"], 17);
+    assert_eq!(json["total"], 19);
     assert!(json["results"][0]["matchedArtifacts"].is_array());
     assert!(json["results"][0]["vectorId"].is_string());
 }

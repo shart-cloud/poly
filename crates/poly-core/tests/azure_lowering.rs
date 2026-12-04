@@ -899,22 +899,22 @@ fn missing_builtin_key_is_schema_drift_not_panic() {
 }
 
 #[test]
-fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
+fn long_management_group_scopes_and_policy_ids_cap_names_at_24_chars() {
     let pack = schema_pack();
     let mut s = spec(Vec::new());
-    let subs = [
+    let mgs = [
         "00000000-1111-2222-3333-444444444444",
         "00000000-1111-2222-3333-555555555555",
     ];
     s.org.scopes.insert(
-        "subs".to_owned(),
+        "mgs".to_owned(),
         ScopeNode {
             parent: Some("prod".to_owned()),
             targets: CloudTargets {
-                azure: subs
+                azure: mgs
                     .iter()
                     .map(|id| AzureTarget {
-                        kind: AzureTargetKind::Subscription,
+                        kind: AzureTargetKind::ManagementGroup,
                         id: (*id).to_owned(),
                     })
                     .collect(),
@@ -924,12 +924,12 @@ fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
     );
     let mut a = policy(
         "a-very-long-policy-identifier-for-regions",
-        &["subs"],
+        &["mgs"],
         regions(),
     );
     a.waivers.push(Waiver {
         id: "wv-x".to_owned(),
-        scope: Some("subs".to_owned()),
+        scope: Some("mgs".to_owned()),
         principal: None,
         owner: "o".to_owned(),
         reason: "r".to_owned(),
@@ -937,7 +937,7 @@ fn long_subscription_scopes_and_policy_ids_cap_names_at_24_chars() {
     });
     let b_ = policy(
         "a-very-long-policy-identifier-for-storage",
-        &["subs"],
+        &["mgs"],
         public_storage(),
     );
     s.policies = vec![a, b_];

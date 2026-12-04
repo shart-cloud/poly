@@ -344,6 +344,21 @@ fn validate_gcp_bundle(bundle: &PolicyBundle, pack: &SchemaPack, diags: &mut Vec
 
     for op in &bundle.gcp.org_policies {
         let policy_id = op.source_policy_ids.first().map(String::as_str);
+        if op
+            .rules
+            .iter()
+            .any(|r| !r.allowed_values.is_empty() && !r.denied_values.is_empty())
+        {
+            diags.push(drift(
+                Cloud::Gcp,
+                policy_id,
+                format!(
+                    "GCP Org Policy `{}` sets both `allowedValues` and `deniedValues` on one rule; GCP Org Policy v2 forbids setting both `allowedValues` and `deniedValues` on the same rule",
+                    op.logical_id
+                ),
+                "Fold the deny list into the allowlist (`allowed - denied`) or split the values into separate policies.",
+            ));
+        }
         let is_managed = pack
             .validate_gcp_managed_constraint(&op.constraint_name)
             .is_ok();
