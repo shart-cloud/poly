@@ -46,6 +46,14 @@ pub struct BreakGlassConfig {
     pub azure_principal_ids: Vec<String>,
     #[serde(default)]
     pub gcp_principals: Vec<String>,
+    /// AWS only: when true, emit a dedicated `ProtectBreakGlassRoles` SCP statement denying
+    /// member accounts from creating or modifying IAM roles matching `awsPrincipalArns`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protect_aws_role_creation: bool,
+}
+
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One node in the logical `OrgGraph` mapped onto concrete cloud targets.
@@ -87,9 +95,10 @@ pub struct AwsTarget {
 }
 
 /// Azure Resource Manager scope level.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AzureTargetKind {
+    #[default]
     ManagementGroup,
     Subscription,
 }

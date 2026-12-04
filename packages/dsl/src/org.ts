@@ -43,6 +43,11 @@ export interface BreakGlassInput {
   readonly awsPrincipalArns?: readonly string[] | undefined;
   readonly azurePrincipalIds?: readonly string[] | undefined;
   readonly gcpPrincipals?: readonly string[] | undefined;
+  /**
+   * AWS only: emit a `ProtectBreakGlassRoles` SCP so only break-glass principals can create or
+   * modify IAM roles matching `awsPrincipalArns` (blocks minting `role/OrgBreakGlass*` lookalikes).
+   */
+  readonly protectAwsRoleCreation?: boolean | undefined;
 }
 
 /**
@@ -95,11 +100,16 @@ export interface OrgHandle<TScopeName extends string = string> {
 }
 
 function normalizeBreakGlass(input?: BreakGlassInput | undefined): BreakGlassConfig {
-  return {
+  const config: BreakGlassConfig = {
     awsPrincipalArns: input?.awsPrincipalArns ? [...input.awsPrincipalArns] : [],
     azurePrincipalIds: input?.azurePrincipalIds ? [...input.azurePrincipalIds] : [],
     gcpPrincipals: input?.gcpPrincipals ? [...input.gcpPrincipals] : [],
   };
+  // Omitted unless enabled, matching the Rust IR's `skip_serializing_if = "is_false"`.
+  if (input?.protectAwsRoleCreation === true) {
+    config.protectAwsRoleCreation = true;
+  }
+  return config;
 }
 
 function normalizeTargets(input: ScopeInput): CloudTargets {

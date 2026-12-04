@@ -93,11 +93,7 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
                     ));
                     break;
                 }
-                cursor = spec
-                    .org
-                    .scopes
-                    .get(curr)
-                    .and_then(|n| n.parent.as_deref());
+                cursor = spec.org.scopes.get(curr).and_then(|n| n.parent.as_deref());
             }
         }
     }
@@ -162,17 +158,13 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
                     None,
                     Some(scope),
                     span,
-                    format!(
-                        "policy `{}` references unknown scope `{scope}`",
-                        pol.id
-                    ),
+                    format!("policy `{}` references unknown scope `{scope}`", pol.id),
                     "Declare the scope in `defineOrg({ scopes: ... })`.",
                 ));
             }
         }
 
         validate_scope_targets(&spec.org, pol, &mut diags);
-        validate_azure_subscription_targets(&spec.org, pol, &mut diags);
         validate_intent_regions(pol, &mut diags);
         validate_v02_intents(&spec.org, pol, &mut diags);
         if aws_org_id_required_by.is_none() && requires_aws_org_id(pol) {
@@ -267,7 +259,11 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
         ));
     }
 
-    validate_aws_org_id(spec.org.aws_org_id.as_deref(), aws_org_id_required_by, &mut diags);
+    validate_aws_org_id(
+        spec.org.aws_org_id.as_deref(),
+        aws_org_id_required_by,
+        &mut diags,
+    );
 
     if !diags.is_empty() {
         return Err(diags);
@@ -283,15 +279,20 @@ pub fn validate_spec(spec: &PolicySpec, now_utc: &str) -> Result<UtcTimestamp, V
 /// resource-name prefix matching their kind. Distinct Azure / GCP target IDs must not collide
 /// after the identifier normalization the lowering backends apply to logical IDs and names.
 fn validate_org_targets(org: &OrgGraph, diags: &mut Vec<Diagnostic>) {
-    let mut azure_keys: BTreeMap<String, &str> = BTreeMap::new();
-    let mut gcp_keys: BTreeMap<String, &str> = BTreeMap::new();
+    let mut azure_keys: BTreeMap<String, String> = BTreeMap::new();
+    let mut gcp_keys: BTreeMap<String, String> = BTreeMap::new();
     for (scope, node) in &org.scopes {
         let ids = node
             .targets
             .aws
             .iter()
             .map(|t| (Cloud::Aws, t.id.as_str()))
-            .chain(node.targets.azure.iter().map(|t| (Cloud::Azure, t.id.as_str())))
+            .chain(
+                node.targets
+                    .azure
+                    .iter()
+                    .map(|t| (Cloud::Azure, t.id.as_str())),
+            )
             .chain(node.targets.gcp.iter().map(|t| (Cloud::Gcp, t.id.as_str())));
         for (cloud, id) in ids {
             if id.is_empty() || id.chars().any(char::is_whitespace) {
@@ -341,22 +342,39 @@ fn validate_org_targets(org: &OrgGraph, diags: &mut Vec<Diagnostic>) {
             );
         }
         for target in &node.targets.azure {
-            check_normalized_collision(
-                &mut azure_keys,
-                ident_key(&target.id),
-                &target.id,
-                Cloud::Azure,
-                scope,
-                diags,
-            );
+            // Subscription IDs are bare GUID/ID strings; the emitters build the
+            // `/subscriptions/<id>` ARM path themselves.
+            if target.kind == AzureTargetKind::Subscription && target.id.contains('/') {
+                diags.push(invalid_spec(
+                    None,
+                    Some(Cloud::Azure),
+                    Some(scope),
+                    None,
+                    format!(
+                        "scope `{scope}` binds Azure subscription target `{}`; subscription ids must be bare ids without `/` (not `/subscriptions/<id>`)",
+                        target.id
+                    ),
+                    "Use the bare subscription id (e.g. `00000000-0000-0000-0000-000000000000`).",
+                ));
+            }
+            // Lowering prefixes subscription keys with `sub_` so they never share logical ids
+            // or resource names with a Management Group of the same id.
+            let (key, label) = match target.kind {
+                AzureTargetKind::ManagementGroup => (ident_key(&target.id), target.id.clone()),
+                AzureTargetKind::Subscription => (
+                    ident_key(&format!("sub_{}", target.id)),
+                    format!("subscription:{}", target.id),
+                ),
+            };
+            check_normalized_collision(&mut azure_keys, key, &label, Cloud::Azure, scope, diags);
         }
     }
 }
 
-fn check_normalized_collision<'a>(
-    seen: &mut BTreeMap<String, &'a str>,
+fn check_normalized_collision(
+    seen: &mut BTreeMap<String, String>,
     key: String,
-    raw: &'a str,
+    raw: &str,
     cloud: Cloud,
     scope: &str,
     diags: &mut Vec<Diagnostic>,
@@ -375,7 +393,7 @@ fn check_normalized_collision<'a>(
         )),
         Some(_) => {}
         None => {
-            seen.insert(key, raw);
+            seen.insert(key, raw.to_owned());
         }
     }
 }
@@ -499,42 +517,6 @@ fn lower_camel_key(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Azure subscription-scoped assignments are not representable in the v0.3 `PolicyBundle`
-/// (it carries no Azure scope kind), so fail closed instead of emitting Management Group resources.
-fn validate_azure_subscription_targets(
-    org: &OrgGraph,
-    pol: &PolicyDefinition,
-    diags: &mut Vec<Diagnostic>,
-) {
-    if !pol.clouds.contains(&Cloud::Azure) {
-        return;
-    }
-    for scope in &pol.scopes {
-        let Some(node) = org.scopes.get(scope) else {
-            continue;
-        };
-        for target in &node.targets.azure {
-            if target.kind == AzureTargetKind::Subscription {
-                diags.push(Diagnostic {
-                    code: DiagnosticCode::E_UNSUPPORTED_CONTROL,
-                    severity: DiagnosticSeverity::Error,
-                    policy_id: Some(pol.id.clone()),
-                    cloud: Some(Cloud::Azure),
-                    scope: Some(scope.clone()),
-                    source_span: pol.source_span.clone(),
-                    message: format!(
-                        "policy `{}` targets Azure subscription `{}` in scope `{scope}`; Azure subscription-scoped assignments are not yet supported in v0.3",
-                        pol.id, target.id
-                    ),
-                    remediation: Some(
-                        "Bind a `management_group` target instead (subscription scopes are planned for v0.4).".to_owned(),
-                    ),
-                });
-            }
-        }
-    }
 }
 
 /// Every `(scope, cloud)` a policy targets must bind at least one concrete cloud target;

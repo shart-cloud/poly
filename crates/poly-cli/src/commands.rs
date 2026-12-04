@@ -311,6 +311,7 @@ pub fn compile(args: &CompileArgs) -> Result<Outcome, CliError> {
     let opts = CompileOptions {
         repack: args.repack,
         max_scps_per_target: None,
+        balance_aws_scps: args.balance,
     };
 
     let output = poly_core::compile(&spec, &pack, &lockfile, &now_utc, &opts);
@@ -640,6 +641,7 @@ pub fn check(args: &CheckArgs) -> Result<Outcome, CliError> {
         &CompileOptions {
             repack: args.repack,
             max_scps_per_target: None,
+            balance_aws_scps: args.balance,
         },
     );
     let mut report = poly_core::check::check_spec_and_bundle(

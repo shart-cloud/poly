@@ -27,7 +27,9 @@
 //! Active scope waivers on boolean / custom constraints emit a conditional override on the waived
 //! child target: `enforce: false` while `request.time < timestamp(expiresAt)`, then `enforce: true`.
 //! GCP list constraints cannot express a time-bound exemption, so list waivers stay fail-closed
-//! (the parent allowlist keeps applying).
+//! (the parent allowlist keeps applying). Every waiver GCP cannot fully honour (principal waivers,
+//! list constraints, ancestor-scope waivers, waived scopes without GCP targets) emits one
+//! `W_WAIVER_NOT_ENFORCEABLE` per `(policy, waiver)`.
 //!
 //! Emitted names are verified later by the Pass 6 live-schema gate (`E_SCHEMA_DRIFT`).
 
@@ -146,6 +148,8 @@ struct Accumulator {
     contributions: BTreeMap<BindingKey, Vec<Contribution>>,
     attribution: ArtifactAttribution,
     diagnostics: Vec<Diagnostic>,
+    /// `(policy_id, waiver_id)` -> reasons the waiver is not (fully) enforced on GCP.
+    waiver_gaps: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 /// Lower approved GCP items into merged Org Policies and validated Custom Org Policy CEL constraints.
@@ -173,6 +177,9 @@ pub fn lower_gcp(
         };
         lower_item(ctx, pol, item, &mut acc);
     }
+
+    let gap_diags = waiver_gap_diagnostics(ctx, &acc.waiver_gaps);
+    acc.diagnostics.extend(gap_diags);
 
     let org_policies = merge_contributions(ctx, &acc.contributions, &mut acc.diagnostics);
     let custom_constraints = sorted_custom_constraints(acc.custom_by_name);
@@ -233,6 +240,7 @@ fn lower_item(
         .active_waivers
         .get(&pol.id)
         .map_or(&[][..], Vec::as_slice);
+    record_waiver_gaps(ctx, pol, &item.scope, waivers, &lowering.bindings, acc);
     for (constraint, rule) in &lowering.bindings {
         let own_rule = apply_waiver(rule, waiver_expiry_for_scope(waivers, &item.scope));
         for target in &targets {
@@ -304,6 +312,98 @@ fn lower_child_waivers(
             push_unique(attributed, org_policy_logical_id(&target, constraint));
         }
     }
+}
+
+/// Record active waivers GCP Org Policy cannot honour for one `(policy, scope)` item.
+fn record_waiver_gaps(
+    ctx: &LoweringContext<'_>,
+    pol: &PolicyDefinition,
+    item_scope: &str,
+    waivers: &[Waiver],
+    bindings: &[(String, RuleSpec)],
+    acc: &mut Accumulator,
+) {
+    let list_constraints: Vec<&str> = bindings
+        .iter()
+        .filter(|(_, rule)| matches!(rule, RuleSpec::List { .. }))
+        .map(|(constraint, _)| constraint.as_str())
+        .collect();
+    for waiver in waivers {
+        let mut reasons: Vec<String> = Vec::new();
+        match (waiver.scope.as_deref(), waiver.principal.as_deref()) {
+            (None, Some(principal)) => reasons.push(format!(
+                "GCP Org Policy cannot exempt individual IAM principals (`{principal}`)"
+            )),
+            (Some(waived), principal) => {
+                let covers = waived == item_scope || is_descendant_of(ctx, waived, item_scope);
+                if covers {
+                    if let Some(principal) = principal {
+                        reasons.push(format!(
+                            "GCP Org Policy cannot narrow the exemption to principal `{principal}`; it applies to every principal in scope `{waived}`"
+                        ));
+                    }
+                    if !list_constraints.is_empty() {
+                        reasons.push(format!(
+                            "list constraint(s) {} cannot express a time-bound exemption",
+                            list_constraints.join(", ")
+                        ));
+                    }
+                    if waived != item_scope && gcp_targets(ctx, waived).is_empty() {
+                        reasons.push(format!(
+                            "scope `{waived}` binds no GCP targets, so there is nothing to exempt on GCP"
+                        ));
+                    }
+                } else if is_descendant_of(ctx, item_scope, waived) {
+                    reasons.push(format!(
+                        "GCP overrides apply only to scope `{waived}`'s own targets, so descendant scope `{item_scope}` stays enforced"
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        acc.waiver_gaps
+            .entry((pol.id.clone(), waiver.id.clone()))
+            .or_default()
+            .extend(reasons);
+    }
+}
+
+fn waiver_gap_diagnostics(
+    ctx: &LoweringContext<'_>,
+    gaps: &BTreeMap<(String, String), BTreeSet<String>>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::with_capacity(gaps.len());
+    for ((policy_id, waiver_id), reasons) in gaps {
+        let Some(pol) = ctx.spec.policies.iter().find(|p| &p.id == policy_id) else {
+            continue;
+        };
+        let scope = pol
+            .waivers
+            .iter()
+            .find(|w| &w.id == waiver_id)
+            .and_then(|w| w.scope.clone());
+        let reasons: Vec<&str> = reasons.iter().map(String::as_str).collect();
+        out.push(Diagnostic {
+            code: DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE,
+            severity: DiagnosticSeverity::Warning,
+            policy_id: Some(policy_id.clone()),
+            cloud: Some(Cloud::Gcp),
+            scope,
+            source_span: pol.source_span.clone(),
+            message: format!(
+                "waiver `{waiver_id}` on policy `{policy_id}` is not fully enforceable on GCP: {}",
+                reasons.join("; ")
+            ),
+            remediation: Some(
+                "Use a scope waiver on the exact scope that binds the GCP targets (boolean / custom constraints only), or exempt the resources with a `gcp_org_policy` escape hatch."
+                    .to_owned(),
+            ),
+        });
+    }
+    out
 }
 
 fn add_contribution(
@@ -1009,7 +1109,14 @@ fn clamp_binding(
     let child_desc = describe_rule(&binding.rule);
     let fail = |detail: &str, contribs: &[Contribution]| {
         Box::new(hierarchy_conflict(
-            constraint, scope, target, contribs, &child_desc, detail, anc_scope, anc,
+            constraint,
+            scope,
+            target,
+            contribs,
+            &child_desc,
+            detail,
+            anc_scope,
+            anc,
         ))
     };
     let RuleSpec::List {

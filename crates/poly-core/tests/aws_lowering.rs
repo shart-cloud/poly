@@ -125,19 +125,18 @@ fn compiled_aws_bundles_match_golden_expected_bundles() {
             "{dir}: AWS bundle differs from golden"
         );
 
-        let ids =
-            |entries: &[poly_ir::CoverageEntry]| -> BTreeMap<(String, String), Vec<String>> {
-                entries
-                    .iter()
-                    .filter(|e| e.cloud == Cloud::Aws)
-                    .map(|e| {
-                        (
-                            (e.policy_id.clone(), e.scope.clone()),
-                            e.artifact_logical_ids.clone(),
-                        )
-                    })
-                    .collect()
-            };
+        let ids = |entries: &[poly_ir::CoverageEntry]| -> BTreeMap<(String, String), Vec<String>> {
+            entries
+                .iter()
+                .filter(|e| e.cloud == Cloud::Aws)
+                .map(|e| {
+                    (
+                        (e.policy_id.clone(), e.scope.clone()),
+                        e.artifact_logical_ids.clone(),
+                    )
+                })
+                .collect()
+        };
         assert_eq!(
             ids(&bundle.coverage.entries),
             ids(&expected.coverage.entries),
@@ -878,11 +877,7 @@ fn aws_vector(
     .unwrap()
 }
 
-fn assert_vectors(
-    bundle: &PolicyBundle,
-    label: &str,
-    vectors: Vec<poly_ir::ConformanceVector>,
-) {
+fn assert_vectors(bundle: &PolicyBundle, label: &str, vectors: Vec<poly_ir::ConformanceVector>) {
     let n = vectors.len();
     let suite = ConformanceSuite {
         schema_version: "conformance.v1".to_owned(),
@@ -1777,4 +1772,423 @@ fn require_cmk_scopes_ebs_encryption_to_volumes_with_bool() {
         ));
     }
     assert_vectors(&bundle, "cmk-ec2-scoping", vectors);
+}
+
+// ---------------------------------------------------------------------------
+// v0.4-03: break-glass role protection, S3 grant headers, waiver honesty, balanced packing
+// ---------------------------------------------------------------------------
+
+/// Ad-hoc AWS SCP vector with an explicit `resource` ARN.
+fn aws_resource_vector(
+    id: &str,
+    ou: &str,
+    expected: &str,
+    principal: &str,
+    action: &str,
+    resource: &str,
+) -> poly_ir::ConformanceVector {
+    serde_json::from_value(json!({
+        "id": id, "description": id, "cloud": "aws",
+        "targetPath": ["r-ab12", ou], "nowUtc": NOW, "expected": expected,
+        "input": {
+            "kind": "aws_api_call", "principalArn": principal, "action": action,
+            "resource": resource, "context": {}, "isRcpCheck": false
+        }
+    }))
+    .unwrap()
+}
+
+fn statements_with_sid(bundle: &PolicyBundle, sid: &str) -> Vec<(String, Value)> {
+    bundle
+        .aws
+        .scps
+        .iter()
+        .flat_map(|d| {
+            parse_statements(&d.document_json)
+                .into_iter()
+                .map(move |s| (d.logical_id.clone(), s))
+        })
+        .filter(|(_, s)| s["Sid"] == sid)
+        .collect()
+}
+
+#[test]
+fn protect_break_glass_roles_is_opt_in_and_zero_churn_by_default() {
+    let spec = aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    assert!(!spec.org.break_glass.protect_aws_role_creation);
+    let bundle = assert_clean(&compile_default(&spec), "default");
+    assert!(statements_with_sid(&bundle, "ProtectBreakGlassRoles").is_empty());
+    assert!(!scp_statements(&bundle).iter().any(|s| {
+        s["Action"]
+            .as_array()
+            .is_some_and(|a| a.contains(&json!("iam:CreateRole")))
+    }));
+    // The serialized spec omits the flag when false (no golden churn).
+    let raw = serde_json::to_value(&spec.org.break_glass).unwrap();
+    assert!(raw.get("protectAwsRoleCreation").is_none(), "{raw}");
+}
+
+#[test]
+fn protect_break_glass_roles_denies_non_break_glass_role_mutation_on_top_most_targets() {
+    let mut spec = escape_hatch_spec(vec![("base", vec![sized_statement("Base", 2)])]);
+    spec.org.break_glass.protect_aws_role_creation = true;
+    let bundle = assert_clean(&compile_default(&spec), "protect");
+
+    // Only the top-most compiled scope (`prod`) gets the guard; SCPs inherit below it.
+    let found = statements_with_sid(&bundle, "ProtectBreakGlassRoles");
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (slot, stmt) = &found[0];
+    assert!(slot.starts_with("aws_scp_ou_ab12_prod0001_slot_"), "{slot}");
+    assert_eq!(stmt["Effect"], "Deny");
+    assert_eq!(stmt["Resource"], json!([BREAK_GLASS]));
+    assert_eq!(
+        stmt["Condition"],
+        json!({"ArnNotLike": {"aws:PrincipalArn": [BREAK_GLASS]}})
+    );
+    let actions: BTreeSet<&str> = stmt["Action"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for action in [
+        "iam:CreateRole",
+        "iam:AttachRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:DetachRolePolicy",
+    ] {
+        assert!(actions.contains(action), "missing {action}");
+        schema_pack().validate_aws_action(action, false).unwrap();
+    }
+
+    let ou = "ou-ab12-prod0001";
+    let dev = "arn:aws:iam::111122223333:role/Developer";
+    let admin = "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin";
+    let lookalike = "arn:aws:iam::111122223333:role/OrgBreakGlassEvil";
+    assert_vectors(
+        &bundle,
+        "protect_break_glass_roles",
+        vec![
+            aws_resource_vector(
+                "dev-mints-lookalike",
+                ou,
+                "deny",
+                dev,
+                "iam:CreateRole",
+                lookalike,
+            ),
+            aws_resource_vector(
+                "dev-attaches-to-bg",
+                ou,
+                "deny",
+                dev,
+                "iam:AttachRolePolicy",
+                admin,
+            ),
+            aws_resource_vector(
+                "dev-edits-trust",
+                ou,
+                "deny",
+                dev,
+                "iam:UpdateAssumeRolePolicy",
+                admin,
+            ),
+            aws_resource_vector(
+                "dev-creates-app-role",
+                ou,
+                "allow",
+                dev,
+                "iam:CreateRole",
+                "arn:aws:iam::111122223333:role/AppRole",
+            ),
+            aws_resource_vector(
+                "bg-rotates-bg",
+                ou,
+                "allow",
+                admin,
+                "iam:PutRolePolicy",
+                admin,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn s3_grant_headers_are_denied_one_header_per_statement() {
+    let bundle = assert_clean(
+        &compile_default(&aws_only(golden_spec(
+            "02-block-public-storage",
+            "spec.json",
+        ))),
+        "02",
+    );
+    let pack = schema_pack();
+    let headers = [
+        (
+            "DenyS3PublicGrantFullControl",
+            "s3:x-amz-grant-full-control",
+        ),
+        ("DenyS3PublicGrantRead", "s3:x-amz-grant-read"),
+        ("DenyS3PublicGrantReadAcp", "s3:x-amz-grant-read-acp"),
+        ("DenyS3PublicGrantWrite", "s3:x-amz-grant-write"),
+        ("DenyS3PublicGrantWriteAcp", "s3:x-amz-grant-write-acp"),
+    ];
+    let stmts = scp_statements(&bundle);
+    for (sid, key) in headers {
+        pack.validate_aws_condition_key(key, false).unwrap();
+        let s = stmt(&stmts, sid);
+        assert_eq!(s["Effect"], "Deny");
+        assert_eq!(
+            s["Action"],
+            json!(["s3:PutBucketAcl", "s3:PutObject", "s3:PutObjectAcl"])
+        );
+        // No AND-trap: exactly one grant header per statement.
+        let like = s["Condition"]["StringLike"].as_object().unwrap();
+        let grant_keys: Vec<&String> = like.keys().filter(|k| k.contains("x-amz-grant")).collect();
+        assert_eq!(grant_keys, vec![key], "{sid}");
+        assert_eq!(like[key], json!(["*AllUsers*", "*AuthenticatedUsers*"]));
+        assert_eq!(
+            s["Condition"]["ArnNotLike"]["aws:PrincipalArn"],
+            json!([BREAK_GLASS])
+        );
+    }
+
+    let ou = "ou-ab12-prod0001";
+    let dev = "arn:aws:iam::111122223333:role/AppDeployer";
+    let all_users = "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"";
+    let mut vectors = Vec::new();
+    for (_, key) in headers {
+        let short = key.trim_start_matches("s3:");
+        vectors.push(aws_vector(
+            &format!("deny-only-{short}"),
+            ou,
+            "deny",
+            dev,
+            "s3:PutObjectAcl",
+            json!({ key: all_users }),
+            false,
+        ));
+    }
+    vectors.extend([
+        aws_vector(
+            "deny-authenticated-users-read-on-put-object",
+            ou,
+            "deny",
+            dev,
+            "s3:PutObject",
+            json!({"s3:x-amz-grant-read":
+                "uri=\"http://acs.amazonaws.com/groups/global/AuthenticatedUsers\""}),
+            false,
+        ),
+        aws_vector(
+            "allow-private-canonical-grant",
+            ou,
+            "allow",
+            dev,
+            "s3:PutBucketAcl",
+            json!({"s3:x-amz-grant-read": "id=\"79a59df900b949e55d96a1e698fbaced\""}),
+            false,
+        ),
+        aws_vector(
+            "break-glass-public-grant",
+            ou,
+            "allow",
+            "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+            "s3:PutBucketAcl",
+            json!({"s3:x-amz-grant-read": all_users}),
+            false,
+        ),
+    ]);
+    assert_vectors(&bundle, "s3_grant_headers", vectors);
+}
+
+fn waiver_warnings(out: &CompileOutput) -> Vec<&poly_ir::Diagnostic> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE)
+        .collect()
+}
+
+#[test]
+fn rcp_waivers_warn_not_enforceable_once_per_policy_and_waiver() {
+    // Golden 02: the sandbox scope waiver relaxes the SCPs but never the org-perimeter RCP.
+    let out = compile_default(&aws_only(golden_spec(
+        "02-block-public-storage",
+        "spec.json",
+    )));
+    assert_clean(&out, "02");
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    let w = warnings[0];
+    assert_eq!(w.cloud, Some(Cloud::Aws));
+    assert_eq!(w.scope.as_deref(), Some("sandbox"));
+    assert!(
+        w.message.contains("wv-sandbox-demo") && w.message.contains("EnforceS3OrgPerimeter"),
+        "{}",
+        w.message
+    );
+
+    // Principal waiver on an RCP-only policy bound to two scopes: still exactly one warning.
+    let mut spec = escape_hatch_spec(vec![]);
+    spec.policies.push(
+        serde_json::from_value(json!({
+            "id": "rcp-tls", "scopes": ["root", "prod"], "clouds": ["aws"],
+            "escapeHatches": {"aws": {"kind": "aws_rcp", "statements": [{
+                "Sid": "DenyInsecureTransport", "Effect": "Deny", "Principal": "*",
+                "Action": ["s3:*"], "Resource": "*",
+                "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+            }]}},
+            "waivers": [{
+                "id": "wv-legacy", "principal": "arn:aws:iam::111122223333:role/Legacy",
+                "owner": "sec@example.com", "reason": "legacy client",
+                "expiresAt": "2027-01-01T00:00:00Z"
+            }]
+        }))
+        .unwrap(),
+    );
+    let out = compile_default(&spec);
+    assert_clean(&out, "rcp principal waiver");
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(warnings[0].message.contains("DenyInsecureTransport"));
+    assert_eq!(warnings[0].policy_id.as_deref(), Some("rcp-tls"));
+}
+
+#[test]
+fn scp_only_waivers_and_scopes_without_aws_targets() {
+    // SCP-only policy with an OU waiver: fully enforceable, no warning.
+    let out = compile_default(&aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    )));
+    assert_clean(&out, "05");
+    assert!(waiver_warnings(&out).is_empty(), "{:#?}", out.diagnostics);
+
+    // A waived scope that binds no AWS targets has nothing to exempt on AWS.
+    let mut spec = aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    spec.org.scopes.insert(
+        "gcp-lab".to_owned(),
+        serde_json::from_value(json!({
+            "parent": "root",
+            "targets": {"gcp": [{"kind": "folder", "id": "folders/555"}]}
+        }))
+        .unwrap(),
+    );
+    spec.policies[0].waivers = vec![
+        serde_json::from_value(json!({
+            "id": "wv-gcp-lab", "scope": "gcp-lab", "owner": "sec@example.com",
+            "reason": "lab", "expiresAt": "2027-01-01T00:00:00Z"
+        }))
+        .unwrap(),
+    ];
+    let out = compile_default(&spec);
+    assert_clean(&out, "gcp-only scope waiver");
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].message.contains("binds no AWS targets"),
+        "{}",
+        warnings[0].message
+    );
+}
+
+fn utilization_pct(bundle: &PolicyBundle) -> Vec<usize> {
+    bundle
+        .aws
+        .scps
+        .iter()
+        .map(|d| d.byte_len * 100 / 5120)
+        .collect()
+}
+
+#[test]
+fn balanced_packing_spreads_a_near_full_slot_evenly() {
+    const TARGET: &str = "ou-ab12-prod0001";
+    let stmts: Vec<Value> = (1..=4)
+        .map(|i| sized_statement(&format!("Base{i}"), 30))
+        .collect();
+    let spec = escape_hatch_spec(vec![("base", stmts)]);
+
+    // Default sticky FFD fills one near-full slot.
+    let ffd = compile_default(&spec);
+    let ffd_bundle = assert_clean(&ffd, "ffd");
+    assert_eq!(ffd_bundle.aws.scps.len(), 1);
+    assert!(
+        utilization_pct(&ffd_bundle)[0] >= 85,
+        "{:?}",
+        utilization_pct(&ffd_bundle)
+    );
+
+    let balance = CompileOptions {
+        balance_aws_scps: true,
+        ..CompileOptions::default()
+    };
+    let bal = compile_with(&spec, &Lockfile::default(), &balance);
+    let bal_bundle = assert_clean(&bal, "balanced");
+    assert_eq!(bal_bundle.aws.scps.len(), 2);
+    let pcts = utilization_pct(&bal_bundle);
+    assert!(pcts.iter().all(|&p| p <= 80), "{pcts:?}");
+    let spread = pcts.iter().max().unwrap() - pcts.iter().min().unwrap();
+    assert!(spread <= 5, "slots should be near-even: {pcts:?}");
+    let sids: BTreeSet<String> = slot_of(&bal.lockfile, TARGET).into_keys().collect();
+    assert_eq!(sids.len(), 4, "every statement placed exactly once");
+
+    // Deterministic + lockfile-stable: recompiling with the balanced lockfile is a no-op,
+    // with or without `--balance`.
+    let again = compile_with(&spec, &bal.lockfile, &balance);
+    assert_eq!(again.bundle, bal.bundle);
+    assert_eq!(again.lockfile, bal.lockfile);
+    let sticky = compile_with(&spec, &bal.lockfile, &CompileOptions::default());
+    assert_eq!(sticky.bundle, bal.bundle);
+    assert_eq!(sticky.lockfile, bal.lockfile);
+
+    // A balanced FFD lockfile is re-spread when its slots exceed the target.
+    let rebalanced = compile_with(&spec, &ffd.lockfile, &balance);
+    assert_eq!(rebalanced.bundle, bal.bundle);
+}
+
+#[test]
+fn balanced_packing_keeps_small_bundles_and_respects_max_slots() {
+    // Already-healthy bundles are unchanged by `--balance`.
+    let spec = aws_only(golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    let balance = CompileOptions {
+        balance_aws_scps: true,
+        ..CompileOptions::default()
+    };
+    assert_eq!(
+        compile_with(&spec, &Lockfile::default(), &balance).bundle,
+        compile_default(&spec).bundle
+    );
+
+    // When FFD already needs every allowed slot, balancing evens them out within the cap.
+    let stmts: Vec<Value> = (1..=6)
+        .map(|i| sized_statement(&format!("Base{i}"), 30))
+        .collect();
+    let spec = escape_hatch_spec(vec![("base", stmts)]);
+    let capped = CompileOptions {
+        balance_aws_scps: true,
+        max_scps_per_target: Some(2),
+        ..CompileOptions::default()
+    };
+    let bundle = assert_clean(
+        &compile_with(&spec, &Lockfile::default(), &capped),
+        "capped",
+    );
+    assert_eq!(bundle.aws.scps.len(), 2);
+    let pcts = utilization_pct(&bundle);
+    assert!(pcts.iter().all(|&p| p <= 80), "{pcts:?}");
+    assert_eq!(bundle.aws.scps[0].statement_ids.len(), 3);
+    assert_eq!(bundle.aws.scps[1].statement_ids.len(), 3);
 }

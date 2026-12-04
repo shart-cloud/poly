@@ -49,6 +49,10 @@ export interface BreakGlassConfig {
   awsPrincipalArns?: Array<string> | undefined;
   azurePrincipalIds?: Array<string> | undefined;
   gcpPrincipals?: Array<string> | undefined;
+  /**
+   * AWS only: when true, emit a dedicated `ProtectBreakGlassRoles` SCP statement denying member accounts from creating or modifying IAM roles matching `awsPrincipalArns`.
+   */
+  protectAwsRoleCreation?: boolean | undefined;
 }
 
 /**

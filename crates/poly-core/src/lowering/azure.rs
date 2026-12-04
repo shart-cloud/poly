@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use poly_ir::{
     AzureAssignment, AzureBundle, AzureCustomDefinition, AzureEnforcementMode, AzureExemption,
-    AzureInitiative, AzureInitiativeMember, AzurePolicyRef, AzureTargetKind, Cloud, ControlIntent,
-    Diagnostic, DiagnosticCode, DiagnosticSeverity, EscapeHatch, OrgGraph, PolicyDefinition,
-    PublicNetworkTarget, TlsService, Waiver,
+    AzureInitiative, AzureInitiativeMember, AzurePolicyRef, AzureTarget, AzureTargetKind, Cloud,
+    ControlIntent, Diagnostic, DiagnosticCode, DiagnosticSeverity, EscapeHatch, OrgGraph,
+    PolicyDefinition, PublicNetworkTarget, TlsService, Waiver,
 };
 use serde_json::{Value, json};
 
@@ -72,10 +72,10 @@ struct Member {
 struct Plan {
     policy_id: String,
     logical_scope: String,
-    scope_id: String,
+    target: AzureTarget,
     members: Vec<Member>,
-    /// `(waiver, exempted Azure target id)` pairs that land on this plan's assignment.
-    exemptions: Vec<(Waiver, String)>,
+    /// `(waiver, exempted Azure target)` pairs that land on this plan's assignment.
+    exemptions: Vec<(Waiver, AzureTarget)>,
 }
 
 /// Mutable lowering state shared across helper passes.
@@ -100,6 +100,7 @@ pub fn lower_azure(
     let home = definition_home(&ctx.spec.org);
 
     let mut plans = Vec::new();
+    let mut warned_waivers: BTreeSet<(String, String)> = BTreeSet::new();
     for item in items {
         assert!(
             item.cloud == Cloud::Azure,
@@ -115,8 +116,14 @@ pub fn lower_azure(
             .active_waivers
             .get(&policy.id)
             .map_or(&[][..], Vec::as_slice);
+        warn_principal_only_waivers(policy, waivers, &mut warned_waivers, &mut state);
         for target in &node.targets.azure {
-            let def_home = home.clone().unwrap_or_else(|| target.id.clone());
+            // Custom definitions live at the unique root Management Group when there is one
+            // (assignable at every descendant MG and subscription), else at the target itself.
+            let def_home = home.clone().unwrap_or_else(|| AzureTarget {
+                kind: target.kind,
+                id: target.id.clone(),
+            });
             let members = lower_policy(
                 ctx,
                 policy,
@@ -128,11 +135,18 @@ pub fn lower_azure(
             if members.is_empty() {
                 continue;
             }
-            let exemptions = exemptions_for(&ctx.spec.org, &item.scope, &target.id, waivers);
+            let exemptions = exemptions_for(
+                &ctx.spec.org,
+                policy,
+                &item.scope,
+                target,
+                waivers,
+                &mut state.diagnostics,
+            );
             plans.push(Plan {
                 policy_id: policy.id.clone(),
                 logical_scope: item.scope.clone(),
-                scope_id: target.id.clone(),
+                target: target.clone(),
                 members,
                 exemptions,
             });
@@ -181,7 +195,7 @@ fn lower_policy(
     ctx: &LoweringContext<'_>,
     policy: &PolicyDefinition,
     logical_scope: &str,
-    def_home: &str,
+    def_home: &AzureTarget,
     home_is_per_scope: bool,
     state: &mut State,
 ) -> Vec<Member> {
@@ -267,7 +281,53 @@ fn lower_policy(
                 .into_iter()
                 .collect()
         }
+        ControlIntent::RequireTagsOnCreate {
+            required_tags,
+            resource_types,
+        } if !resource_types.is_empty() => {
+            let Some(types) = resolve_tag_resource_types(&mut cx, resource_types) else {
+                return Vec::new();
+            };
+            let mut members = Vec::new();
+            for (tag, constraint) in required_tags {
+                let values: BTreeSet<&String> = constraint
+                    .allowed_values
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .collect();
+                let field = format!("tags['{tag}']");
+                let (violation, what) = if values.is_empty() {
+                    (
+                        json!({ "field": field, "exists": false }),
+                        format!("tag `{tag}`"),
+                    )
+                } else {
+                    (
+                        json!({ "field": field, "notIn": values }),
+                        format!("tag `{tag}` with one of {} allowed value(s)", values.len()),
+                    )
+                };
+                let rule = json!({
+                    "if": { "allOf": [type_match(&types), violation] },
+                    "then": { "effect": "Deny" }
+                });
+                members.push(cx.custom(
+                    Some(tag.clone()),
+                    format!("Require {what} on {} Azure resource type(s) (Deny)", types.len()),
+                    format!(
+                        "Custom preventive Deny policy scoped to `resourceTypes` ({}): require {what} (the built-in tag policies apply to every resource type).",
+                        types.join(", ")
+                    ),
+                    "Indexed",
+                    rule,
+                    BTreeMap::new(),
+                ));
+            }
+            members
+        }
         ControlIntent::RequireTagsOnCreate { required_tags, .. } => {
+            // No `resourceTypes`: built-ins over every indexed resource (v0.3 behaviour).
             // `BTreeMap` iteration gives deterministic sorted tag order.
             let mut members = Vec::new();
             for (tag, constraint) in required_tags {
@@ -481,6 +541,11 @@ fn lower_policy(
             };
             let rule = json!({ "if": condition, "then": { "effect": "Deny" } });
             let verb = if allow_list { "Allow only" } else { "Deny" };
+            // Allow-list mode must be `Indexed`: under `All`, `not(type in allowed)` would also
+            // deny untagged control-plane resources (resource groups, policy/role assignments,
+            // locks, deployments) and brick the scope. Deny-lists stay `All` so a listed
+            // non-indexed type is still blocked.
+            let mode = if allow_list { "Indexed" } else { "All" };
             vec![cx.custom(
                 None,
                 format!("{verb} {} Azure resource type(s) (Deny)", types.len()),
@@ -493,7 +558,7 @@ fn lower_policy(
                     },
                     types.join(", ")
                 ),
-                "All",
+                mode,
                 rule,
                 BTreeMap::new(),
             )]
@@ -523,6 +588,68 @@ fn lower_policy(
             )]
         }
     }
+}
+
+/// Portable `require_tags_on_create` resource types -> ARM `type` values that carry tags.
+fn tag_resource_types(resource_type: &str) -> Option<&'static [&'static str]> {
+    const DATABASES: &[&str] = &[
+        "Microsoft.DBforMySQL/flexibleServers",
+        "Microsoft.DBforPostgreSQL/flexibleServers",
+        "Microsoft.Sql/servers/databases",
+    ];
+    match resource_type {
+        "storage_bucket" => Some(&[STORAGE_ACCOUNT_TYPE]),
+        "compute_vm" | "ec2_instance" => Some(&["Microsoft.Compute/virtualMachines"]),
+        "rds_instance" => Some(DATABASES),
+        "database" => Some(&[
+            "Microsoft.DBforMySQL/flexibleServers",
+            "Microsoft.DBforPostgreSQL/flexibleServers",
+            "Microsoft.DocumentDB/databaseAccounts",
+            "Microsoft.Sql/servers/databases",
+        ]),
+        "kms_key" => Some(&["Microsoft.KeyVault/vaults"]),
+        "kubernetes_cluster" => Some(&["Microsoft.ContainerService/managedClusters"]),
+        "network" => Some(&["Microsoft.Network/virtualNetworks"]),
+        _ => None,
+    }
+}
+
+/// Resolve `resourceTypes` to sorted ARM types; explicit ARM types (`Namespace/type`) pass
+/// through. Fails closed (`E_UNSUPPORTED_CONTROL`, matching AWS) on any unmapped entry.
+fn resolve_tag_resource_types(
+    cx: &mut PolicyCx<'_, '_>,
+    entries: &[String],
+) -> Option<Vec<String>> {
+    let mut types = BTreeSet::new();
+    let mut unknown = Vec::new();
+    for raw in entries {
+        let entry = raw.trim();
+        if let Some(mapped) = tag_resource_types(entry) {
+            types.extend(mapped.iter().map(|t| (*t).to_owned()));
+        } else if entry.contains('/') && !entry.starts_with('/') && !entry.ends_with('/') {
+            types.insert(entry.to_owned());
+        } else {
+            unknown.push(entry.to_owned());
+        }
+    }
+    if !unknown.is_empty() {
+        let message = format!(
+            "policy `{}` require_tags_on_create: resource type(s) `{}` have no Azure ARM type mapping (supported: storage_bucket, compute_vm, ec2_instance, rds_instance, database, kms_key, kubernetes_cluster, network, or an explicit ARM type such as `Microsoft.Storage/storageAccounts`)",
+            cx.policy.id,
+            unknown.join("`, `")
+        );
+        cx.diag(
+            DiagnosticCode::E_UNSUPPORTED_CONTROL,
+            message,
+            "Use a supported portable resource type or an explicit ARM resource type, or add an `azure_policy` escape hatch.",
+        );
+        return None;
+    }
+    assert!(
+        !types.is_empty(),
+        "non-empty resourceTypes resolve to ARM types"
+    );
+    Some(types.into_iter().collect())
 }
 
 /// HTTPS-only + optional TLS floor Deny rule for Storage Accounts; `None` for an unknown floor.
@@ -593,7 +720,7 @@ struct PolicyCx<'a, 'b> {
     ctx: &'a LoweringContext<'b>,
     policy: &'a PolicyDefinition,
     logical_scope: &'a str,
-    def_home: &'a str,
+    def_home: &'a AzureTarget,
     home_is_per_scope: bool,
     state: &'a mut State,
 }
@@ -681,12 +808,13 @@ impl PolicyCx<'_, '_> {
         policy_rule: Value,
         parameters: BTreeMap<String, Value>,
     ) -> Member {
+        let home_key = target_key(self.def_home);
         let mut parts = vec![self.policy.id.as_str()];
         if let Some(s) = &suffix {
             parts.push(s);
         }
         if self.home_is_per_scope {
-            parts.push(self.def_home);
+            parts.push(&home_key);
         }
         let logical_id = format!("az_def_{}", ident(&parts.join("_")));
         let name = capped_name(
@@ -703,7 +831,10 @@ impl PolicyCx<'_, '_> {
                 display_name: display_name.clone(),
                 description,
                 mode: mode.to_owned(),
-                management_group_id: self.def_home.to_owned(),
+                // Field name kept for schema compatibility; holds the subscription id when
+                // `scope_kind` is `Subscription`.
+                management_group_id: self.def_home.id.clone(),
+                scope_kind: self.def_home.kind,
                 policy_rule,
                 parameters,
                 source_policy_id: self.policy.id.clone(),
@@ -724,10 +855,21 @@ impl PolicyCx<'_, '_> {
 fn plan_assignments(plans: Vec<Plan>, state: &mut State) {
     let mut groups: BTreeMap<String, Vec<Plan>> = BTreeMap::new();
     for plan in plans {
-        groups.entry(plan.scope_id.clone()).or_default().push(plan);
+        groups
+            .entry(target_key(&plan.target))
+            .or_default()
+            .push(plan);
     }
 
-    for (scope_id, group) in groups {
+    for (key, group) in groups {
+        let Some(target) = group.first().map(|p| p.target.clone()) else {
+            continue;
+        };
+        assert!(
+            group.iter().all(|p| p.target == target),
+            "a scope group holds plans for exactly one Azure target"
+        );
+        let label = target_label(&target);
         let member_count: usize = group.iter().map(|p| p.members.len()).sum();
         if member_count == 1 {
             for plan in group {
@@ -740,15 +882,15 @@ fn plan_assignments(plans: Vec<Plan>, state: &mut State) {
             "scope groups only hold plans with members"
         );
         let mode = enforcement_mode_slug(ENFORCEMENT_MODE);
-        let init_id = format!("az_init_{}_{mode}", ident(&scope_id));
-        let assign_id = format!("az_assign_{}_init_{mode}", ident(&scope_id));
-        let display = format!("Poly Preventive Guardrails ({scope_id})");
+        let init_id = format!("az_init_{}_{mode}", ident(&key));
+        let assign_id = format!("az_assign_{}_init_{mode}", ident(&key));
+        let display = format!("Poly Preventive Guardrails ({label})");
         let (initiative, reference_ids) = build_initiative(
             &init_id,
-            &format!("ps-init-{scope_id}-{mode}"),
+            &format!("ps-init-{key}-{mode}"),
             display.clone(),
-            format!("Bundled Azure Policy Initiative for {scope_id}"),
-            &scope_id,
+            format!("Bundled Azure Policy Initiative for {label}"),
+            &target,
             &group,
         );
         let source_policy_ids = initiative.source_policy_ids.clone();
@@ -756,9 +898,9 @@ fn plan_assignments(plans: Vec<Plan>, state: &mut State) {
         let assignment = new_assignment(
             state,
             assign_id.clone(),
-            &format!("ps-init-{scope_id}"),
+            &format!("ps-init-{key}"),
             display,
-            &scope_id,
+            &target,
             AzurePolicyRef::Initiative {
                 logical_id: init_id.clone(),
             },
@@ -795,17 +937,14 @@ fn direct(plan: Plan, state: &mut State) {
     let Some(member) = plan.members.first() else {
         return;
     };
-    let assign_id = format!(
-        "az_assign_{}_{}",
-        ident(&plan.scope_id),
-        ident(&plan.policy_id)
-    );
+    let key = target_key(&plan.target);
+    let assign_id = format!("az_assign_{}_{}", ident(&key), ident(&plan.policy_id));
     let assignment = new_assignment(
         state,
         assign_id.clone(),
-        &format!("ps-{}-{}", plan.policy_id, plan.scope_id),
-        format!("{} ({})", member.display_name, plan.scope_id),
-        &plan.scope_id,
+        &format!("ps-{}-{key}", plan.policy_id),
+        format!("{} ({})", member.display_name, target_label(&plan.target)),
+        &plan.target,
         member.policy_ref.clone(),
         member.parameter_values.clone(),
         vec![plan.policy_id.clone()],
@@ -829,13 +968,14 @@ fn emit_exemptions(
     reference_ids.sort();
     reference_ids.dedup();
     let mut ids = Vec::with_capacity(plan.exemptions.len());
-    for (waiver, exempt_scope_id) in &plan.exemptions {
+    for (waiver, exempt_target) in &plan.exemptions {
+        let exempt_key = target_key(exempt_target);
         let exempt_id = format!(
             "az_exempt_{}_{}_{}_{}",
             ident(&plan.policy_id),
             ident(&waiver.id),
-            ident(exempt_scope_id),
-            ident(&plan.scope_id)
+            ident(&exempt_key),
+            ident(&target_key(&plan.target))
         );
         if let Some(existing) = state
             .exemptions
@@ -856,7 +996,7 @@ fn emit_exemptions(
         } else {
             let name = unique_name(
                 &mut state.exemption_names,
-                exempt_scope_id,
+                &exempt_key,
                 &format!("ps-exempt-{}-{}", waiver.id, plan.policy_id),
                 AZURE_RESOURCE_NAME_MAX,
                 &exempt_id,
@@ -864,7 +1004,8 @@ fn emit_exemptions(
             state.exemptions.push(AzureExemption {
                 logical_id: exempt_id.clone(),
                 name,
-                scope_id: exempt_scope_id.clone(),
+                scope_id: exempt_target.id.clone(),
+                scope_kind: exempt_target.kind,
                 assignment_logical_id: assign_id.to_owned(),
                 category: "Waiver".to_owned(),
                 expires_on: waiver.expires_at.clone(),
@@ -887,7 +1028,7 @@ fn build_initiative(
     name_seed: &str,
     display_name: String,
     description: String,
-    scope_id: &str,
+    target: &AzureTarget,
     plans: &[Plan],
 ) -> (AzureInitiative, Vec<Vec<String>>) {
     let mut seen = BTreeSet::new();
@@ -932,7 +1073,10 @@ fn build_initiative(
         name: capped_name(&slug(name_seed), AZURE_RESOURCE_NAME_MAX, logical_id),
         display_name,
         description,
-        management_group_id: scope_id.to_owned(),
+        // Field name kept for schema compatibility; holds the subscription id when
+        // `scope_kind` is `Subscription`.
+        management_group_id: target.id.clone(),
+        scope_kind: target.kind,
         members,
         source_policy_ids: sources.into_iter().collect(),
     };
@@ -945,14 +1089,14 @@ fn new_assignment(
     logical_id: String,
     name_seed: &str,
     display_name: String,
-    scope_id: &str,
+    target: &AzureTarget,
     policy_ref: AzurePolicyRef,
     parameter_values: BTreeMap<String, Value>,
     source_policy_ids: Vec<String>,
 ) -> AzureAssignment {
     let name = unique_name(
         &mut state.assignment_names,
-        scope_id,
+        &target_key(target),
         name_seed,
         AZURE_ASSIGNMENT_NAME_MAX,
         &logical_id,
@@ -961,7 +1105,8 @@ fn new_assignment(
         logical_id,
         name,
         display_name,
-        scope_id: scope_id.to_owned(),
+        scope_id: target.id.clone(),
+        scope_kind: target.kind,
         policy_ref,
         enforcement_mode: ENFORCEMENT_MODE,
         parameter_values,
@@ -1008,7 +1153,7 @@ const fn enforcement_mode_slug(mode: AzureEnforcementMode) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// The unique root Management Group custom definitions are stored at, if the graph has one.
-fn definition_home(org: &OrgGraph) -> Option<String> {
+fn definition_home(org: &OrgGraph) -> Option<AzureTarget> {
     let mut roots = org.scopes.values().filter(|n| n.parent.is_none());
     let root = roots.next()?;
     if roots.next().is_some() {
@@ -1023,7 +1168,7 @@ fn definition_home(org: &OrgGraph) -> Option<String> {
     if mgs.next().is_some() {
         return None;
     }
-    Some(mg.id.clone())
+    Some(mg.clone())
 }
 
 /// True iff `scope` equals `ancestor` or sits beneath it in the `OrgGraph`.
@@ -1047,17 +1192,22 @@ fn is_within(org: &OrgGraph, scope: &str, ancestor: &str) -> bool {
 ///
 /// A waiver on the assignment's own logical scope exempts only that same target (an ARM
 /// exemption must sit at or below its assignment's scope); a waiver on a descendant scope
-/// exempts every Azure target bound to that descendant.
+/// exempts every Azure target bound to that descendant. A Management Group can never sit
+/// beneath a subscription in ARM, so such pairs are reported `W_WAIVER_NOT_ENFORCEABLE` and the
+/// assignment stays fully enforced (fail-closed).
 fn exemptions_for(
     org: &OrgGraph,
+    policy: &PolicyDefinition,
     logical_scope: &str,
-    assignment_target: &str,
+    assignment_target: &AzureTarget,
     waivers: &[Waiver],
-) -> Vec<(Waiver, String)> {
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(Waiver, AzureTarget)> {
     let mut out = Vec::new();
     for waiver in waivers {
         let Some(w_scope) = &waiver.scope else {
-            // Principal waivers have no Azure Policy equivalent; enforcement stays fail-closed.
+            // Principal-only waivers have no Azure Policy equivalent (reported once per policy
+            // by `warn_principal_only_waivers`); enforcement stays fail-closed.
             continue;
         };
         if !is_within(org, w_scope, logical_scope) {
@@ -1067,18 +1217,103 @@ fn exemptions_for(
             continue;
         };
         for target in &node.targets.azure {
-            if w_scope == logical_scope && target.id != assignment_target {
+            if w_scope == logical_scope && target != assignment_target {
                 continue;
             }
-            out.push((waiver.clone(), target.id.clone()));
+            if assignment_target.kind == AzureTargetKind::Subscription
+                && target.kind == AzureTargetKind::ManagementGroup
+            {
+                diagnostics.push(waiver_not_enforceable(
+                    policy,
+                    Some(w_scope),
+                    waiver,
+                    format!(
+                        "waiver `{}` on policy `{}` targets Azure Management Group `{}`, which cannot sit beneath the subscription `{}` the policy is assigned at; no Azure Policy Exemption was emitted and the assignment stays enforced",
+                        waiver.id, policy.id, target.id, assignment_target.id
+                    ),
+                ));
+                continue;
+            }
+            out.push((waiver.clone(), target.clone()));
         }
     }
     out
 }
 
+/// Azure Policy Exemptions are scope-based (Management Group / subscription), never
+/// principal-based: report each principal-only waiver once per policy instead of silently
+/// dropping it. Enforcement stays fail-closed for that principal.
+fn warn_principal_only_waivers(
+    policy: &PolicyDefinition,
+    waivers: &[Waiver],
+    warned: &mut BTreeSet<(String, String)>,
+    state: &mut State,
+) {
+    for waiver in waivers {
+        if waiver.scope.is_some() {
+            continue;
+        }
+        let Some(principal) = &waiver.principal else {
+            continue;
+        };
+        if !warned.insert((policy.id.clone(), waiver.id.clone())) {
+            continue;
+        }
+        state.diagnostics.push(waiver_not_enforceable(
+            policy,
+            None,
+            waiver,
+            format!(
+                "waiver `{}` on policy `{}` exempts principal `{principal}`, but Azure Policy Exemptions cannot exempt individual principals (only Management Group or subscription scopes); the waiver was not lowered to Azure and the policy stays enforced for that principal",
+                waiver.id, policy.id
+            ),
+        ));
+    }
+}
+
+fn waiver_not_enforceable(
+    policy: &PolicyDefinition,
+    scope: Option<&str>,
+    waiver: &Waiver,
+    message: String,
+) -> Diagnostic {
+    Diagnostic {
+        code: DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE,
+        severity: DiagnosticSeverity::Warning,
+        policy_id: Some(policy.id.clone()),
+        cloud: Some(Cloud::Azure),
+        scope: scope.map(str::to_owned),
+        source_span: policy.source_span.clone(),
+        message,
+        remediation: Some(format!(
+            "Scope waiver `{}` to a logical scope bound to an Azure Management Group or subscription beneath the assignment, or accept that Azure keeps enforcing the policy.",
+            waiver.id
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Naming helpers
 // ---------------------------------------------------------------------------
+
+/// Key identifying an Azure target in logical IDs, resource names, and per-scope grouping.
+/// Management Groups use their bare id (unchanged since v0.3); subscriptions are prefixed with
+/// `sub-` so they never collide with a Management Group of the same id (Pass 1 rejects ids that
+/// still collide after normalization).
+fn target_key(target: &AzureTarget) -> String {
+    match target.kind {
+        AzureTargetKind::ManagementGroup => target.id.clone(),
+        AzureTargetKind::Subscription => format!("sub-{}", target.id),
+    }
+}
+
+/// Human-readable target label for display names and descriptions.
+fn target_label(target: &AzureTarget) -> String {
+    match target.kind {
+        AzureTargetKind::ManagementGroup => target.id.clone(),
+        AzureTargetKind::Subscription => format!("subscription {}", target.id),
+    }
+}
 
 /// Lowercase `[a-z0-9_]` identifier fragment for logical IDs.
 fn ident(raw: &str) -> String {

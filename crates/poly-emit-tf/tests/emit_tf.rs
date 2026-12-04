@@ -362,6 +362,7 @@ fn azure_member_scoped_exemption_emits_policy_definition_reference_ids() {
         logical_id: "az_exempt_member".into(),
         name: "ps-exempt-member".into(),
         scope_id: "mg-prod".into(),
+        scope_kind: poly_ir::AzureTargetKind::ManagementGroup,
         assignment_logical_id: assign.clone(),
         category: "Waiver".into(),
         expires_on: "2027-06-01T00:00:00Z".into(),
@@ -747,4 +748,277 @@ fn spoofed_reference_marker_in_policy_text_stays_a_literal() {
         .as_str()
         .unwrap();
     assert_eq!(content, format!("{spoof}$${{file(\"/x\")}}"));
+}
+
+// ---------------------------------------------------------------------------
+// v0.4-02: subscription-scoped Azure artifacts
+// ---------------------------------------------------------------------------
+
+const SUB_A: &str = "00000000-1111-2222-3333-444444444444";
+const SUB_B: &str = "00000000-1111-2222-3333-555555555555";
+
+/// Golden 04 (MG custom definition + MG assignment) extended with subscription-scoped
+/// artifacts: a subscription-homed custom definition, a subscription Initiative + assignment, a
+/// member-scoped subscription exemption, and a subscription exemption under the MG assignment.
+fn subscription_bundle() -> PolicyBundle {
+    use poly_ir::{
+        AzureAssignment, AzureCustomDefinition, AzureEnforcementMode, AzureExemption,
+        AzureInitiative, AzureInitiativeMember, AzureTargetKind,
+    };
+    let mut bundle = load("04-require-cmk-encryption");
+    let mg_assign = bundle.azure.assignments[0].logical_id.clone();
+    let az = &mut bundle.azure;
+    az.custom_definitions.push(AzureCustomDefinition {
+        logical_id: "az_def_tags_owner_sub_a".into(),
+        name: "ps-tags-owner-sub-a".into(),
+        display_name: "Require tag `owner` (Deny)".into(),
+        description: "subscription-homed custom definition".into(),
+        mode: "Indexed".into(),
+        management_group_id: SUB_A.into(),
+        scope_kind: AzureTargetKind::Subscription,
+        policy_rule: serde_json::json!({
+            "if": {"allOf": [
+                {"field": "type", "in": ["Microsoft.Compute/virtualMachines"]},
+                {"field": "tags['owner']", "exists": false}
+            ]},
+            "then": {"effect": "Deny"}
+        }),
+        parameters: Default::default(),
+        source_policy_id: "tags".into(),
+    });
+    let builtin = AzurePolicyRef::Builtin {
+        definition_id:
+            "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c"
+                .into(),
+        guid: "e56962a6-4747-49cd-b67b-bf8b01975c4c".into(),
+    };
+    az.initiatives.push(AzureInitiative {
+        logical_id: "az_init_sub_a_default".into(),
+        name: "ps-init-sub-a-default".into(),
+        display_name: format!("Poly Preventive Guardrails (subscription {SUB_A})"),
+        description: "subscription Initiative".into(),
+        management_group_id: SUB_A.into(),
+        scope_kind: AzureTargetKind::Subscription,
+        members: vec![
+            AzureInitiativeMember {
+                reference_id: "regions".into(),
+                policy_ref: builtin,
+                parameter_values: [(
+                    "listOfAllowedLocations".to_string(),
+                    serde_json::json!({"value": ["eastus"]}),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            AzureInitiativeMember {
+                reference_id: "tags_owner".into(),
+                policy_ref: AzurePolicyRef::Custom {
+                    logical_id: "az_def_tags_owner_sub_a".into(),
+                },
+                parameter_values: Default::default(),
+            },
+        ],
+        source_policy_ids: vec!["regions".into(), "tags".into()],
+    });
+    az.assignments.push(AzureAssignment {
+        logical_id: "az_assign_sub_a_init_default".into(),
+        name: "ps-init-sub-a".into(),
+        display_name: format!("Poly Preventive Guardrails (subscription {SUB_A})"),
+        scope_id: SUB_A.into(),
+        scope_kind: AzureTargetKind::Subscription,
+        policy_ref: AzurePolicyRef::Initiative {
+            logical_id: "az_init_sub_a_default".into(),
+        },
+        enforcement_mode: AzureEnforcementMode::Default,
+        parameter_values: Default::default(),
+        source_policy_ids: vec!["regions".into(), "tags".into()],
+    });
+    let exemption =
+        |logical_id: &str, scope: &str, assign: &str, refs: Vec<String>| AzureExemption {
+            logical_id: logical_id.into(),
+            name: logical_id.replace('_', "-"),
+            scope_id: scope.into(),
+            scope_kind: AzureTargetKind::Subscription,
+            assignment_logical_id: assign.into(),
+            category: "Waiver".into(),
+            expires_on: "2027-06-01T00:00:00Z".into(),
+            description: "migration (owner: sec@example.com)".into(),
+            waiver_id: "wv".into(),
+            policy_definition_reference_ids: refs,
+        };
+    az.exemptions.push(exemption(
+        "az_exempt_sub_member",
+        SUB_A,
+        "az_assign_sub_a_init_default",
+        vec!["tags_owner".into()],
+    ));
+    az.exemptions.push(exemption(
+        "az_exempt_sub_under_mg",
+        &format!("/subscriptions/{SUB_B}"),
+        &mg_assign,
+        Vec::new(),
+    ));
+    bundle
+}
+
+#[test]
+fn azure_subscription_scoped_resources_emit_subscription_resources() {
+    let bundle = subscription_bundle();
+    validate_bundle(&bundle).unwrap();
+    let doc = parse(emit_terraform(&bundle).azure_tf_json.as_deref().unwrap());
+    let res = &doc["resource"];
+
+    // Management-Group artifacts are untouched.
+    let mg_def = &res["azurerm_policy_definition"]["az_def_require_cmk_encryption"];
+    assert_eq!(
+        mg_def["management_group_id"],
+        "/providers/Microsoft.Management/managementGroups/mg-root"
+    );
+    assert!(mg_def.get("provider").is_none());
+
+    // Subscription-homed definition: no management_group_id, pinned to the subscription alias.
+    let alias = "sub_00000000_1111_2222_3333_444444444444";
+    let d = &res["azurerm_policy_definition"]["az_def_tags_owner_sub_a"];
+    assert!(d.get("management_group_id").is_none(), "{d:#}");
+    assert_eq!(d["provider"], format!("azurerm.{alias}"));
+    let providers = doc["provider"]["azurerm"]
+        .as_array()
+        .expect("aliased providers");
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0], serde_json::json!({"features": {}}));
+    assert_eq!(
+        providers[1],
+        serde_json::json!({"alias": alias, "features": {}, "subscription_id": SUB_A})
+    );
+
+    // Subscription Initiative: azurerm_policy_set_definition without management_group_id.
+    assert!(
+        res["azurerm_management_group_policy_set_definition"]
+            .get("az_init_sub_a_default")
+            .is_none()
+    );
+    let s = &res["azurerm_policy_set_definition"]["az_init_sub_a_default"];
+    assert!(s.get("management_group_id").is_none(), "{s:#}");
+    assert_eq!(s["provider"], format!("azurerm.{alias}"));
+    assert_eq!(
+        s["policy_definition_reference"][1]["policy_definition_id"],
+        "${azurerm_policy_definition.az_def_tags_owner_sub_a.id}"
+    );
+
+    // Subscription assignment.
+    let a = &res["azurerm_subscription_policy_assignment"]["az_assign_sub_a_init_default"];
+    assert_eq!(a["subscription_id"], format!("/subscriptions/{SUB_A}"));
+    assert!(a.get("management_group_id").is_none());
+    assert_eq!(
+        a["policy_definition_id"],
+        "${azurerm_policy_set_definition.az_init_sub_a_default.id}"
+    );
+    assert_eq!(a["enforce"], true);
+
+    // Subscription exemptions reference the right assignment resource type.
+    let e = &res["azurerm_subscription_policy_exemption"]["az_exempt_sub_member"];
+    assert_eq!(e["subscription_id"], format!("/subscriptions/{SUB_A}"));
+    assert_eq!(
+        e["policy_assignment_id"],
+        "${azurerm_subscription_policy_assignment.az_assign_sub_a_init_default.id}"
+    );
+    assert_eq!(
+        e["policy_definition_reference_ids"],
+        serde_json::json!(["tags_owner"])
+    );
+    let e = &res["azurerm_subscription_policy_exemption"]["az_exempt_sub_under_mg"];
+    assert_eq!(
+        e["subscription_id"],
+        format!("/subscriptions/{SUB_B}"),
+        "full ARM subscription ids pass through"
+    );
+    assert_eq!(
+        e["policy_assignment_id"],
+        "${azurerm_management_group_policy_assignment.az_assign_mg_prod_require_cmk_encryption.id}"
+    );
+
+    // Every interpolation resolves to an emitted resource.
+    for addr in live_interpolations(&doc) {
+        let parts: Vec<&str> = addr.split('.').collect();
+        assert!(
+            res[parts[0]].get(parts[1]).is_some(),
+            "dangling reference {addr}"
+        );
+    }
+}
+
+#[test]
+fn azure_management_group_only_roots_keep_single_provider_object() {
+    for (name, bundle) in goldens() {
+        if let Some(text) = emit_terraform(&bundle).azure_tf_json {
+            let doc = parse(&text);
+            assert_eq!(
+                doc["provider"]["azurerm"],
+                serde_json::json!({"features": {}}),
+                "{name}"
+            );
+            assert!(!text.contains("azurerm_subscription_policy"), "{name}");
+        }
+    }
+}
+
+/// Offline `tofu validate` of the subscription-scoped Azure root against the cached azurerm
+/// provider mirror (`.cache/tf-plugins`, hydrated by `make verify-tf`). Skips when `tofu` or the
+/// mirror is unavailable so `cargo test` stays hermetic.
+#[test]
+fn azure_subscription_root_passes_offline_tofu_validate() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let plugin_dir = std::env::var_os("POLY_TF_PLUGIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join(".cache/tf-plugins"));
+    let tofu = std::env::var("TOFU").unwrap_or_else(|_| "tofu".into());
+    let mirror = plugin_dir.join("registry.opentofu.org/hashicorp/azurerm");
+    let has_tofu = std::process::Command::new(&tofu)
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_tofu || !mirror.is_dir() {
+        eprintln!(
+            "skipping: `{tofu}` or azurerm mirror {} unavailable",
+            mirror.display()
+        );
+        return;
+    }
+    let work = std::env::temp_dir().join(format!("poly-emit-tf-sub-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    write_terraform_dir(&subscription_bundle(), &work).unwrap();
+    let root = work.join("azure");
+    let rc = work.join("tofurc");
+    fs::write(&rc, "").unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(&tofu)
+            .arg(format!("-chdir={}", root.display()))
+            .args(args)
+            .env("TF_CLI_CONFIG_FILE", &rc)
+            .env("TF_IN_AUTOMATION", "1")
+            .env("CHECKPOINT_DISABLE", "1")
+            .env_remove("TF_PLUGIN_CACHE_DIR")
+            .env_remove("TF_CLI_ARGS")
+            .env_remove("TF_CLI_ARGS_init")
+            .env_remove("TF_CLI_ARGS_validate")
+            .output()
+            .unwrap()
+    };
+    let init = run(&[
+        "init",
+        "-backend=false",
+        "-input=false",
+        &format!("-plugin-dir={}", plugin_dir.display()),
+    ]);
+    assert!(
+        init.status.success(),
+        "tofu init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let out = run(&["validate", "-json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+    assert_eq!(report["valid"], true, "{report:#}");
+    assert_eq!(report["error_count"], 0, "{report:#}");
+    assert_eq!(report["warning_count"], 0, "{report:#}");
 }

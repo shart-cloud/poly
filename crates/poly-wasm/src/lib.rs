@@ -73,10 +73,9 @@ pub fn compile_json(
             let opts = CompileOptions {
                 repack,
                 max_scps_per_target: None,
+                balance_aws_scps: false,
             };
-            encode(&poly_core::compile(
-                &spec, &pack, &lockfile, now_utc, &opts,
-            ))
+            encode(&poly_core::compile(&spec, &pack, &lockfile, now_utc, &opts))
         }
         Err(envelope) => envelope,
     }
@@ -111,9 +110,7 @@ pub fn validate_bundle_json(bundle_json: &str, schema_pack_json: &str) -> String
         Ok(p) => p,
         Err(envelope) => return envelope,
     };
-    encode(&poly_core::validate_bundle_against_schemas(
-        &bundle, &pack,
-    ))
+    encode(&poly_core::validate_bundle_against_schemas(&bundle, &pack))
 }
 
 /// Emit deterministic per-cloud Terraform (`*.tf.json`) from a compiled `PolicyBundle`.

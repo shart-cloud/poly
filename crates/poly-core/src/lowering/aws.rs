@@ -4,6 +4,11 @@
 //! `aws_rcp` escape hatches) into IAM statements, injects break-glass anti-lockout exclusions and
 //! active waivers onto every SCP `Deny`, then hands each target's statements to the sticky
 //! packer (`packing::aws_scp`).
+//!
+//! Waivers AWS cannot honour (RCP statements, waived scopes without AWS targets) emit one
+//! `W_WAIVER_NOT_ENFORCEABLE` per `(policy, waiver)`. The opt-in
+//! `breakGlass.protectAwsRoleCreation` adds a `ProtectBreakGlassRoles` SCP on the top-most
+//! compiled AWS targets.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -243,6 +248,7 @@ fn lower_block_public_storage(
                 )]),
             ),
         ));
+        out.scp.extend(s3_public_grant_statements(ctx, policy)?);
 
         if require_org_perimeter_rcp {
             let Some(org_id) = ctx.spec.org.aws_org_id.as_deref() else {
@@ -279,6 +285,68 @@ fn lower_block_public_storage(
         }
     }
     Ok(out)
+}
+
+/// S3 explicit-grant headers (`x-amz-grant-*`) and the `Sid` suffix of the statement that
+/// denies public grantees through each one.
+const S3_GRANT_HEADERS: [(&str, &str); 5] = [
+    ("s3:x-amz-grant-full-control", "FullControl"),
+    ("s3:x-amz-grant-read", "Read"),
+    ("s3:x-amz-grant-read-acp", "ReadAcp"),
+    ("s3:x-amz-grant-write", "Write"),
+    ("s3:x-amz-grant-write-acp", "WriteAcp"),
+];
+
+/// S3 APIs that accept `x-amz-grant-*` headers on existing buckets / objects.
+const S3_GRANT_ACTIONS: [&str; 3] = ["s3:PutBucketAcl", "s3:PutObject", "s3:PutObjectAcl"];
+
+/// Public S3 ACL grantee groups (`uri="http://acs.amazonaws.com/groups/global/AllUsers"`, …).
+const S3_PUBLIC_GRANTEES: [&str; 2] = ["*AllUsers*", "*AuthenticatedUsers*"];
+
+/// One `Deny` per `x-amz-grant-*` header naming a public grantee group.
+///
+/// Keys inside one `Condition` block are ANDed, so a single statement listing every header would
+/// only match requests that send *all* of them; a request carrying just `x-amz-grant-read`
+/// would slip through. One statement per header keeps each header independently denied.
+fn s3_public_grant_statements(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+) -> Result<Vec<RawStatement>, Box<Diagnostic>> {
+    for action in S3_GRANT_ACTIONS {
+        if let Err(msg) = ctx.schemas.validate_aws_action(action, false) {
+            return err(schema_drift(policy, msg));
+        }
+    }
+    let mut out = Vec::with_capacity(S3_GRANT_HEADERS.len());
+    for (key, suffix) in S3_GRANT_HEADERS {
+        if let Err(msg) = ctx.schemas.validate_aws_condition_key(key, false) {
+            return err(schema_drift(policy, msg));
+        }
+        out.push(raw(
+            &format!("DenyS3PublicGrant{suffix}"),
+            deny(
+                str_array(S3_GRANT_ACTIONS),
+                false,
+                condition(vec![(
+                    "StringLike",
+                    key.to_owned(),
+                    str_array(S3_PUBLIC_GRANTEES),
+                )]),
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+fn schema_drift(policy: &PolicyDefinition, msg: String) -> Diagnostic {
+    diag(
+        DiagnosticCode::E_SCHEMA_DRIFT,
+        DiagnosticSeverity::Error,
+        policy,
+        None,
+        format!("policy `{}`: {msg}", policy.id),
+        "Refresh the SchemaPack (`make schemas-live`) so the AWS IAM catalog lists the action / condition key.",
+    )
 }
 
 /// Portable `resourceTypes` -> AWS creation API actions that accept `aws:RequestTag`.
@@ -1335,6 +1403,168 @@ fn waiver_plan(
     Ok(plan)
 }
 
+/// `(policy_id, waiver_id)` -> reasons the waiver is not (fully) enforced on AWS.
+type WaiverGaps = BTreeMap<(String, String), BTreeSet<String>>;
+
+/// Record active waivers that AWS lowering cannot honour for one `(policy, scope)` item.
+///
+/// Scope-and-principal waivers are rejected by `waiver_plan`, so they are not reported here.
+fn record_waiver_gaps(
+    ctx: &LoweringContext<'_>,
+    policy: &PolicyDefinition,
+    item_scope: &str,
+    waivers: &[Waiver],
+    statements: &PolicyStatements,
+    gaps: &mut WaiverGaps,
+) {
+    let org = &ctx.spec.org;
+    let rcp_sids: Vec<&str> = statements.rcp.iter().map(|s| s.sid.as_str()).collect();
+    for waiver in waivers {
+        let reason = match (&waiver.scope, &waiver.principal) {
+            (None, Some(_)) => {
+                if rcp_sids.is_empty() {
+                    continue;
+                }
+                format!(
+                    "RCP statement(s) {} are not exempted (RCPs never receive SCP-style principal waivers)",
+                    rcp_sids.join(", ")
+                )
+            }
+            (Some(waived_scope), None) => {
+                let related = is_ancestor_or_self(org, item_scope, waived_scope)
+                    || is_ancestor_or_self(org, waived_scope, item_scope);
+                if !related {
+                    continue;
+                }
+                match org.scopes.get(waived_scope) {
+                    Some(node) if node.targets.aws.is_empty() => format!(
+                        "scope `{waived_scope}` binds no AWS targets, so there is nothing to exempt on AWS"
+                    ),
+                    Some(_) if !rcp_sids.is_empty() => format!(
+                        "RCP statement(s) {} are not exempted (RCPs never receive SCP-style scope waivers)",
+                        rcp_sids.join(", ")
+                    ),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        gaps.entry((policy.id.clone(), waiver.id.clone()))
+            .or_default()
+            .insert(reason);
+    }
+}
+
+fn waiver_gap_diagnostics(ctx: &LoweringContext<'_>, gaps: &WaiverGaps) -> Vec<Diagnostic> {
+    let mut out = Vec::with_capacity(gaps.len());
+    for ((policy_id, waiver_id), reasons) in gaps {
+        let Some(policy) = ctx.spec.policies.iter().find(|p| &p.id == policy_id) else {
+            continue;
+        };
+        let scope = policy
+            .waivers
+            .iter()
+            .find(|w| &w.id == waiver_id)
+            .and_then(|w| w.scope.as_deref());
+        let reasons: Vec<&str> = reasons.iter().map(String::as_str).collect();
+        out.push(diag(
+            DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE,
+            DiagnosticSeverity::Warning,
+            policy,
+            scope,
+            format!(
+                "waiver `{waiver_id}` on policy `{policy_id}` is not fully enforceable on AWS and stays fail-closed there: {}",
+                reasons.join("; ")
+            ),
+            "Narrow the waiver to a scope with AWS targets, rely on the SCP exemption only, or exclude the waived resources with an `aws_rcp` escape hatch.",
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Break-glass role protection
+// ---------------------------------------------------------------------------
+
+/// IAM role mutations denied on break-glass roles to non-break-glass principals.
+const PROTECT_ROLE_ACTIONS: [&str; 9] = [
+    "iam:AttachRolePolicy",
+    "iam:CreateRole",
+    "iam:DeleteRole",
+    "iam:DeleteRolePermissionsBoundary",
+    "iam:DeleteRolePolicy",
+    "iam:DetachRolePolicy",
+    "iam:PutRolePermissionsBoundary",
+    "iam:PutRolePolicy",
+    "iam:UpdateAssumeRolePolicy",
+];
+
+const PROTECT_ROLE_SID: &str = "ProtectBreakGlassRoles";
+
+/// Synthetic source ID for org-level statements that no single policy owns.
+const ORG_BREAK_GLASS_SOURCE: &str = "org.breakGlass";
+
+/// `ProtectBreakGlassRoles` (opt-in via `breakGlass.protectAwsRoleCreation`): only break-glass
+/// principals may create or mutate roles matching the break-glass ARNs, so nobody can mint a
+/// `role/OrgBreakGlass*` lookalike that would inherit every SCP exclusion.
+fn protect_break_glass_statement(
+    ctx: &LoweringContext<'_>,
+    break_glass: &BTreeSet<String>,
+) -> Result<Option<PackStatement>, Box<Diagnostic>> {
+    if !ctx.spec.org.break_glass.protect_aws_role_creation || break_glass.is_empty() {
+        return Ok(None);
+    }
+    for action in PROTECT_ROLE_ACTIONS {
+        if let Err(msg) = ctx.schemas.validate_aws_action(action, false) {
+            return Err(Box::new(Diagnostic {
+                code: DiagnosticCode::E_SCHEMA_DRIFT,
+                severity: DiagnosticSeverity::Error,
+                policy_id: None,
+                cloud: Some(Cloud::Aws),
+                scope: None,
+                source_span: None,
+                message: format!("`breakGlass.protectAwsRoleCreation`: {msg}"),
+                remediation: Some(
+                    "Refresh the SchemaPack (`make schemas-live`) so the IAM catalog lists every role-mutation action."
+                        .to_owned(),
+                ),
+            }));
+        }
+    }
+    let body = deny_on_resources(
+        str_array(PROTECT_ROLE_ACTIONS),
+        false,
+        str_array(break_glass.iter().cloned()),
+        condition(vec![(
+            "ArnNotLike",
+            KEY_PRINCIPAL_ARN.to_owned(),
+            str_array(break_glass.iter().cloned()),
+        )]),
+    );
+    Ok(Some(PackStatement {
+        sid: PROTECT_ROLE_SID.to_owned(),
+        body,
+        source_policy_ids: BTreeSet::from([ORG_BREAK_GLASS_SOURCE.to_owned()]),
+    }))
+}
+
+/// AWS targets of the top-most compiled scopes (SCPs inherit down the OU tree).
+fn top_most_targets(org: &OrgGraph, scopes: &BTreeSet<&str>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for &scope in scopes {
+        let shadowed = scopes
+            .iter()
+            .any(|&other| other != scope && is_ancestor_or_self(org, other, scope));
+        if shadowed {
+            continue;
+        }
+        if let Some(node) = org.scopes.get(scope) {
+            out.extend(node.targets.aws.iter().map(|t| t.id.clone()));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Break-glass + waiver injection
 // ---------------------------------------------------------------------------
@@ -1546,10 +1776,19 @@ fn attribution_for(
     attribution
 }
 
-/// Lower approved AWS items into packed SCPs/RCPs + updated lockfile slots.
+/// Lower approved AWS items into packed SCPs/RCPs + updated lockfile slots (sticky FFD packing).
 pub fn lower_aws(
     ctx: &LoweringContext<'_>,
     items: &[&LoweringItem],
+) -> (CloudLoweringResult<AwsBundle>, Lockfile) {
+    lower_aws_with(ctx, items, false)
+}
+
+/// [`lower_aws`] with `balance` selecting balanced SCP/RCP packing (`--balance`).
+pub fn lower_aws_with(
+    ctx: &LoweringContext<'_>,
+    items: &[&LoweringItem],
+    balance: bool,
 ) -> (CloudLoweringResult<AwsBundle>, Lockfile) {
     let mut result = CloudLoweringResult::<AwsBundle>::default();
     if items.is_empty() {
@@ -1562,6 +1801,8 @@ pub fn lower_aws(
     let mut lowered: BTreeMap<&str, Option<PolicyStatements>> = BTreeMap::new();
     let mut scp_targets: BTreeMap<String, Vec<PackStatement>> = BTreeMap::new();
     let mut rcp_targets: BTreeMap<String, Vec<PackStatement>> = BTreeMap::new();
+    let mut waiver_gaps = WaiverGaps::new();
+    let mut compiled_scopes: BTreeSet<&str> = BTreeSet::new();
 
     for item in items {
         assert!(
@@ -1596,6 +1837,14 @@ pub fn lower_aws(
             .get(&policy.id)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        record_waiver_gaps(
+            ctx,
+            policy,
+            &item.scope,
+            waivers,
+            &statements,
+            &mut waiver_gaps,
+        );
         let plan = match waiver_plan(ctx, policy, &item.scope, waivers) {
             Ok(plan) => plan,
             Err(d) => {
@@ -1622,6 +1871,9 @@ pub fn lower_aws(
         let scp_pack = to_pack(&guarded, &policy.id);
         let rcp_pack = to_pack(&statements.rcp, &policy.id);
         if let Some(node) = org.scopes.get(&item.scope) {
+            if !node.targets.aws.is_empty() {
+                compiled_scopes.insert(item.scope.as_str());
+            }
             for target in &node.targets.aws {
                 scp_targets
                     .entry(target.id.clone())
@@ -1635,6 +1887,20 @@ pub fn lower_aws(
                 }
             }
         }
+    }
+
+    result
+        .diagnostics
+        .extend(waiver_gap_diagnostics(ctx, &waiver_gaps));
+
+    match protect_break_glass_statement(ctx, &break_glass) {
+        Ok(Some(protect)) => {
+            for target in top_most_targets(org, &compiled_scopes) {
+                scp_targets.entry(target).or_default().push(protect.clone());
+            }
+        }
+        Ok(None) => {}
+        Err(d) => result.diagnostics.push(*d),
     }
 
     if result.diagnostics.iter().any(Diagnostic::is_error) {
@@ -1656,6 +1922,7 @@ pub fn lower_aws(
         targets: &scp_targets,
         locks: &ctx.lockfile.aws_scp_slots,
         repack: ctx.repack,
+        balance,
         max_bytes: quotas.scp_max_bytes,
         max_slots: ctx.max_scps_per_target,
     });
@@ -1664,6 +1931,7 @@ pub fn lower_aws(
         targets: &rcp_targets,
         locks: &ctx.lockfile.aws_rcp_slots,
         repack: ctx.repack,
+        balance,
         max_bytes: quotas.rcp_max_bytes,
         max_slots: ctx.max_scps_per_target,
     });

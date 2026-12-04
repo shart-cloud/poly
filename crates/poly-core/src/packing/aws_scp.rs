@@ -9,6 +9,11 @@
 //! 3. **Sticky bin-packing** — statements stay in their `Lockfile` slot while they fit;
 //!    new statements fill existing headroom first-fit-decreasing, then new slots.
 //!
+//! **Balanced packing** (`--balance`) keeps a sticky placement only while every slot stays at or
+//! below [`BALANCE_TARGET_PCT`]; otherwise it re-places statements longest-first onto the
+//! least-loaded slot, growing the slot count (up to `max_slots`) until every slot is under the
+//! target. The default (unbalanced) path is unchanged first-fit-decreasing.
+//!
 //! Budget overflow is an operating error (`E_AWS_SCP_BUDGET_EXCEEDED`), never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +55,8 @@ pub struct PackRequest<'a> {
     pub locks: &'a BTreeMap<String, Vec<AwsScpSlotLock>>,
     /// Ignore `locks` and rebalance from scratch (`--repack`).
     pub repack: bool,
+    /// Spread statements evenly across slots (`--balance`) instead of filling slot 0 first.
+    pub balance: bool,
     pub max_bytes: usize,
     pub max_slots: usize,
 }
@@ -465,6 +472,80 @@ fn place(plan: &TargetPlan<'_>, locks: Option<&[AwsScpSlotLock]>) -> Vec<Slot> {
     slots
 }
 
+/// Balanced packing aims to keep every slot at or below this share of `max_bytes`.
+pub const BALANCE_TARGET_PCT: usize = 80;
+
+fn within_balance_target(slots: &[Slot], max_bytes: usize) -> bool {
+    slots
+        .iter()
+        .all(|s| s.bytes * 100 <= max_bytes * BALANCE_TARGET_PCT)
+}
+
+/// Longest-processing-time-first onto exactly `k` slots: statements in descending size (ties by
+/// `Sid`) each go to the least-loaded slot that still fits. `None` when a statement fits nowhere.
+fn place_lpt(plan: &TargetPlan<'_>, k: usize) -> Option<Vec<Slot>> {
+    assert!(k >= 1, "balanced packing uses at least one slot");
+    let count = plan.statements.len();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| {
+        plan.sizes[b]
+            .cmp(&plan.sizes[a])
+            .then_with(|| plan.statements[a].sid.cmp(&plan.statements[b].sid))
+    });
+    let mut slots: Vec<Slot> = (0..k).map(Slot::new).collect();
+    for i in order {
+        let size = plan.sizes[i];
+        let slot = slots
+            .iter_mut()
+            .filter(|s| s.fits(size, plan.max_bytes))
+            .min_by_key(|s| (s.bytes, s.index))?;
+        slot.push(i, size);
+    }
+    slots.retain(|s| !s.members.is_empty());
+    for (index, slot) in slots.iter_mut().enumerate() {
+        slot.index = index;
+        slot.members.sort_unstable();
+    }
+    assert!(
+        slots.iter().map(|s| s.members.len()).sum::<usize>() == count,
+        "balanced slot membership partitions the target's statements"
+    );
+    Some(slots)
+}
+
+/// Balanced placement: the smallest slot count whose LPT packing keeps every slot within
+/// [`BALANCE_TARGET_PCT`], else the best feasible packing at `max_slots`.
+/// `None` when even first-fit-decreasing needs more than `max_slots` slots.
+fn place_balanced(plan: &TargetPlan<'_>) -> Option<Vec<Slot>> {
+    let k_min = place(plan, None).len();
+    let k_max = plan.max_slots.min(plan.statements.len());
+    if k_min > plan.max_slots {
+        return None;
+    }
+    let mut best: Option<Vec<Slot>> = None;
+    for k in k_min..=k_max.max(k_min) {
+        let Some(slots) = place_lpt(plan, k) else {
+            continue;
+        };
+        if within_balance_target(&slots, plan.max_bytes) {
+            return Some(slots);
+        }
+        best = Some(slots);
+    }
+    best.or_else(|| Some(place(plan, None)))
+}
+
+/// Balanced packing honouring locks while the sticky placement already meets the target.
+fn place_for_balance(plan: &TargetPlan<'_>, locks: Option<&[AwsScpSlotLock]>) -> Vec<Slot> {
+    if locks.is_some() {
+        let sticky = place(plan, locks);
+        if sticky.len() <= plan.max_slots && within_balance_target(&sticky, plan.max_bytes) {
+            return sticky;
+        }
+    }
+    place_balanced(plan).unwrap_or_else(|| place(plan, locks))
+}
+
 fn budget_diagnostic(plan: &TargetPlan<'_>, reason: &str, remediation: String) -> Diagnostic {
     let kind = kind_label(plan.policy_type);
     let mut breakdown = String::new();
@@ -512,6 +593,7 @@ fn budget_diagnostic(plan: &TargetPlan<'_>, reason: &str, remediation: String) -
 fn pack_target(
     plan: &TargetPlan<'_>,
     locks: Option<&[AwsScpSlotLock]>,
+    balance: bool,
 ) -> Result<Vec<Slot>, Box<Diagnostic>> {
     let oversized: Vec<&str> = plan
         .statements
@@ -533,7 +615,11 @@ fn pack_target(
         )));
     }
 
-    let slots = place(plan, locks);
+    let slots = if balance {
+        place_for_balance(plan, locks)
+    } else {
+        place(plan, locks)
+    };
     if slots.len() > plan.max_slots {
         let repack_hint = if locks.is_some() {
             let fresh = place(plan, None).len();
@@ -603,10 +689,7 @@ fn render_doc(plan: &TargetPlan<'_>, json: &[String], slot: &Slot) -> PackedDoc 
     let doc = AwsPolicyDoc {
         logical_id: logical_id.clone(),
         name,
-        description: format!(
-            "Poly managed {label} slot {index} for {}",
-            plan.target_id
-        ),
+        description: format!("Poly managed {label} slot {index} for {}", plan.target_id),
         policy_type: plan.policy_type,
         byte_len: document_json.len(),
         document_json,
@@ -670,7 +753,7 @@ pub fn pack_aws_policies(req: &PackRequest<'_>) -> PackOutput {
             req.locks.get(target_id).map(Vec::as_slice)
         };
 
-        match pack_target(&plan, locks) {
+        match pack_target(&plan, locks, req.balance) {
             Ok(slots) => {
                 assert!(
                     slots.len() <= req.max_slots,

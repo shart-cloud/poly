@@ -1410,7 +1410,11 @@ fn child_service_deny_list_keeps_ancestor_denials() {
             "root",
             json!({ "kind": "restrict_services", "deniedServices": ["compute.googleapis.com"] })
         ),
-        restrict_services("prod-deny-sql", "deniedServices", &["sqladmin.googleapis.com"])
+        restrict_services(
+            "prod-deny-sql",
+            "deniedServices",
+            &["sqladmin.googleapis.com"]
+        )
     ])));
     let bundle = assert_clean(&out, "nested deny lists");
     let org_rule = assert_single_rule(org_policy(&bundle, ORG, SERVICE_USAGE));
@@ -1488,7 +1492,11 @@ fn ancestor_deny_all_forces_child_deny_all_and_rejects_child_allowlists() {
 
     let out = compile_spec(&gcp_only_spec(json!([
         intent_policy("org-block-vm-ip", "root", block),
-        vm_ip_hatch("prod-allow-bastion", &["projects/p/zones/z/instances/bastion"], &[])
+        vm_ip_hatch(
+            "prod-allow-bastion",
+            &["projects/p/zones/z/instances/bastion"],
+            &[]
+        )
     ])));
     assert!(out.bundle.is_none());
     let found = conflicts(&out);
@@ -1510,20 +1518,40 @@ fn mixed_allow_and_deny_services_normalize_to_allowlist_or_conflict() {
     let rule = assert_single_rule(org_policy(&bundle, PROD_FOLDER, SERVICE_USAGE));
     assert!(rule.denied_values.is_empty());
     assert!(
-        !rule.allowed_values.iter().any(|v| v == "cloudkms.googleapis.com"),
+        !rule
+            .allowed_values
+            .iter()
+            .any(|v| v == "cloudkms.googleapis.com"),
         "{rule:?}"
     );
-    assert!(rule.allowed_values.iter().any(|v| v == "compute.googleapis.com"));
+    assert!(
+        rule.allowed_values
+            .iter()
+            .any(|v| v == "compute.googleapis.com")
+    );
 
     // Deny list subtracting the whole allowlist is contradictory.
     let out = compile_spec(&gcp_only_spec(json!([
-        restrict_services("allow-compute", "allowedServices", &["compute.googleapis.com"]),
-        restrict_services("deny-compute", "deniedServices", &["compute.googleapis.com"])
+        restrict_services(
+            "allow-compute",
+            "allowedServices",
+            &["compute.googleapis.com"]
+        ),
+        restrict_services(
+            "deny-compute",
+            "deniedServices",
+            &["compute.googleapis.com"]
+        )
     ])));
     assert!(out.bundle.is_none());
     let found = conflicts(&out);
     assert_eq!(found.len(), 1, "{found:#?}");
-    for needle in ["allow-compute", "deny-compute", SERVICE_USAGE, "compute.googleapis.com"] {
+    for needle in [
+        "allow-compute",
+        "deny-compute",
+        SERVICE_USAGE,
+        "compute.googleapis.com",
+    ] {
         assert!(found[0].message.contains(needle), "{}", found[0].message);
     }
 
@@ -1531,7 +1559,10 @@ fn mixed_allow_and_deny_services_normalize_to_allowlist_or_conflict() {
     let bundle = assert_clean(
         &compile_spec(&gcp_only_spec(json!([vm_ip_hatch(
             "vm-mixed",
-            &["projects/p/zones/z/instances/a", "projects/p/zones/z/instances/b"],
+            &[
+                "projects/p/zones/z/instances/a",
+                "projects/p/zones/z/instances/b"
+            ],
             &["projects/p/zones/z/instances/b"]
         )]))),
         "single mixed hatch",
@@ -1554,9 +1585,11 @@ fn schema_gate_rejects_rules_with_both_allowed_and_denied_values() {
     bundle.gcp.org_policies[0].rules[0].denied_values = vec!["iam.googleapis.com".to_owned()];
     let diags = poly_core::validate_bundle_against_schemas(&bundle, &schema_pack());
     assert!(
-        diags.iter().any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT
-            && d.message.contains("allowedValues")
-            && d.message.contains("deniedValues")),
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT
+                && d.message.contains("allowedValues")
+                && d.message.contains("deniedValues")),
         "{diags:#?}"
     );
 }
@@ -1581,5 +1614,97 @@ fn protect_audit_log_sink_cel_matches_parent_qualified_sink_names() {
             .contains("resource.name.contains('/sinks/org-audit-')"),
         "{}",
         cc.condition_cel
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Waiver honesty (v0.4-03): `W_WAIVER_NOT_ENFORCEABLE`
+// ---------------------------------------------------------------------------
+
+fn waiver_warnings(out: &CompileOutput) -> Vec<&poly_ir::Diagnostic> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE)
+        .collect()
+}
+
+#[test]
+fn gcp_principal_only_waiver_warns_once_and_stays_fail_closed() {
+    let principal = "user:alice@example.com";
+    let spec = gcp_only_spec(json!([{
+        "id": "ubla", "scopes": ["root", "prod"], "clouds": ["gcp"],
+        "escapeHatches": { "gcp": {
+            "kind": "gcp_org_policy",
+            "constraint": "constraints/storage.uniformBucketLevelAccess",
+            "enforce": true
+        } },
+        "waivers": [{
+            "id": "wv-alice", "principal": principal, "owner": "sec@example.com",
+            "reason": "migration", "expiresAt": "2027-01-01T00:00:00Z"
+        }]
+    }]));
+    let out = compile_spec(&spec);
+    let bundle = assert_clean(&out, "principal waiver");
+    let warnings = waiver_warnings(&out);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warning per (policy, waiver): {warnings:#?}"
+    );
+    let w = warnings[0];
+    assert_eq!(w.severity, poly_ir::DiagnosticSeverity::Warning);
+    assert_eq!(w.cloud, Some(Cloud::Gcp));
+    assert_eq!(w.policy_id.as_deref(), Some("ubla"));
+    assert!(
+        w.message.contains("wv-alice") && w.message.contains(principal),
+        "{}",
+        w.message
+    );
+    assert!(w.remediation.is_some());
+    // Fail-closed: no conditional `enforce: false` override is emitted for the principal.
+    assert!(
+        bundle
+            .gcp
+            .org_policies
+            .iter()
+            .flat_map(|p| &p.rules)
+            .all(|r| r.enforce == Some(true) && r.condition_cel.is_none()),
+        "{:#?}",
+        bundle.gcp.org_policies
+    );
+}
+
+#[test]
+fn gcp_scope_waiver_on_list_constraint_warns_but_boolean_scope_waiver_does_not() {
+    // `gcp.resourceLocations` is a list constraint: no time-bound exemption is expressible.
+    let out = compile_spec(&golden_spec("01-restrict-regions", "spec.json"));
+    assert_clean(&out, "01");
+    let warnings: Vec<_> = waiver_warnings(&out)
+        .into_iter()
+        .filter(|d| d.cloud == Some(Cloud::Gcp))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].message.contains("wv-sandbox-regions")
+            && warnings[0]
+                .message
+                .contains("constraints/gcp.resourceLocations"),
+        "{}",
+        warnings[0].message
+    );
+    assert_eq!(warnings[0].scope.as_deref(), Some("sandbox"));
+
+    // Boolean / custom constraints honour scope waivers natively: no warning.
+    let out = compile_spec(&golden_spec(
+        "05-org-edge-cases",
+        "spec-break-glass-and-waivers.json",
+    ));
+    assert_clean(&out, "05");
+    assert!(
+        !waiver_warnings(&out)
+            .iter()
+            .any(|d| d.cloud == Some(Cloud::Gcp)),
+        "{:#?}",
+        out.diagnostics
     );
 }

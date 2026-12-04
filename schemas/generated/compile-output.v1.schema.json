@@ -204,6 +204,9 @@
         "scopeId": {
           "type": "string"
         },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "sourcePolicyIds": {
           "type": "array",
           "items": {
@@ -286,6 +289,9 @@
           "additionalProperties": true
         },
         "policyRule": true,
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "sourcePolicyId": {
           "type": "string"
         }
@@ -342,6 +348,9 @@
         "scopeId": {
           "type": "string"
         },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "waiverId": {
           "type": "string"
         }
@@ -381,6 +390,9 @@
         },
         "name": {
           "type": "string"
+        },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
         },
         "sourcePolicyIds": {
           "type": "array",
@@ -477,6 +489,14 @@
           },
           "additionalProperties": false
         }
+      ]
+    },
+    "AzureTargetKind": {
+      "description": "Azure Resource Manager scope level.",
+      "type": "string",
+      "enum": [
+        "management_group",
+        "subscription"
       ]
     },
     "BundleSchemaLock": {
@@ -714,6 +734,13 @@
           "type": "string",
           "enum": [
             "W_SCP_BUDGET_HIGH"
+          ]
+        },
+        {
+          "description": "A waiver cannot be enforced on this cloud or artifact type and remains fail-closed.",
+          "type": "string",
+          "enum": [
+            "W_WAIVER_NOT_ENFORCEABLE"
           ]
         }
       ]

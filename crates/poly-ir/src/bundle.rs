@@ -13,6 +13,11 @@ use crate::common::GcpActionType;
 use crate::coverage::CoverageReport;
 use crate::diagnostic::Diagnostic;
 use crate::lockfile::Lockfile;
+use crate::spec::AzureTargetKind;
+
+fn is_management_group(kind: &AzureTargetKind) -> bool {
+    *kind == AzureTargetKind::ManagementGroup
+}
 
 /// Schema version for `PolicyBundle`.
 pub const POLICY_BUNDLE_VERSION: &str = "policy-bundle.v1";
@@ -127,6 +132,8 @@ pub struct AzureCustomDefinition {
     pub description: String,
     pub mode: String,
     pub management_group_id: String,
+    #[serde(default, skip_serializing_if = "is_management_group")]
+    pub scope_kind: AzureTargetKind,
     pub policy_rule: Value,
     #[serde(default)]
     pub parameters: BTreeMap<String, Value>,
@@ -164,6 +171,8 @@ pub struct AzureInitiative {
     pub display_name: String,
     pub description: String,
     pub management_group_id: String,
+    #[serde(default, skip_serializing_if = "is_management_group")]
+    pub scope_kind: AzureTargetKind,
     pub members: Vec<AzureInitiativeMember>,
     pub source_policy_ids: Vec<String>,
 }
@@ -184,6 +193,8 @@ pub struct AzureAssignment {
     pub name: String,
     pub display_name: String,
     pub scope_id: String,
+    #[serde(default, skip_serializing_if = "is_management_group")]
+    pub scope_kind: AzureTargetKind,
     pub policy_ref: AzurePolicyRef,
     pub enforcement_mode: AzureEnforcementMode,
     #[serde(default)]
@@ -198,6 +209,8 @@ pub struct AzureExemption {
     pub logical_id: String,
     pub name: String,
     pub scope_id: String,
+    #[serde(default, skip_serializing_if = "is_management_group")]
+    pub scope_kind: AzureTargetKind,
     pub assignment_logical_id: String,
     pub category: String,
     pub expires_on: String,

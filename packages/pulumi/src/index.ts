@@ -13,7 +13,13 @@ import type { PolicyBundle } from "./generated/policy-bundle.ts";
 import { loadPolicyBundle } from "./load.ts";
 
 export { AwsGuardrails } from "./aws.ts";
-export { AzureGuardrails, toAzureScope, toManagementGroupName } from "./azure.ts";
+export {
+  AzureGuardrails,
+  toAzureScope,
+  toManagementGroupName,
+  toScopeKind,
+  toSubscriptionId,
+} from "./azure.ts";
 export { GcpGuardrails, toConstraintShortName, toOrgPolicyName, toPolicySpecRule } from "./gcp.ts";
 export { loadPolicyBundle, POLICY_BUNDLE_VERSION, PolicyBundleError } from "./load.ts";
 export type * from "./generated/policy-bundle.ts";

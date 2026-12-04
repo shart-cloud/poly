@@ -33,6 +33,14 @@ import {
   type RecordedOperation,
   type RecordingGovernanceOptions,
 } from "./index.ts";
+import {
+  azureAssignmentScope,
+  azureCustomDefinitionId,
+  azureDefinitionScope,
+  azureInitiativeId,
+  azureScopeKind,
+  azureScopePath,
+} from "./azure.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures and an independent oracle derived straight from the bundle JSON
@@ -471,4 +479,145 @@ describe("AlchemyPolyGuardrails × Golden 5 (real Alchemy plan/apply, mock drive
 it("exports the canonical bundle version", () => {
   expect(POLICY_BUNDLE_VERSION).toBe("policy-bundle.v1");
   for (const name of GOLDENS) expect(loadGolden(name).schemaVersion).toBe(POLICY_BUNDLE_VERSION);
+});
+
+// ---------------------------------------------------------------------------
+// v0.4-02: subscription-scoped Azure artifacts
+// ---------------------------------------------------------------------------
+
+describe("Azure subscription scopes (scopeKind: subscription)", () => {
+  const SUB_A = "00000000-1111-2222-3333-444444444444";
+  const SUB_B = "00000000-1111-2222-3333-555555555555";
+  const MG_PATH = "/providers/Microsoft.Management/managementGroups/";
+  const AUTHZ = "/providers/Microsoft.Authorization";
+
+  /** Golden 04 (MG custom definition + MG assignment) plus subscription-scoped artifacts. */
+  const subscriptionBundle = (): PolicyBundle => {
+    const b = structuredClone(loadGolden("04-require-cmk-encryption"));
+    const mgAssign = b.azure.assignments![0]!.logicalId;
+    b.azure.customDefinitions = [
+      ...(b.azure.customDefinitions ?? []),
+      {
+        logicalId: "az_def_tags_owner_sub_a",
+        name: "ps-tags-owner-sub-a",
+        displayName: "Require tag `owner` (Deny)",
+        description: "subscription-homed custom definition",
+        mode: "Indexed",
+        managementGroupId: SUB_A,
+        scopeKind: "subscription",
+        policyRule: { if: { field: "tags['owner']", exists: false }, then: { effect: "Deny" } },
+        parameters: {},
+        sourcePolicyId: "tags",
+      },
+    ];
+    b.azure.initiatives = [
+      {
+        logicalId: "az_init_sub_a_default",
+        name: "ps-init-sub-a-default",
+        displayName: `Poly Preventive Guardrails (subscription ${SUB_A})`,
+        description: "subscription Initiative",
+        managementGroupId: SUB_A,
+        scopeKind: "subscription",
+        members: [
+          {
+            referenceId: "tags_owner",
+            policyRef: { kind: "custom", logicalId: "az_def_tags_owner_sub_a" },
+            parameterValues: {},
+          },
+        ],
+        sourcePolicyIds: ["tags"],
+      },
+    ];
+    b.azure.assignments = [
+      ...(b.azure.assignments ?? []),
+      {
+        logicalId: "az_assign_sub_a_init_default",
+        name: "ps-init-sub-a",
+        displayName: `Poly Preventive Guardrails (subscription ${SUB_A})`,
+        scopeId: SUB_A,
+        scopeKind: "subscription",
+        policyRef: { kind: "initiative", logicalId: "az_init_sub_a_default" },
+        enforcementMode: "Default",
+        parameterValues: {},
+        sourcePolicyIds: ["tags"],
+      },
+    ];
+    b.azure.exemptions = [
+      {
+        logicalId: "az_exempt_sub_member",
+        name: "ps-exempt-sub-member",
+        scopeId: SUB_A,
+        scopeKind: "subscription",
+        assignmentLogicalId: "az_assign_sub_a_init_default",
+        category: "Waiver",
+        expiresOn: "2027-06-01T00:00:00Z",
+        description: "member waiver",
+        waiverId: "wv-member",
+        policyDefinitionReferenceIds: ["tags_owner"],
+      },
+      {
+        logicalId: "az_exempt_sub_under_mg",
+        name: "ps-exempt-sub-under-mg",
+        scopeId: SUB_B,
+        scopeKind: "subscription",
+        assignmentLogicalId: mgAssign,
+        category: "Waiver",
+        expiresOn: "2027-06-01T00:00:00Z",
+        description: "subscription waiver under a Management Group assignment",
+        waiverId: "wv-sub",
+      },
+    ];
+    return b;
+  };
+
+  it("provisions subscription artifacts in dependency order with scopeKind preserved verbatim", async () => {
+    const bundle = subscriptionBundle();
+    const { exit, operations } = await provisionDirect(bundle);
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expectTopological(operations);
+    const byId = new Map(operations.map((op) => [op.logicalId, op]));
+    expect(byId.get("az_def_tags_owner_sub_a")?.payload).toMatchObject({ scopeKind: "subscription" });
+    expect(byId.get("az_init_sub_a_default")?.dependsOn).toEqual(["az_def_tags_owner_sub_a"]);
+    expect(byId.get("az_assign_sub_a_init_default")?.dependsOn).toEqual(["az_init_sub_a_default"]);
+    expect(byId.get("az_exempt_sub_member")?.payload).toMatchObject({
+      scopeKind: "subscription",
+      policyDefinitionReferenceIds: ["tags_owner"],
+    });
+    // Management Group payloads stay byte-identical (no scopeKind key).
+    expect(byId.get("az_def_require_cmk_encryption")?.payload).not.toHaveProperty("scopeKind");
+  });
+
+  it("resolves ARM scopes for drivers from scopeKind", () => {
+    const b = subscriptionBundle();
+    const [mgDef, subDef] = b.azure.customDefinitions!;
+    expect(azureDefinitionScope(mgDef!)).toBe(`${MG_PATH}mg-root`);
+    expect(azureDefinitionScope(subDef!)).toBe(`/subscriptions/${SUB_A}`);
+    expect(azureCustomDefinitionId(subDef!)).toBe(
+      `/subscriptions/${SUB_A}${AUTHZ}/policyDefinitions/ps-tags-owner-sub-a`,
+    );
+    expect(azureInitiativeId(b.azure.initiatives![0]!)).toBe(
+      `/subscriptions/${SUB_A}${AUTHZ}/policySetDefinitions/ps-init-sub-a-default`,
+    );
+    const [mgAssign, subAssign] = b.azure.assignments!;
+    expect(azureAssignmentScope(mgAssign!)).toBe(`${MG_PATH}mg-prod`);
+    expect(azureAssignmentScope(subAssign!)).toBe(`/subscriptions/${SUB_A}`);
+    expect(azureAssignmentScope(b.azure.exemptions![1]!)).toBe(`/subscriptions/${SUB_B}`);
+    expect(azureScopePath(`/subscriptions/${SUB_A}`, "subscription")).toBe(`/subscriptions/${SUB_A}`);
+    expect(azureScopePath("mg-x")).toBe(`${MG_PATH}mg-x`);
+    // Every golden (Management Group only) keeps its v0.3 ARM scopes.
+    for (const name of GOLDENS) {
+      for (const a of loadGolden(name).azure.assignments ?? []) {
+        expect(azureAssignmentScope(a)).toBe(`${MG_PATH}${a.scopeId}`);
+      }
+    }
+  });
+
+  it("fails loudly on an unknown scopeKind instead of defaulting to a Management Group", () => {
+    expect(azureScopeKind(undefined, "x")).toBe("management_group");
+    expect(() => azureScopeKind("resource_group", "x")).toThrow("x has unsupported scopeKind 'resource_group'");
+    const assign = { ...subscriptionBundle().azure.assignments![1]!, scopeKind: "folder" as never };
+    expect(() => azureAssignmentScope(assign)).toThrow(
+      "Azure resource 'az_assign_sub_a_init_default' has unsupported scopeKind 'folder'",
+    );
+  });
 });

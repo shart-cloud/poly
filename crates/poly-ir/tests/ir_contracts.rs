@@ -76,6 +76,7 @@ fn sample_spec() -> PolicySpec {
                 aws_principal_arns: vec!["arn:aws:iam::*:role/OrgBreakGlass*".to_owned()],
                 azure_principal_ids: vec![],
                 gcp_principals: vec![],
+                protect_aws_role_creation: false,
             },
             scopes,
         },
@@ -156,7 +157,10 @@ fn sample_spec() -> PolicySpec {
                 on_partial: PartialPolicyBehavior::AllowWithWarning,
                 on_unsupported: UnsupportedPolicyBehavior::Error,
                 intent: Some(ControlIntent::RequireCmkEncryption {
-                    scopes: vec![EncryptionScope::ObjectStorage, EncryptionScope::BlockStorage],
+                    scopes: vec![
+                        EncryptionScope::ObjectStorage,
+                        EncryptionScope::BlockStorage,
+                    ],
                     kms_key_pattern: Some("arn:aws:kms:*:*:key/*".to_owned()),
                 }),
                 escape_hatches: BTreeMap::new(),
@@ -263,7 +267,10 @@ fn policy_spec_round_trips_deterministically() {
         Err(e) => panic!("failed to re-serialize spec: {e}"),
     };
     assert_eq!(spec, parsed);
-    assert_eq!(json_a, json_b, "PolicySpec JSON serialization must be byte-deterministic");
+    assert_eq!(
+        json_a, json_b,
+        "PolicySpec JSON serialization must be byte-deterministic"
+    );
 }
 
 #[test]
@@ -334,7 +341,9 @@ fn compile_output_bundle_lockfile_schema_pack_and_conformance_round_trip() {
             scope: "prod".to_owned(),
             fidelity: Fidelity::PreventivePartial,
             status: CoverageStatus::Enforced,
-            rationale: Some("SCP prevents disabling BPA; cannot remediate pre-existing buckets".to_owned()),
+            rationale: Some(
+                "SCP prevents disabling BPA; cannot remediate pre-existing buckets".to_owned(),
+            ),
             artifact_logical_ids: vec!["aws_scp_ou_ab12_prod0001_slot_0".to_owned()],
         }],
     };

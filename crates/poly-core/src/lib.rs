@@ -36,6 +36,9 @@ pub use time::UtcTimestamp;
 pub struct CompileOptions {
     /// When true, ignore existing AWS SCP slot pins in `Lockfile` and rebalance from scratch.
     pub repack: bool,
+    /// When true, distribute AWS SCP statements evenly across the minimum slot count instead of
+    /// filling slot 0 to the 5,120-byte ceiling first (reduces `W_SCP_BUDGET_HIGH` headroom pressure).
+    pub balance_aws_scps: bool,
     /// Override maximum AWS SCPs per target (defaults to `quotas.max_scps_per_target - default_reserved_scps`).
     pub max_scps_per_target: Option<usize>,
 }
@@ -121,7 +124,8 @@ pub fn compile(
     let azure_items = lowering::items_for_cloud(&honesty.items, Cloud::Azure);
     let gcp_items = lowering::items_for_cloud(&honesty.items, Cloud::Gcp);
 
-    let (aws_res, updated_lockfile) = lowering::aws::lower_aws(&ctx, &aws_items);
+    let (aws_res, updated_lockfile) =
+        lowering::aws::lower_aws_with(&ctx, &aws_items, opts.balance_aws_scps);
     let azure_res = lowering::azure::lower_azure(&ctx, &azure_items);
     let gcp_res = lowering::gcp::lower_gcp(&ctx, &gcp_items);
 

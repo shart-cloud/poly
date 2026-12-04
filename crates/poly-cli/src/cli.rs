@@ -41,6 +41,7 @@ Options:
   --sources <file>         Upstream sources for --live-schemas (default: schemas/sources.toml)
   --live-schemas           Fetch live upstream schemas instead of the cached snapshot
   --repack                 Ignore sticky AWS SCP slot pins and rebalance from scratch
+  --balance                Spread AWS SCP/RCP statements evenly across slots (<= 80% each when possible)
   --emit <bundle|tf|all>   Artifacts to write (default: all)
   --now <rfc3339>          Injected compiler clock (default: current UTC time)
   --format <text|json>     Diagnostic output format (default: text)
@@ -88,6 +89,7 @@ Options:
   --schemas <file>             Cached SchemaPack (default: schemas/snapshots/schema-pack.v1.json)
   --lock <file>                Existing lockfile to honour when compiling
   --repack                     Ignore sticky AWS SCP slot pins and rebalance from scratch
+  --balance                    Spread AWS SCP/RCP statements evenly across slots (<= 80% each when possible)
   --warn-expiring-days <n>     Warn on waivers expiring within <n> days (default: 30)
   --warn-budget-pct <0-100>    Warn on AWS SCPs/RCPs at or above this byte utilization (default: 85)
   --strict                     Exit 1 on warnings as well as errors
@@ -165,6 +167,7 @@ pub struct CompileArgs {
     pub sources: Option<PathBuf>,
     pub live_schemas: bool,
     pub repack: bool,
+    pub balance: bool,
     pub emit: EmitKind,
     pub now: Option<String>,
     pub format: OutputFormat,
@@ -205,6 +208,7 @@ pub struct CheckArgs {
     pub schemas: Option<PathBuf>,
     pub lock: Option<PathBuf>,
     pub repack: bool,
+    pub balance: bool,
     pub warn_expiring_days: u32,
     pub warn_budget_pct: u8,
     pub strict: bool,
@@ -399,7 +403,7 @@ fn parse_compile(args: &[String]) -> Result<Command, UsageError> {
             "--now",
             "--format",
         ],
-        &["--live-schemas", "--repack"],
+        &["--live-schemas", "--repack", "--balance"],
         COMPILE_USAGE,
     )?;
     if parsed.help {
@@ -425,6 +429,7 @@ fn parse_compile(args: &[String]) -> Result<Command, UsageError> {
         sources: parsed.value("--sources").map(PathBuf::from),
         live_schemas: parsed.switch("--live-schemas"),
         repack: parsed.switch("--repack"),
+        balance: parsed.switch("--balance"),
         emit,
         now: parsed.value("--now").map(str::to_owned),
         format,
@@ -561,7 +566,7 @@ fn parse_check(args: &[String]) -> Result<Command, UsageError> {
             "--warn-budget-pct",
             "--format",
         ],
-        &["--repack", "--strict"],
+        &["--repack", "--balance", "--strict"],
         CHECK_USAGE,
     )?;
     if parsed.help {
@@ -596,6 +601,7 @@ fn parse_check(args: &[String]) -> Result<Command, UsageError> {
         schemas: parsed.value("--schemas").map(PathBuf::from),
         lock: parsed.value("--lock").map(PathBuf::from),
         repack: parsed.switch("--repack"),
+        balance: parsed.switch("--balance"),
         warn_expiring_days,
         warn_budget_pct,
         strict: parsed.switch("--strict"),
@@ -669,6 +675,7 @@ mod tests {
             "l.json",
             "--live-schemas",
             "--repack",
+            "--balance",
             "--emit",
             "bundle",
             "--now",
@@ -682,7 +689,7 @@ mod tests {
         assert_eq!(c.input, PathBuf::from("p.ts"));
         assert_eq!(c.out, PathBuf::from("build"));
         assert_eq!(c.lock, Some(PathBuf::from("l.json")));
-        assert!(c.live_schemas && c.repack);
+        assert!(c.live_schemas && c.repack && c.balance);
         assert_eq!(c.emit, EmitKind::Bundle);
         assert_eq!(c.format, OutputFormat::Json);
     }
@@ -753,7 +760,7 @@ mod tests {
         assert_eq!(c.input, PathBuf::from("spec.json"));
         assert_eq!((c.now, c.schemas, c.lock), (None, None, None));
         assert_eq!((c.warn_expiring_days, c.warn_budget_pct), (30, 85));
-        assert!(!c.repack && !c.strict);
+        assert!(!c.repack && !c.balance && !c.strict);
         assert_eq!(c.format, OutputFormat::Text);
 
         let cmd = parse(&argv(&[
@@ -765,6 +772,7 @@ mod tests {
             "pack.json",
             "--lock=l.json",
             "--repack",
+            "--balance",
             "--warn-expiring-days",
             "7",
             "--warn-budget-pct=100",
@@ -779,7 +787,7 @@ mod tests {
         assert_eq!(c.schemas, Some(PathBuf::from("pack.json")));
         assert_eq!(c.lock, Some(PathBuf::from("l.json")));
         assert_eq!((c.warn_expiring_days, c.warn_budget_pct), (7, 100));
-        assert!(c.repack && c.strict);
+        assert!(c.repack && c.balance && c.strict);
         assert_eq!(c.format, OutputFormat::Json);
     }
 

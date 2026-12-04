@@ -81,6 +81,7 @@ fn base_org() -> OrgGraph {
             aws_principal_arns: vec!["arn:aws:iam::*:role/OrgBreakGlass*".to_owned()],
             azure_principal_ids: vec![],
             gcp_principals: vec![],
+            protect_aws_role_creation: false,
         },
         scopes,
     }
@@ -167,7 +168,12 @@ fn enforces_clock_driven_waiver_expiry() {
         &CompileOptions::default(),
     );
     assert!(before.bundle.is_some());
-    assert!(!before.diagnostics.iter().any(|d| d.code == DiagnosticCode::E_WAIVER_EXPIRED));
+    assert!(
+        !before
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_WAIVER_EXPIRED)
+    );
 
     // At or after expiry -> fails with E_WAIVER_EXPIRED
     let after = compile(
@@ -309,6 +315,7 @@ fn schema_gate_detects_drift_across_aws_azure_and_gcp() {
                 display_name: "Bad Alias".to_owned(),
                 description: "test".to_owned(),
                 mode: "Indexed".to_owned(),
+                scope_kind: AzureTargetKind::ManagementGroup,
                 management_group_id: "mg-prod".to_owned(),
                 policy_rule: json!({
                     "if": { "field": "Microsoft.Fake/widgets/isPublic", "equals": true },
@@ -322,6 +329,7 @@ fn schema_gate_detects_drift_across_aws_azure_and_gcp() {
                 logical_id: "az_assign_0".to_owned(),
                 name: "az-assign-0".to_owned(),
                 display_name: "Bad GUID".to_owned(),
+                scope_kind: AzureTargetKind::ManagementGroup,
                 scope_id: "mg-prod".to_owned(),
                 policy_ref: AzurePolicyRef::Builtin {
                     definition_id: "/providers/Microsoft.Authorization/policyDefinitions/00000000-0000-0000-0000-000000000000".to_owned(),
@@ -371,9 +379,17 @@ fn schema_gate_detects_drift_across_aws_azure_and_gcp() {
     };
 
     let diags = validate_bundle_against_schemas(&bundle, &pack);
-    assert!(diags.iter().all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT));
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT)
+    );
     // Expect 2 AWS (action + condition key), 2 Azure (alias + GUID), 2 GCP (CEL field + managed constraint)
-    assert_eq!(diags.len(), 6, "expected 6 E_SCHEMA_DRIFT errors, got: {diags:#?}");
+    assert_eq!(
+        diags.len(),
+        6,
+        "expected 6 E_SCHEMA_DRIFT errors, got: {diags:#?}"
+    );
 }
 
 const NOW: &str = "2026-12-02T00:00:00Z";
@@ -427,7 +443,11 @@ fn aws_org_id_required_for_org_perimeter_rcp_and_scope_waivers() {
     // (a) AWS org-perimeter RCP without awsOrgId -> E_INVALID_SPEC.
     let rcp = compile_spec(no_org_id.clone(), vec![perimeter_rcp_policy()]);
     assert!(rcp.bundle.is_none());
-    assert!(has_invalid_spec(&rcp, "requires `org.awsOrgId`"), "{:#?}", rcp.diagnostics);
+    assert!(
+        has_invalid_spec(&rcp, "requires `org.awsOrgId`"),
+        "{:#?}",
+        rcp.diagnostics
+    );
 
     // (b) AWS-applicable scope waiver without awsOrgId -> E_INVALID_SPEC.
     let mut waived = simple_policy(
@@ -446,7 +466,11 @@ fn aws_org_id_required_for_org_perimeter_rcp_and_scope_waivers() {
     let mut azure_only = waived.clone();
     azure_only.clouds = vec![Cloud::Azure];
     let azure_out = compile_spec(no_org_id.clone(), vec![azure_only]);
-    assert!(!has_invalid_spec(&azure_out, "awsOrgId"), "{:#?}", azure_out.diagnostics);
+    assert!(
+        !has_invalid_spec(&azure_out, "awsOrgId"),
+        "{:#?}",
+        azure_out.diagnostics
+    );
 
     // Malformed awsOrgId is rejected even when present.
     let mut bad_org_id = base_org();
@@ -471,14 +495,19 @@ fn azure_cmk_fidelity_is_scope_aware() {
     );
 
     let object_and_block = ControlIntent::RequireCmkEncryption {
-        scopes: vec![EncryptionScope::ObjectStorage, EncryptionScope::BlockStorage],
+        scopes: vec![
+            EncryptionScope::ObjectStorage,
+            EncryptionScope::BlockStorage,
+        ],
         kms_key_pattern: None,
     };
     let (fidelity, rationale) = intent_fidelity(&object_and_block, Cloud::Azure);
     assert_eq!(fidelity, Fidelity::PreventivePartial);
     assert_eq!(
         rationale,
-        Some("Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage, database, and secrets CMK aliases are not yet covered in v0.1.")
+        Some(
+            "Custom Deny Azure Policy enforces CMK on Microsoft.Storage/storageAccounts; block storage, database, and secrets CMK aliases are not yet covered in v0.1."
+        )
     );
 
     let empty_scopes = ControlIntent::RequireCmkEncryption {
@@ -492,15 +521,29 @@ fn azure_cmk_fidelity_is_scope_aware() {
 
     // Compiled coverage + warnings reflect the scope-aware Azure fidelity.
     let out = compile_spec(base_org(), vec![simple_policy("cmk", object_and_block)]);
-    let azure_cov = out.coverage.entries.iter().find(|e| e.cloud == Cloud::Azure);
-    assert_eq!(azure_cov.map(|c| c.fidelity), Some(Fidelity::PreventivePartial));
+    let azure_cov = out
+        .coverage
+        .entries
+        .iter()
+        .find(|e| e.cloud == Cloud::Azure);
+    assert_eq!(
+        azure_cov.map(|c| c.fidelity),
+        Some(Fidelity::PreventivePartial)
+    );
     assert!(out.diagnostics.iter().any(|d| {
         d.code == DiagnosticCode::W_PARTIAL_ENFORCEMENT && d.cloud == Some(Cloud::Azure)
     }));
 
     let full = compile_spec(base_org(), vec![simple_policy("cmk-obj", object_only)]);
-    let azure_full = full.coverage.entries.iter().find(|e| e.cloud == Cloud::Azure);
-    assert_eq!(azure_full.map(|c| c.fidelity), Some(Fidelity::PreventiveFull));
+    let azure_full = full
+        .coverage
+        .entries
+        .iter()
+        .find(|e| e.cloud == Cloud::Azure);
+    assert_eq!(
+        azure_full.map(|c| c.fidelity),
+        Some(Fidelity::PreventiveFull)
+    );
 }
 
 #[test]
@@ -513,11 +556,19 @@ fn region_table_normalizes_across_all_three_clouds() {
     // Matches tests/golden/01-restrict-regions/expected-bundle.json.
     assert_eq!(
         resolve_regions_for_cloud(&golden, Cloud::Aws),
-        Ok(vec!["eu-west-1".to_owned(), "us-east-1".to_owned(), "us-west-2".to_owned()])
+        Ok(vec![
+            "eu-west-1".to_owned(),
+            "us-east-1".to_owned(),
+            "us-west-2".to_owned()
+        ])
     );
     assert_eq!(
         resolve_regions_for_cloud(&golden, Cloud::Azure),
-        Ok(vec!["eastus".to_owned(), "westeurope".to_owned(), "westus2".to_owned()])
+        Ok(vec![
+            "eastus".to_owned(),
+            "westeurope".to_owned(),
+            "westus2".to_owned()
+        ])
     );
     assert_eq!(
         resolve_regions_for_cloud(&golden, Cloud::Gcp),
@@ -543,7 +594,10 @@ fn region_table_normalizes_across_all_three_clouds() {
     );
 
     assert!(resolve_region("mars-north-1").is_err());
-    assert!(resolve_region("eastus").is_err(), "native Azure names are not canonical codes");
+    assert!(
+        resolve_region("eastus").is_err(),
+        "native Azure names are not canonical codes"
+    );
     assert!(resolve_regions_for_cloud(&[], Cloud::Gcp).is_err());
 }
 
@@ -558,7 +612,10 @@ fn restrict_regions_rejects_unknown_and_empty_region_lists() {
     );
     let out = compile_spec(base_org(), vec![unknown]);
     assert!(out.bundle.is_none());
-    assert!(has_invalid_spec(&out, "unknown canonical region `mars-north-1`"));
+    assert!(has_invalid_spec(
+        &out,
+        "unknown canonical region `mars-north-1`"
+    ));
 
     let empty = simple_policy(
         "empty-regions",
@@ -587,10 +644,9 @@ fn rejects_policy_scope_without_targets_for_a_targeted_cloud() {
     );
     let out = compile_spec(org.clone(), vec![pol.clone()]);
     assert!(out.bundle.is_none());
-    let diag = out
-        .diagnostics
-        .iter()
-        .find(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("binds no `gcp` targets"));
+    let diag = out.diagnostics.iter().find(|d| {
+        d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("binds no `gcp` targets")
+    });
     assert_eq!(diag.and_then(|d| d.cloud), Some(Cloud::Gcp));
     assert_eq!(diag.and_then(|d| d.scope.clone()), Some("prod".to_owned()));
 
@@ -598,7 +654,11 @@ fn rejects_policy_scope_without_targets_for_a_targeted_cloud() {
     let mut aws_azure = pol;
     aws_azure.clouds = vec![Cloud::Aws, Cloud::Azure];
     let ok = compile_spec(org, vec![aws_azure]);
-    assert!(!ok.diagnostics.iter().any(|d| d.code == DiagnosticCode::E_INVALID_SPEC));
+    assert!(
+        !ok.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC)
+    );
 }
 
 fn bundle_with_scp(doc: AwsPolicyDoc, rcps: Vec<AwsPolicyDoc>) -> PolicyBundle {
@@ -664,20 +724,44 @@ fn schema_gate_reports_oversized_and_corrupt_external_bundles_without_panicking(
         vec![],
     );
     let diags = validate_bundle_against_schemas(&lying, &pack);
-    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains("byteLen")));
-    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E_AWS_SCP_BUDGET_EXCEEDED));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT && d.message.contains("byteLen"))
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_AWS_SCP_BUDGET_EXCEEDED)
+    );
 
     // RCP listed under `scps` and SCP listed under `rcps` -> E_SCHEMA_DRIFT, plus invalid JSON.
     let small = r#"{"Version":"2012-10-17","Statement":[]}"#.to_owned();
     let small_len = small.len();
     let mislabeled = bundle_with_scp(
-        scp_doc(small.clone(), small_len, AwsPolicyType::ResourceControlPolicy),
-        vec![scp_doc("not json".to_owned(), 8, AwsPolicyType::ServiceControlPolicy)],
+        scp_doc(
+            small.clone(),
+            small_len,
+            AwsPolicyType::ResourceControlPolicy,
+        ),
+        vec![scp_doc(
+            "not json".to_owned(),
+            8,
+            AwsPolicyType::ServiceControlPolicy,
+        )],
     );
     let diags = validate_bundle_against_schemas(&mislabeled, &pack);
-    assert!(diags.iter().all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT), "{diags:#?}");
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.code == DiagnosticCode::E_SCHEMA_DRIFT),
+        "{diags:#?}"
+    );
     assert_eq!(
-        diags.iter().filter(|d| d.message.contains("policyType")).count(),
+        diags
+            .iter()
+            .filter(|d| d.message.contains("policyType"))
+            .count(),
         2,
         "{diags:#?}"
     );
@@ -741,10 +825,22 @@ fn compiled_golden_5_bundles_pass_all_69_multi_cloud_conformance_vectors() {
     let pack = fixture_schema_pack();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let pairs = [
-        ("restrict_regions", "tests/golden/01-restrict-regions/spec.json"),
-        ("block_public_storage", "tests/golden/02-block-public-storage/spec.json"),
-        ("require_tags_on_create", "tests/golden/03-require-tags-on-create/spec.json"),
-        ("require_cmk_encryption", "tests/golden/04-require-cmk-encryption/spec.json"),
+        (
+            "restrict_regions",
+            "tests/golden/01-restrict-regions/spec.json",
+        ),
+        (
+            "block_public_storage",
+            "tests/golden/02-block-public-storage/spec.json",
+        ),
+        (
+            "require_tags_on_create",
+            "tests/golden/03-require-tags-on-create/spec.json",
+        ),
+        (
+            "require_cmk_encryption",
+            "tests/golden/04-require-cmk-encryption/spec.json",
+        ),
         (
             "protect_audit_logging",
             "tests/golden/05-org-edge-cases/spec-break-glass-and-waivers.json",
@@ -1146,7 +1242,10 @@ fn compiled_v0_2_controls_pass_all_57_multi_cloud_conformance_vectors() {
         }
     }
 
-    assert_eq!(total, 57, "expected 57 multi-cloud v0.2 conformance vectors");
+    assert_eq!(
+        total, 57,
+        "expected 57 multi-cloud v0.2 conformance vectors"
+    );
     assert_eq!(passed, total);
 }
 
@@ -1267,7 +1366,8 @@ fn gcp_lowering_returns_invalid_spec_instead_of_panicking_on_empty_org_id() {
         result
             .diagnostics
             .iter()
-            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC && d.message.contains("organizations/")),
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC
+                && d.message.contains("organizations/")),
         "{:#?}",
         result.diagnostics
     );
@@ -1275,7 +1375,7 @@ fn gcp_lowering_returns_invalid_spec_instead_of_panicking_on_empty_org_id() {
 }
 
 #[test]
-fn azure_subscription_targets_fail_closed_until_v0_4() {
+fn azure_subscription_targets_compile_cleanly_in_v0_4() {
     let mut org = base_org();
     if let Some(p) = org.scopes.get_mut("prod") {
         p.targets.azure = vec![AzureTarget {
@@ -1283,27 +1383,28 @@ fn azure_subscription_targets_fail_closed_until_v0_4() {
             id: "00000000-1111-2222-3333-444444444444".to_owned(),
         }];
     }
-    let out = compile_spec(org.clone(), vec![regions_policy("regions")]);
-    assert_rejected(
-        &out,
-        DiagnosticCode::E_UNSUPPORTED_CONTROL,
-        "Azure subscription-scoped assignments are not yet supported in v0.3",
-    );
-    let diag = out
-        .diagnostics
-        .iter()
-        .find(|d| d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL)
-        .map(|d| (d.cloud, d.scope.clone()));
-    assert_eq!(diag, Some((Some(Cloud::Azure), Some("prod".to_owned()))));
-
-    // Policies that do not target Azure are unaffected by the subscription binding.
-    let mut no_azure = regions_policy("regions");
-    no_azure.clouds = vec![Cloud::Aws, Cloud::Gcp];
-    let ok = compile_spec(org, vec![no_azure]);
+    let out = compile_spec(org, vec![regions_policy("regions")]);
     assert!(
-        !ok.diagnostics.iter().any(|d| d.is_error()),
+        !out.diagnostics.iter().any(|d| d.is_error()),
         "{:#?}",
-        ok.diagnostics
+        out.diagnostics
+    );
+    let bundle = match out.bundle {
+        Some(b) => b,
+        None => panic!("expected bundle for Azure subscription target"),
+    };
+    let sub_assignment = bundle
+        .azure
+        .assignments
+        .iter()
+        .find(|a| a.scope_id == "00000000-1111-2222-3333-444444444444");
+    assert!(
+        matches!(
+            sub_assignment,
+            Some(a) if a.scope_kind == AzureTargetKind::Subscription
+        ),
+        "expected Subscription-scoped AzureAssignment, got {:#?}",
+        bundle.azure.assignments
     );
 }
 
@@ -1311,9 +1412,7 @@ fn azure_subscription_targets_fail_closed_until_v0_4() {
 fn rejects_bare_wildcard_and_empty_break_glass_arns() {
     for arn in ["*", " * ", "", "  "] {
         let mut org = base_org();
-        org.break_glass
-            .aws_principal_arns
-            .push(arn.to_owned());
+        org.break_glass.aws_principal_arns.push(arn.to_owned());
         let out = compile_spec(org, vec![regions_policy("regions")]);
         assert_rejected(&out, DiagnosticCode::E_INVALID_SPEC, "break-glass ARN");
     }

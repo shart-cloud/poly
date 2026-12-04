@@ -358,6 +358,7 @@ fn member_exemption(reference_ids: &[&str]) -> poly_ir::AzureExemption {
     poly_ir::AzureExemption {
         logical_id: "az_exempt_member".into(),
         name: "ps-exempt-member".into(),
+        scope_kind: poly_ir::AzureTargetKind::ManagementGroup,
         scope_id: "mg-prod".into(),
         assignment_logical_id: "az_assign_mg_prod_init_default".into(),
         category: "Waiver".into(),

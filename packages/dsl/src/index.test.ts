@@ -319,6 +319,35 @@ describe("@poly/dsl", () => {
       azurePrincipalIds: [],
       gcpPrincipals: [],
     });
+    expect("protectAwsRoleCreation" in org.graph.breakGlass).toBe(false);
+  });
+
+  it("serializes breakGlass.protectAwsRoleCreation only when enabled", () => {
+    const scopes = { root: { aws: [{ kind: "root" as const, id: "r-0001" }] } };
+    const awsPrincipalArns = ["arn:aws:iam::*:role/OrgBreakGlass*"];
+
+    const enabled = defineOrg({
+      breakGlass: { awsPrincipalArns, protectAwsRoleCreation: true },
+      scopes,
+    });
+    expect(enabled.graph.breakGlass).toEqual({
+      awsPrincipalArns,
+      azurePrincipalIds: [],
+      gcpPrincipals: [],
+      protectAwsRoleCreation: true,
+    });
+    expect(Object.keys(enabled.graph.breakGlass)).toEqual([
+      "awsPrincipalArns",
+      "azurePrincipalIds",
+      "gcpPrincipals",
+      "protectAwsRoleCreation",
+    ]);
+
+    const disabled = defineOrg({
+      breakGlass: { awsPrincipalArns, protectAwsRoleCreation: false },
+      scopes,
+    });
+    expect("protectAwsRoleCreation" in disabled.graph.breakGlass).toBe(false);
   });
 
   it("builds all Golden 5 controls with exact schema fields and defaults", () => {

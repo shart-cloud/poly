@@ -336,7 +336,13 @@ fn cmk() -> ControlIntent {
     }
 }
 
+/// Tags over every resource type (`resourceTypes: []`): the built-in tag policies.
 fn tags(entries: &[(&str, Option<&[&str]>)]) -> ControlIntent {
+    tags_on(&[], entries)
+}
+
+/// Tags scoped to `resource_types`: custom `Indexed` definitions filtered by ARM `type`.
+fn tags_on(resource_types: &[&str], entries: &[(&str, Option<&[&str]>)]) -> ControlIntent {
     ControlIntent::RequireTagsOnCreate {
         required_tags: entries
             .iter()
@@ -350,7 +356,7 @@ fn tags(entries: &[(&str, Option<&[&str]>)]) -> ControlIntent {
                 )
             })
             .collect(),
-        resource_types: vec!["compute_instance".to_owned()],
+        resource_types: resource_types.iter().map(|s| (*s).to_owned()).collect(),
     }
 }
 
@@ -1334,6 +1340,9 @@ fn restrict_services_allow_list_and_wildcards() {
         )],
     );
     let def = only_custom_def(&b);
+    // v0.4: allow-lists are `Indexed` so `not(type in allowed)` never denies untaggable
+    // control-plane resources (resource groups, policy/role assignments, locks, deployments).
+    assert_eq!(def.mode, "Indexed");
     assert_eq!(
         def.policy_rule,
         json!({
@@ -1363,11 +1372,12 @@ fn restrict_services_allow_list_and_wildcards() {
         );
     }
 
-    // Wildcards in deny-list mode.
+    // Wildcards in deny-list mode (deny-lists stay `All` so non-indexed types are still blocked).
     let (_, b) = compile_clean(
         "svc-deny-wild",
         vec![policy("svc", &["prod"], services(&["iam"], &[]))],
     );
+    assert_eq!(only_custom_def(&b).mode, "All");
     assert_eq!(
         only_custom_def(&b).policy_rule["if"],
         json!({"anyOf": [{"field": "type", "like": "Microsoft.Authorization/*"}]})
@@ -1685,4 +1695,492 @@ fn v02_custom_definitions_use_only_live_aliases() {
             "alias `{alias}` not in live pack"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// v0.4-02: Azure subscription scopes, scoped tags, waiver honesty
+// ---------------------------------------------------------------------------
+
+const SUB_PROD: &str = "00000000-1111-2222-3333-444444444444";
+const SUB_DEV: &str = "00000000-1111-2222-3333-555555555555";
+
+fn sub(id: &str) -> AzureTarget {
+    AzureTarget {
+        kind: AzureTargetKind::Subscription,
+        id: id.to_owned(),
+    }
+}
+
+/// `org()` with `prod` bound to a subscription instead of `mg-prod`.
+fn subscription_org() -> OrgGraph {
+    let mut o = org();
+    if let Some(prod) = o.scopes.get_mut("prod") {
+        prod.targets.azure = vec![sub(SUB_PROD)];
+    }
+    o
+}
+
+fn compile_org(org: OrgGraph, policies: Vec<PolicyDefinition>) -> CompileOutput {
+    let s = PolicySpec {
+        schema_version: poly_ir::POLICY_SPEC_VERSION.to_owned(),
+        org,
+        policies,
+    };
+    compile_with(&s, &schema_pack())
+}
+
+fn scope_waiver(id: &str, scope: &str) -> Waiver {
+    Waiver {
+        id: id.to_owned(),
+        scope: Some(scope.to_owned()),
+        principal: None,
+        owner: "sec@example.com".to_owned(),
+        reason: "migration".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    }
+}
+
+fn waiver_warnings(out: &CompileOutput) -> Vec<&poly_ir::Diagnostic> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE)
+        .collect()
+}
+
+#[test]
+fn subscription_targets_lower_to_subscription_scoped_assignments() {
+    let out = compile_org(
+        subscription_org(),
+        vec![policy("regions", &["prod"], regions())],
+    );
+    assert_no_drift(&out, "sub-direct");
+    let b = bundle_of(&out, "sub-direct");
+    assert_eq!(b.azure.assignments.len(), 1);
+    let a = &b.azure.assignments[0];
+    assert_eq!(a.scope_kind, AzureTargetKind::Subscription);
+    assert_eq!(a.scope_id, SUB_PROD);
+    assert_eq!(
+        a.logical_id,
+        "az_assign_sub_00000000_1111_2222_3333_444444444444_regions"
+    );
+    assert!(a.display_name.contains(&format!("subscription {SUB_PROD}")));
+    assert_assignment_names_capped(&b.azure.assignments);
+
+    // The bundle JSON carries `scopeKind` only for subscription-scoped artifacts.
+    let json = serde_json::to_value(&b.azure).unwrap_or_default();
+    assert_eq!(json["assignments"][0]["scopeKind"], "subscription");
+
+    // Conformance: the subscription assignment denies outside the allowed locations.
+    let path = ["mg-root", SUB_PROD];
+    assert_vector(
+        &b,
+        &arm_vector(
+            "in",
+            &path,
+            NOW,
+            "allow",
+            "Microsoft.Storage/storageAccounts",
+            "eastus",
+            json!({}),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "out",
+            &path,
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "japaneast",
+            json!({}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn subscription_initiatives_and_custom_definitions_carry_scope_kind() {
+    // Root MG exists: custom definitions stay at the root MG, Initiative + assignment at the sub.
+    let out = compile_org(
+        subscription_org(),
+        vec![
+            policy("regions", &["prod"], regions()),
+            policy("cmk", &["prod"], cmk()),
+        ],
+    );
+    let b = bundle_of(&out, "sub-init");
+    assert_eq!(b.azure.initiatives.len(), 1);
+    let init = &b.azure.initiatives[0];
+    assert_eq!(init.scope_kind, AzureTargetKind::Subscription);
+    assert_eq!(init.management_group_id, SUB_PROD);
+    assert_eq!(
+        init.logical_id,
+        "az_init_sub_00000000_1111_2222_3333_444444444444_default"
+    );
+    assert_eq!(
+        b.azure.assignments[0].scope_kind,
+        AzureTargetKind::Subscription
+    );
+    let def = only_custom_def(&b);
+    assert_eq!(def.scope_kind, AzureTargetKind::ManagementGroup);
+    assert_eq!(def.management_group_id, "mg-root");
+    let json = serde_json::to_value(&b.azure).unwrap_or_default();
+    assert!(json["customDefinitions"][0].get("scopeKind").is_none());
+    assert_eq!(json["initiatives"][0]["scopeKind"], "subscription");
+
+    // No root MG: custom definitions live at the subscription itself.
+    let mut o = org();
+    o.scopes.retain(|k, _| k == "prod");
+    if let Some(prod) = o.scopes.get_mut("prod") {
+        prod.parent = None;
+        prod.targets.azure = vec![sub(SUB_PROD)];
+    }
+    let out = compile_org(o, vec![policy("cmk", &["prod"], cmk())]);
+    let b = bundle_of(&out, "sub-home");
+    let def = only_custom_def(&b);
+    assert_eq!(def.scope_kind, AzureTargetKind::Subscription);
+    assert_eq!(def.management_group_id, SUB_PROD);
+    assert_eq!(
+        def.logical_id,
+        "az_def_cmk_sub_00000000_1111_2222_3333_444444444444"
+    );
+    assert_eq!(
+        b.azure.assignments[0].scope_kind,
+        AzureTargetKind::Subscription
+    );
+}
+
+#[test]
+fn management_group_bundles_stay_byte_identical_without_scope_kind() {
+    let (_, b) = compile_clean(
+        "mg-only",
+        vec![
+            policy("regions", &["prod"], regions()),
+            policy("cmk", &["prod"], cmk()),
+        ],
+    );
+    let raw = serde_json::to_string(&b.azure).unwrap_or_default();
+    assert!(!raw.contains("scopeKind"), "{raw}");
+}
+
+#[test]
+fn subscription_and_management_group_with_same_id_do_not_collide() {
+    let mut o = org();
+    if let Some(sandbox) = o.scopes.get_mut("sandbox") {
+        // A subscription whose id equals the prod Management Group id.
+        sandbox.targets.azure = vec![sub("mg-prod")];
+    }
+    let out = compile_org(o, vec![policy("regions", &["prod", "sandbox"], regions())]);
+    let b = bundle_of(&out, "same-id");
+    let ids: BTreeSet<&str> = b
+        .azure
+        .assignments
+        .iter()
+        .map(|a| a.logical_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["az_assign_mg_prod_regions", "az_assign_sub_mg_prod_regions"])
+    );
+    let kinds: BTreeSet<(&str, bool)> = b
+        .azure
+        .assignments
+        .iter()
+        .map(|a| {
+            (
+                a.scope_id.as_str(),
+                a.scope_kind == AzureTargetKind::Subscription,
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([("mg-prod", false), ("mg-prod", true)])
+    );
+}
+
+#[test]
+fn pass1_rejects_path_style_subscription_ids_and_normalized_collisions() {
+    let mut o = org();
+    if let Some(prod) = o.scopes.get_mut("prod") {
+        prod.targets.azure = vec![sub(&format!("/subscriptions/{SUB_PROD}"))];
+    }
+    let out = compile_org(o, vec![policy("regions", &["prod"], regions())]);
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC
+                && d.message.contains("bare ids without `/`")),
+        "{:#?}",
+        out.diagnostics
+    );
+
+    // MG `sub_x` and subscription `x` both normalize to logical-id key `sub_x`.
+    let mut o = org();
+    if let Some(prod) = o.scopes.get_mut("prod") {
+        prod.targets.azure = vec![AzureTarget {
+            kind: AzureTargetKind::ManagementGroup,
+            id: "sub_x".to_owned(),
+        }];
+    }
+    if let Some(sandbox) = o.scopes.get_mut("sandbox") {
+        sandbox.targets.azure = vec![sub("x")];
+    }
+    let out = compile_org(o, vec![policy("regions", &["prod"], regions())]);
+    assert!(out.bundle.is_none());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E_INVALID_SPEC
+                && d.message.contains("subscription:x")),
+        "{:#?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn subscription_exemption_under_management_group_assignment() {
+    let mut o = org();
+    if let Some(sandbox) = o.scopes.get_mut("sandbox") {
+        sandbox.targets.azure = vec![sub(SUB_DEV)];
+    }
+    let mut p = policy("regions", &["root"], regions());
+    p.waivers.push(scope_waiver("wv-dev", "sandbox"));
+    let out = compile_org(o, vec![p]);
+    let b = bundle_of(&out, "sub-exempt");
+    assert!(waiver_warnings(&out).is_empty(), "{:#?}", out.diagnostics);
+    assert_eq!(b.azure.assignments.len(), 1);
+    let a = &b.azure.assignments[0];
+    assert_eq!(a.scope_kind, AzureTargetKind::ManagementGroup);
+    assert_eq!(a.scope_id, "mg-root");
+    assert_eq!(b.azure.exemptions.len(), 1);
+    let ex = &b.azure.exemptions[0];
+    assert_eq!(ex.scope_kind, AzureTargetKind::Subscription);
+    assert_eq!(ex.scope_id, SUB_DEV);
+    assert_eq!(ex.assignment_logical_id, a.logical_id);
+    assert_eq!(
+        ex.logical_id,
+        "az_exempt_regions_wv_dev_sub_00000000_1111_2222_3333_555555555555_mg_root"
+    );
+    // The exempted subscription is allowed outside the region list; root stays enforced.
+    assert_vector(
+        &b,
+        &arm_vector(
+            "dev",
+            &["mg-root", SUB_DEV],
+            NOW,
+            "allow",
+            "Microsoft.Storage/storageAccounts",
+            "japaneast",
+            json!({}),
+            json!({}),
+        ),
+    );
+    assert_vector(
+        &b,
+        &arm_vector(
+            "prod",
+            &["mg-root", "mg-prod"],
+            NOW,
+            "deny",
+            "Microsoft.Storage/storageAccounts",
+            "japaneast",
+            json!({}),
+            json!({}),
+        ),
+    );
+}
+
+#[test]
+fn management_group_waiver_beneath_subscription_assignment_is_not_enforceable() {
+    // `prod` is a subscription; its child logical scope binds a Management Group, which ARM
+    // can never nest beneath a subscription.
+    let mut o = subscription_org();
+    o.scopes.insert(
+        "prod-team".to_owned(),
+        ScopeNode {
+            parent: Some("prod".to_owned()),
+            targets: mg("mg-team"),
+        },
+    );
+    let mut p = policy("regions", &["prod"], regions());
+    p.waivers.push(scope_waiver("wv-team", "prod-team"));
+    let out = compile_org(o, vec![p]);
+    let b = bundle_of(&out, "mg-under-sub");
+    assert!(b.azure.exemptions.is_empty(), "{:#?}", b.azure.exemptions);
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{:#?}", out.diagnostics);
+    assert_eq!(warnings[0].severity, poly_ir::DiagnosticSeverity::Warning);
+    assert!(warnings[0].message.contains("mg-team"));
+    assert!(warnings[0].message.contains(SUB_PROD));
+}
+
+#[test]
+fn principal_only_waiver_warns_once_and_is_not_lowered() {
+    let mut p = policy("regions", &["prod", "sandbox"], regions());
+    p.waivers.push(Waiver {
+        id: "wv-principal".to_owned(),
+        scope: None,
+        principal: Some("11111111-aaaa-bbbb-cccc-222222222222".to_owned()),
+        owner: "sec@example.com".to_owned(),
+        reason: "pipeline identity".to_owned(),
+        expires_at: "2027-06-01T00:00:00Z".to_owned(),
+    });
+    let out = compile_with(&spec(vec![p]), &schema_pack());
+    let b = bundle_of(&out, "principal");
+    assert!(b.azure.exemptions.is_empty());
+    let warnings = waiver_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{:#?}", out.diagnostics);
+    let w = warnings[0];
+    assert_eq!(w.severity, poly_ir::DiagnosticSeverity::Warning);
+    assert_eq!(w.cloud, Some(Cloud::Azure));
+    assert_eq!(w.policy_id.as_deref(), Some("regions"));
+    assert!(w.message.contains("cannot exempt individual principals"));
+    assert!(w.message.contains("wv-principal"));
+
+    // Scope waivers never trigger the principal warning.
+    let mut p = policy("regions", &["root"], regions());
+    p.waivers.push(scope_waiver("wv-scope", "sandbox"));
+    let out = compile_with(&spec(vec![p]), &schema_pack());
+    assert!(waiver_warnings(&out).is_empty(), "{:#?}", out.diagnostics);
+}
+
+#[test]
+fn require_tags_with_resource_types_emits_type_scoped_custom_definitions() {
+    let (_, b) = compile_clean(
+        "tags-scoped",
+        vec![policy(
+            "tags",
+            &["prod"],
+            tags_on(
+                &["compute_vm", "Microsoft.Web/sites"],
+                &[("owner", None), ("env", Some(&["prod", "dev"][..]))],
+            ),
+        )],
+    );
+    // Built-ins apply to every resource type, so scoped tags are custom `Indexed` Deny rules.
+    assert_eq!(b.azure.custom_definitions.len(), 2);
+    let types = json!({"field": "type", "in": ["Microsoft.Compute/virtualMachines", "Microsoft.Web/sites"]});
+    let by_tag = |tag: &str| {
+        b.azure
+            .custom_definitions
+            .iter()
+            .find(|d| d.logical_id == format!("az_def_tags_{tag}"))
+            .unwrap_or_else(|| panic!("custom def for {tag}: {:#?}", b.azure))
+    };
+    let owner = by_tag("owner");
+    assert_eq!(owner.mode, "Indexed");
+    assert_eq!(
+        owner.policy_rule,
+        json!({
+            "if": {"allOf": [types, {"field": "tags['owner']", "exists": false}]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    let env = by_tag("env");
+    assert_eq!(env.mode, "Indexed");
+    assert_eq!(
+        env.policy_rule,
+        json!({
+            "if": {"allOf": [types, {"field": "tags['env']", "notIn": ["dev", "prod"]}]},
+            "then": {"effect": "Deny"}
+        })
+    );
+    // One Initiative with one member per tag (stable reference ids).
+    assert_eq!(b.azure.initiatives.len(), 1);
+    let refs: Vec<&str> = b.azure.initiatives[0]
+        .members
+        .iter()
+        .map(|m| m.reference_id.as_str())
+        .collect();
+    assert_eq!(refs, ["tags_env", "tags_owner"]);
+
+    let prod = ["mg-root", "mg-prod"];
+    let vm = "Microsoft.Compute/virtualMachines";
+    for (id, rt, tags, expected) in [
+        ("vm-ok", vm, json!({"owner": "a", "env": "prod"}), "allow"),
+        ("vm-no-owner", vm, json!({"env": "prod"}), "deny"),
+        ("vm-bad-env", vm, json!({"owner": "a", "env": "qa"}), "deny"),
+        ("site-no-tags", "Microsoft.Web/sites", json!({}), "deny"),
+        // Out-of-scope resource types are untouched (the v0.3 built-ins would have denied this).
+        (
+            "storage-no-tags",
+            "Microsoft.Storage/storageAccounts",
+            json!({}),
+            "allow",
+        ),
+    ] {
+        assert_vector(
+            &b,
+            &arm_vector(id, &prod, NOW, expected, rt, "eastus", json!({}), tags),
+        );
+    }
+
+    // Every field in the scoped rules is a live SchemaPack alias (Pass 6 Schema Gate).
+    let pack = schema_pack();
+    for alias in ["type", "tags['owner']", "tags['env']"] {
+        assert!(pack.validate_azure_alias(alias).is_ok(), "{alias}");
+    }
+}
+
+#[test]
+fn require_tags_portable_resource_types_map_to_arm_types() {
+    let (_, b) = compile_clean(
+        "tags-portable",
+        vec![policy(
+            "tags",
+            &["prod"],
+            tags_on(
+                &[
+                    "ec2_instance",
+                    "storage_bucket",
+                    "database",
+                    "kms_key",
+                    "kubernetes_cluster",
+                    "network",
+                ],
+                &[("owner", None)],
+            ),
+        )],
+    );
+    assert_eq!(
+        only_custom_def(&b).policy_rule["if"]["allOf"][0],
+        json!({"field": "type", "in": [
+            "Microsoft.Compute/virtualMachines",
+            "Microsoft.ContainerService/managedClusters",
+            "Microsoft.DBforMySQL/flexibleServers",
+            "Microsoft.DBforPostgreSQL/flexibleServers",
+            "Microsoft.DocumentDB/databaseAccounts",
+            "Microsoft.KeyVault/vaults",
+            "Microsoft.Network/virtualNetworks",
+            "Microsoft.Sql/servers/databases",
+            "Microsoft.Storage/storageAccounts"
+        ]})
+    );
+}
+
+#[test]
+fn require_tags_with_unknown_resource_type_fails_closed() {
+    let out = compile_with(
+        &spec(vec![policy(
+            "tags",
+            &["prod"],
+            tags_on(&["storage_bucket", "quantum_computer"], &[("owner", None)]),
+        )]),
+        &schema_pack(),
+    );
+    assert!(out.bundle.is_none());
+    let errs: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == DiagnosticCode::E_UNSUPPORTED_CONTROL && d.cloud == Some(Cloud::Azure)
+        })
+        .collect();
+    assert_eq!(errs.len(), 1, "{:#?}", out.diagnostics);
+    assert!(errs[0].message.contains("quantum_computer"));
+    assert!(!errs[0].message.contains("`storage_bucket`,"));
 }

@@ -307,6 +307,7 @@ pub fn import_aws_policy_spec(
             aws_principal_arns: opts.break_glass_arns.clone(),
             azure_principal_ids: Vec::new(),
             gcp_principals: Vec::new(),
+            protect_aws_role_creation: false,
         },
         scopes,
     };

@@ -86,6 +86,7 @@ fn org() -> OrgGraph {
             aws_principal_arns: vec!["arn:aws:iam::*:role/OrgBreakGlass*".to_owned()],
             azure_principal_ids: vec![],
             gcp_principals: vec![],
+            protect_aws_role_creation: false,
         },
         scopes,
     }
@@ -209,6 +210,7 @@ fn base_initiative() -> AzureInitiative {
         name: "ps-init-prod".to_owned(),
         display_name: "Prod guardrails".to_owned(),
         description: "test".to_owned(),
+        scope_kind: AzureTargetKind::ManagementGroup,
         management_group_id: "mg-prod".to_owned(),
         members: vec![member("regions", "g-1"), member("network", "g-2")],
         source_policy_ids: vec!["network".to_owned(), "regions".to_owned()],
@@ -220,6 +222,7 @@ fn base_assignment() -> AzureAssignment {
         logical_id: "az_assign_prod".to_owned(),
         name: "ps-assign-prod".to_owned(),
         display_name: "Prod guardrails".to_owned(),
+        scope_kind: AzureTargetKind::ManagementGroup,
         scope_id: "/providers/Microsoft.Management/managementGroups/mg-prod".to_owned(),
         policy_ref: AzurePolicyRef::Initiative {
             logical_id: "az_init_prod".to_owned(),
@@ -234,6 +237,7 @@ fn exemption(ids: &[&str], expires_on: &str) -> AzureExemption {
     AzureExemption {
         logical_id: "az_exempt_w1".to_owned(),
         name: "ps-exempt-w1".to_owned(),
+        scope_kind: AzureTargetKind::ManagementGroup,
         scope_id: "/subscriptions/sub-1".to_owned(),
         assignment_logical_id: "az_assign_prod".to_owned(),
         category: "Waiver".to_owned(),

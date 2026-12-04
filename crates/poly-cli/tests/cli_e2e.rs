@@ -503,15 +503,16 @@ fn diff_golden_01_vs_02_in_text_markdown_and_json() {
             .sum()
     };
     let (old_bytes, new_bytes) = (aws_bytes(&old), aws_bytes(&new));
-    assert_eq!(new_bytes - old_bytes, 450, "independent AWS byte delta");
+    assert_eq!(new_bytes - old_bytes, 4544, "independent AWS byte delta");
 
     let txt = run(&["diff", GOLDEN_01_BUNDLE, GOLDEN_02_BUNDLE], &root);
     assert_exit(&txt, 0, "diff text");
     let txt = text(&txt.stdout);
     assert!(txt.starts_with("Policy diff: "), "{txt}");
-    assert!(txt.contains("AWS policy bytes +450B"), "{txt}");
+    assert!(txt.contains("AWS policy bytes +4,544B"), "{txt}");
     assert!(txt.contains("~ aws_scp_r_ab12_slot_0"), "{txt}");
-    assert!(txt.contains("+ sid DenyS3PublicCannedAcl"), "{txt}");
+    assert!(txt.contains("+ aws_scp_r_ab12_slot_1"), "{txt}");
+    assert!(txt.contains("+ sid DenyS3PublicCannedAclAfterWaiver"), "{txt}");
     assert!(txt.contains("- sid RestrictRegionsGlobal"), "{txt}");
     assert!(txt.contains("+ aws_rcp_r_ab12_slot_0"), "{txt}");
 
@@ -532,7 +533,7 @@ fn diff_golden_01_vs_02_in_text_markdown_and_json() {
         md.contains("| Added | Removed | Modified | Coverage changes | AWS bytes Δ |"),
         "{md}"
     );
-    assert!(md.contains("| 6 | 6 | 1 | 10 | +450B |"), "{md}");
+    assert!(md.contains("| 8 | 6 | 1 | 10 | +4,544B |"), "{md}");
     assert!(md.contains("| ~ | `aws_scp_r_ab12_slot_0` |"), "{md}");
 
     let json = run(
@@ -549,12 +550,12 @@ fn diff_golden_01_vs_02_in_text_markdown_and_json() {
     let diff: serde_json::Value =
         serde_json::from_slice(&json.stdout).unwrap_or_else(|e| panic!("diff JSON: {e}"));
     assert_eq!(diff["hasChanges"], serde_json::Value::Bool(true));
-    assert_eq!(diff["summary"]["awsByteDelta"].as_i64(), Some(450));
-    assert_eq!(diff["summary"]["added"].as_u64(), Some(6));
+    assert_eq!(diff["summary"]["awsByteDelta"].as_i64(), Some(4544));
+    assert_eq!(diff["summary"]["added"].as_u64(), Some(8));
     assert_eq!(diff["summary"]["removed"].as_u64(), Some(6));
     assert_eq!(diff["summary"]["modified"].as_u64(), Some(1));
     let scps = diff["aws"]["scps"].as_array().map_or(0, Vec::len);
-    assert_eq!(scps, 2, "{diff:#}");
+    assert_eq!(scps, 3, "{diff:#}");
     assert_eq!(
         diff["behaviorFlips"],
         serde_json::json!([]),
@@ -812,6 +813,100 @@ fn check_finos_baseline_warns_and_strict_fails() {
     let stdout = text(&out.stdout);
     assert!(!stdout.contains("W_SCP_BUDGET_HIGH"), "{stdout}");
     assert!(!stdout.contains("W_WAIVER_EXPIRING_SOON"), "{stdout}");
+}
+
+#[test]
+fn balance_flag_spreads_finos_scps_and_silences_budget_warning() {
+    let root = repo_root();
+    let base = [
+        "check",
+        FINOS_SPEC,
+        "--now",
+        FINOS_NOW,
+        "--warn-expiring-days",
+        "0",
+        "--format",
+        "json",
+    ];
+    let budgets = |out: &Output| -> (serde_json::Value, Vec<Diagnostic>) {
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("check JSON: {e}"));
+        let diags = serde_json::from_value(report["diagnostics"].clone())
+            .unwrap_or_else(|e| panic!("diagnostics: {e}"));
+        (report["awsBudgets"].clone(), diags)
+    };
+
+    // Default sticky FFD packing leaves near-full slots.
+    let out = run(&base, &root);
+    assert_exit(&out, 0, "check finos default");
+    let (_, diags) = budgets(&out);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_SCP_BUDGET_HIGH),
+        "{diags:#?}"
+    );
+
+    // `poly check --balance` keeps every slot under the 85% threshold.
+    let balanced: Vec<&str> = base.iter().copied().chain(["--balance"]).collect();
+    let out = run(&balanced, &root);
+    assert_exit(&out, 0, "check finos --balance");
+    let (rows, diags) = budgets(&out);
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W_SCP_BUDGET_HIGH),
+        "{diags:#?}"
+    );
+    let rows = rows.as_array().cloned().unwrap_or_default();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|r| r["status"] == "healthy" && r["utilizationPct"].as_u64() <= Some(80)),
+        "{rows:#?}"
+    );
+    let strict: Vec<&str> = balanced.iter().copied().chain(["--strict"]).collect();
+    assert_exit(&run(&strict, &root), 0, "check finos --balance --strict");
+
+    // `poly compile --balance` emits the same balanced slots and a stable lockfile.
+    let dir = fresh_dir("balance");
+    let out_dir = path_str(&dir.join("out"));
+    let compile_args = [
+        "compile",
+        FINOS_SPEC,
+        "--out",
+        &out_dir,
+        "--emit",
+        "bundle",
+        "--now",
+        FINOS_NOW,
+        "--balance",
+    ];
+    assert_exit(&run(&compile_args, &root), 0, "compile finos --balance");
+    let bundle: PolicyBundle = read_json(&dir.join("out/policy-bundle.v1.json"));
+    assert!(bundle.aws.scps.len() >= 2);
+    assert!(
+        bundle
+            .aws
+            .scps
+            .iter()
+            .all(|d| d.byte_len * 100 <= 5120 * 80),
+        "{:?}",
+        bundle
+            .aws
+            .scps
+            .iter()
+            .map(|d| d.byte_len)
+            .collect::<Vec<_>>()
+    );
+    let lock_before = fs::read_to_string(dir.join("out/policy.lock.json"))
+        .unwrap_or_else(|e| panic!("lockfile: {e}"));
+    assert_exit(&run(&compile_args, &root), 0, "recompile finos --balance");
+    let again: PolicyBundle = read_json(&dir.join("out/policy-bundle.v1.json"));
+    assert_eq!(again.aws, bundle.aws, "balanced packing is deterministic");
+    let lock_after = fs::read_to_string(dir.join("out/policy.lock.json"))
+        .unwrap_or_else(|e| panic!("lockfile: {e}"));
+    assert_eq!(lock_before, lock_after, "balanced lockfile is stable");
 }
 
 #[test]

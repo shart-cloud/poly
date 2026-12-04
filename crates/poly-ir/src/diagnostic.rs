@@ -36,6 +36,8 @@ pub enum DiagnosticCode {
     W_WAIVER_EXPIRING_SOON,
     /// An AWS SCP/RCP slot exceeds the configured byte-budget utilization threshold (`poly check`).
     W_SCP_BUDGET_HIGH,
+    /// A waiver cannot be enforced on this cloud or artifact type and remains fail-closed.
+    W_WAIVER_NOT_ENFORCEABLE,
 }
 
 /// Severity of a compiler diagnostic.

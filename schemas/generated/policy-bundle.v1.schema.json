@@ -180,6 +180,9 @@
         "scopeId": {
           "type": "string"
         },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "sourcePolicyIds": {
           "type": "array",
           "items": {
@@ -262,6 +265,9 @@
           "additionalProperties": true
         },
         "policyRule": true,
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "sourcePolicyId": {
           "type": "string"
         }
@@ -318,6 +324,9 @@
         "scopeId": {
           "type": "string"
         },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
+        },
         "waiverId": {
           "type": "string"
         }
@@ -357,6 +366,9 @@
         },
         "name": {
           "type": "string"
+        },
+        "scopeKind": {
+          "$ref": "#/definitions/AzureTargetKind"
         },
         "sourcePolicyIds": {
           "type": "array",
@@ -453,6 +465,14 @@
           },
           "additionalProperties": false
         }
+      ]
+    },
+    "AzureTargetKind": {
+      "description": "Azure Resource Manager scope level.",
+      "type": "string",
+      "enum": [
+        "management_group",
+        "subscription"
       ]
     },
     "BundleSchemaLock": {

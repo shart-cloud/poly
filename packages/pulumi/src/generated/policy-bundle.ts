@@ -66,6 +66,7 @@ export interface AzureAssignment {
   parameterValues?: Record<string, unknown> | undefined;
   policyRef: AzurePolicyRef;
   scopeId: string;
+  scopeKind?: AzureTargetKind | undefined;
   sourcePolicyIds: Array<string>;
 }
 
@@ -91,6 +92,7 @@ export interface AzureCustomDefinition {
   name: string;
   parameters?: Record<string, unknown> | undefined;
   policyRule: unknown;
+  scopeKind?: AzureTargetKind | undefined;
   sourcePolicyId: string;
 }
 
@@ -114,6 +116,7 @@ export interface AzureExemption {
    */
   policyDefinitionReferenceIds?: Array<string> | undefined;
   scopeId: string;
+  scopeKind?: AzureTargetKind | undefined;
   waiverId: string;
 }
 
@@ -127,6 +130,7 @@ export interface AzureInitiative {
   managementGroupId: string;
   members: Array<AzureInitiativeMember>;
   name: string;
+  scopeKind?: AzureTargetKind | undefined;
   sourcePolicyIds: Array<string>;
 }
 
@@ -153,6 +157,11 @@ export type AzurePolicyRef = ({
   kind: "initiative";
   logicalId: string;
 });
+
+/**
+ * Azure Resource Manager scope level.
+ */
+export type AzureTargetKind = "management_group" | "subscription";
 
 /**
  * Exact `SchemaPack` provenance pinned into a compiled `PolicyBundle`.
