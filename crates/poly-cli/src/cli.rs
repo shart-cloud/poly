@@ -24,7 +24,12 @@ Commands:
   diff <old-bundle.json> <new-bundle.json>
                                  Semantic diff of two PolicyBundles (+ simulated behavior flips)
   check <input.ts|spec.json>     Day-2 health check: waiver expiry forecast & SCP byte budgets
-  import <file-or-dir>...        Audit legacy AWS SCP/RCP JSON and scaffold @poly/dsl TypeScript
+  import <file-or-dir>... [--cloud aws|azure|gcp]
+                                 Audit exported AWS SCP/RCP, Azure Policy, or GCP Org Policy JSON
+                                 and scaffold @poly/dsl TypeScript
+  drift <bundle.json> <snapshot.json>
+                                 Detect drift between a compiled PolicyBundle and a live cloud
+                                 snapshot (live-snapshot.v1)
 
 Global options:
   -h, --help       Print help (also `<command> --help`)
@@ -100,25 +105,54 @@ Options:
 pub const IMPORT_USAGE: &str = "\
 Usage: poly import <file-or-dir>... [options]
 
-Inspect legacy AWS SCP/RCP JSON documents for byte budgets, missing break-glass
-exclusions, and live AWS SAR drift, lifting recognized guardrails into @poly/dsl.
+Audit exported cloud policy JSON and lift recognized guardrails into @poly/dsl:
+  --cloud aws    legacy AWS SCP/RCP documents (byte budgets, missing break-glass
+                 exclusions, live AWS SAR drift)
+  --cloud azure  Azure Policy assignments/definitions (`az policy assignment list`,
+                 ARM JSON): built-in GUIDs, field aliases, DoNotEnforce/audit effects
+  --cloud gcp    GCP Org Policy v2 policies and custom constraints
+                 (`gcloud org-policies list --format=json`): dryRunSpec, CEL errors
 Directories contribute every *.json file they contain, sorted by filename.
 
 Options:
+  --cloud <aws|azure|gcp>        Source cloud of the exported documents (default: aws)
   --out <file.ts>                Write generated @poly/dsl TypeScript to <file.ts>
-  --rcp                          Treat input documents as AWS Resource Control Policies (RCPs)
   --scope <name>                 Target logical scope in generated OrgGraph (default: root)
-  --target-id <id>               AWS root, OU, or account ID for the scope (default: r-0000)
-  --org-id <o-...>               AWS Organizations ID for generated OrgGraph
-  --break-glass <arn>            Break-glass principal ARN pattern (repeatable; replaces default)
-  --schemas <file>               SchemaPack snapshot for AWS SAR audit (default: schemas/snapshots/schema-pack.v1.json)
-  --no-schemas                   Skip AWS SAR schema audit
+  --target-id <id>               Target bound to the scope (alias: --target):
+                                   aws:   root, OU, or account ID (default: r-0000)
+                                   azure: management group id or /subscriptions/<id>
+                                          (default: mg-root)
+                                   gcp:   organizations/<id>, folders/<id>, or projects/<id>
+                                          (default: organizations/000000000000)
+  --target-kind <kind>           azure: management-group|subscription;
+                                 gcp: organization|folder|project (inferred from
+                                 --target-id prefixes when omitted)
+  --break-glass <principal>      Break-glass principal (repeatable; replaces default):
+                                 AWS principal ARN pattern, Entra object id, or GCP member
+  --rcp                          aws only: treat inputs as Resource Control Policies (RCPs)
+  --org-id <o-...>               aws only: AWS Organizations ID for generated OrgGraph
+  --schemas <file>               SchemaPack snapshot for the schema audit (default: schemas/snapshots/schema-pack.v1.json)
+  --no-schemas                   Skip the SchemaPack audit
   --format <text|markdown|json>  Audit report format on stdout (default: text)
   --strict                       Exit 1 if any audit warnings are found (errors always exit 1)
 
 Exit status is 1 when the audit finds errors (e.g. a legacy wildcard Deny with no
-break-glass exclusion), but --out is still written whenever at least one policy was
-imported: the generated file configures org.breakGlass, so compiling it fixes the risk.
+break-glass exclusion, or malformed JSON), but --out is still written whenever at least
+one policy was imported: compiling the generated file applies org.breakGlass.
+";
+
+pub const DRIFT_USAGE: &str = "\
+Usage: poly drift <bundle.json> <snapshot.json> [options]
+
+Compare a compiled PolicyBundle (desired state) against a live-snapshot.v1 JSON export
+of AWS Organizations, Azure Policy, and GCP Org Policy state (observed state), reporting
+missing, content-drifted, attachment-drifted, exemption-drifted, and unmanaged policies.
+
+Options:
+  --format <text|markdown|json>  Output format (default: text)
+  --fail-on-drift                Exit 1 if any drift is reported (default: report only, exit 0)
+  --no-unmanaged                 Omit unmanaged (shadow / click-ops) cloud policies
+  --include-unmanaged            Report unmanaged cloud policies (default)
 ";
 
 /// Malformed command-line invocation.
@@ -215,19 +249,81 @@ pub struct CheckArgs {
     pub format: OutputFormat,
 }
 
+/// Source cloud of `poly import` inputs.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Cloud {
+    #[default]
+    Aws,
+    Azure,
+    Gcp,
+}
+
+impl Cloud {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aws => "aws",
+            Self::Azure => "azure",
+            Self::Gcp => "gcp",
+        }
+    }
+}
+
+/// Hierarchy level of the `poly import --target-id` binding (Azure / GCP only).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    ManagementGroup,
+    Subscription,
+    Organization,
+    Folder,
+    Project,
+}
+
+impl TargetKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManagementGroup => "management-group",
+            Self::Subscription => "subscription",
+            Self::Organization => "organization",
+            Self::Folder => "folder",
+            Self::Project => "project",
+        }
+    }
+
+    const fn cloud(self) -> Cloud {
+        match self {
+            Self::ManagementGroup | Self::Subscription => Cloud::Azure,
+            Self::Organization | Self::Folder | Self::Project => Cloud::Gcp,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportArgs {
+    pub cloud: Cloud,
     pub inputs: Vec<PathBuf>,
     pub out: Option<PathBuf>,
     pub rcp: bool,
     pub scope: Option<String>,
+    /// AWS: raw `--target-id`. Azure / GCP: normalized id (prefix handling applied) whose
+    /// level is `target_kind`.
     pub target_id: Option<String>,
+    /// Resolved level of `target_id` (always `None` for AWS or when no target was given).
+    pub target_kind: Option<TargetKind>,
     pub org_id: Option<String>,
     pub break_glass: Vec<String>,
     pub schemas: Option<PathBuf>,
     pub no_schemas: bool,
     pub format: OutputFormat,
     pub strict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriftArgs {
+    pub bundle: PathBuf,
+    pub snapshot: PathBuf,
+    pub format: OutputFormat,
+    pub fail_on_drift: bool,
+    pub no_unmanaged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +337,7 @@ pub enum Command {
     Diff(DiffArgs),
     Check(CheckArgs),
     Import(ImportArgs),
+    Drift(DriftArgs),
 }
 
 /// Parse `argv` (excluding the program name).
@@ -258,6 +355,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         "diff" => parse_diff(rest),
         "check" => parse_check(rest),
         "import" => parse_import(rest),
+        "drift" => parse_drift(rest),
         other => Err(usage(format!("unknown command `{other}`"), USAGE)),
     }
 }
@@ -609,13 +707,164 @@ fn parse_check(args: &[String]) -> Result<Command, UsageError> {
     }))
 }
 
+fn parse_cloud(raw: Option<&str>) -> Result<Cloud, UsageError> {
+    match raw.unwrap_or("aws") {
+        "aws" => Ok(Cloud::Aws),
+        "azure" => Ok(Cloud::Azure),
+        "gcp" => Ok(Cloud::Gcp),
+        other => Err(usage(
+            format!("unknown --cloud `{other}` (expected aws, azure, or gcp)"),
+            IMPORT_USAGE,
+        )),
+    }
+}
+
+fn parse_target_kind(raw: Option<&str>, cloud: Cloud) -> Result<Option<TargetKind>, UsageError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let kind = match raw.to_ascii_lowercase().replace('_', "-").as_str() {
+        "management-group" | "managementgroup" | "mg" => TargetKind::ManagementGroup,
+        "subscription" | "sub" => TargetKind::Subscription,
+        "organization" | "org" => TargetKind::Organization,
+        "folder" => TargetKind::Folder,
+        "project" => TargetKind::Project,
+        _ => {
+            return Err(usage(
+                format!("unknown --target-kind `{raw}`"),
+                IMPORT_USAGE,
+            ));
+        }
+    };
+    match cloud {
+        Cloud::Aws => Err(usage(
+            "--target-kind is only supported with --cloud azure or --cloud gcp",
+            IMPORT_USAGE,
+        )),
+        _ if kind.cloud() != cloud => Err(usage(
+            format!(
+                "--target-kind `{}` is not valid for --cloud {} (expected {})",
+                kind.as_str(),
+                cloud.as_str(),
+                if cloud == Cloud::Azure {
+                    "management-group or subscription"
+                } else {
+                    "organization, folder, or project"
+                }
+            ),
+            IMPORT_USAGE,
+        )),
+        _ => Ok(Some(kind)),
+    }
+}
+
+/// `prefix` matched ASCII-case-insensitively; returns the remainder.
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        text.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn conflicting_target(raw: &str, inferred: TargetKind, explicit: TargetKind) -> UsageError {
+    usage(
+        format!(
+            "--target-id `{raw}` is a {} but --target-kind is `{}`",
+            inferred.as_str(),
+            explicit.as_str()
+        ),
+        IMPORT_USAGE,
+    )
+}
+
+/// Normalize an Azure `--target-id`: `/subscriptions/<id>` is a subscription and
+/// `/providers/Microsoft.Management/managementGroups/<id>` a management group (prefixes
+/// stripped); bare ids take `--target-kind` (default: management group).
+fn resolve_azure_target(
+    raw: &str,
+    explicit: Option<TargetKind>,
+) -> Result<(TargetKind, String), UsageError> {
+    const SUBSCRIPTION: &str = "/subscriptions/";
+    const MANAGEMENT_GROUP: &str = "/providers/Microsoft.Management/managementGroups/";
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (inferred, id) = if let Some(rest) = strip_prefix_ci(trimmed, SUBSCRIPTION) {
+        (Some(TargetKind::Subscription), rest)
+    } else if let Some(rest) = strip_prefix_ci(trimmed, MANAGEMENT_GROUP) {
+        (Some(TargetKind::ManagementGroup), rest)
+    } else {
+        (None, trimmed)
+    };
+    if id.is_empty() || id.contains('/') {
+        return Err(usage(
+            format!(
+                "--target-id `{raw}` is not a management group id, subscription id, \
+                 or /subscriptions/<id> / {MANAGEMENT_GROUP}<id> scope"
+            ),
+            IMPORT_USAGE,
+        ));
+    }
+    let kind = match (inferred, explicit) {
+        (Some(inferred), Some(explicit)) if inferred != explicit => {
+            return Err(conflicting_target(raw, inferred, explicit));
+        }
+        (Some(kind), _) | (None, Some(kind)) => kind,
+        (None, None) => TargetKind::ManagementGroup,
+    };
+    Ok((kind, id.to_owned()))
+}
+
+/// Normalize a GCP `--target-id`: the `organizations/`, `folders/`, or `projects/` prefix
+/// determines the level; bare ids take `--target-kind` (default: organization) and gain the
+/// matching prefix.
+fn resolve_gcp_target(
+    raw: &str,
+    explicit: Option<TargetKind>,
+) -> Result<(TargetKind, String), UsageError> {
+    const PREFIXES: [(&str, TargetKind); 3] = [
+        ("organizations/", TargetKind::Organization),
+        ("folders/", TargetKind::Folder),
+        ("projects/", TargetKind::Project),
+    ];
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (inferred, id) = PREFIXES
+        .iter()
+        .find_map(|(prefix, kind)| trimmed.strip_prefix(prefix).map(|rest| (Some(*kind), rest)))
+        .unwrap_or((None, trimmed));
+    if id.is_empty() || id.contains('/') {
+        return Err(usage(
+            format!(
+                "--target-id `{raw}` is not an organizations/<id>, folders/<id>, or projects/<id> \
+                 resource name"
+            ),
+            IMPORT_USAGE,
+        ));
+    }
+    let kind = match (inferred, explicit) {
+        (Some(inferred), Some(explicit)) if inferred != explicit => {
+            return Err(conflicting_target(raw, inferred, explicit));
+        }
+        (Some(kind), _) | (None, Some(kind)) => kind,
+        (None, None) => TargetKind::Organization,
+    };
+    let prefix = PREFIXES
+        .iter()
+        .find(|(_, k)| *k == kind)
+        .map_or("organizations/", |(p, _)| *p);
+    Ok((kind, format!("{prefix}{id}")))
+}
+
 fn parse_import(args: &[String]) -> Result<Command, UsageError> {
     let parsed = split_args(
         args,
         &[
+            "--cloud",
             "--out",
             "--scope",
             "--target-id",
+            "--target",
+            "--target-kind",
             "--org-id",
             "--break-glass",
             "--schemas",
@@ -633,7 +882,14 @@ fn parse_import(args: &[String]) -> Result<Command, UsageError> {
             IMPORT_USAGE,
         ));
     }
-    for flag in ["--scope", "--target-id", "--org-id", "--break-glass"] {
+    for flag in [
+        "--scope",
+        "--target-id",
+        "--target",
+        "--target-kind",
+        "--org-id",
+        "--break-glass",
+    ] {
         if parsed.all_values(flag).iter().any(|v| v.trim().is_empty()) {
             return Err(usage(
                 format!("option `{flag}` must not be empty"),
@@ -641,19 +897,90 @@ fn parse_import(args: &[String]) -> Result<Command, UsageError> {
             ));
         }
     }
+    let cloud = parse_cloud(parsed.value("--cloud"))?;
+    if cloud != Cloud::Aws {
+        let aws_only = [
+            ("--rcp", parsed.switch("--rcp")),
+            ("--org-id", parsed.value("--org-id").is_some()),
+        ];
+        if let Some((flag, _)) = aws_only.iter().find(|(_, used)| *used) {
+            return Err(usage(
+                format!(
+                    "option `{flag}` is only supported with --cloud aws (got --cloud {})",
+                    cloud.as_str()
+                ),
+                IMPORT_USAGE,
+            ));
+        }
+    }
+    let raw_target = match (parsed.value("--target-id"), parsed.value("--target")) {
+        (Some(_), Some(_)) => {
+            return Err(usage(
+                "use only one of --target-id and --target",
+                IMPORT_USAGE,
+            ));
+        }
+        (id, alias) => id.or(alias),
+    };
+    let explicit_kind = parse_target_kind(parsed.value("--target-kind"), cloud)?;
+    let (target_kind, target_id) = match (cloud, raw_target) {
+        (_, None) => (explicit_kind, None),
+        (Cloud::Aws, Some(raw)) => (None, Some(raw.to_owned())),
+        (Cloud::Azure, Some(raw)) => {
+            let (kind, id) = resolve_azure_target(raw, explicit_kind)?;
+            (Some(kind), Some(id))
+        }
+        (Cloud::Gcp, Some(raw)) => {
+            let (kind, id) = resolve_gcp_target(raw, explicit_kind)?;
+            (Some(kind), Some(id))
+        }
+    };
     let format = parse_format(parsed.value("--format"), &ALL_FORMATS, IMPORT_USAGE)?;
     Ok(Command::Import(ImportArgs {
+        cloud,
         inputs: parsed.positionals.iter().map(PathBuf::from).collect(),
         out: parsed.value("--out").map(PathBuf::from),
         rcp: parsed.switch("--rcp"),
         scope: parsed.value("--scope").map(str::to_owned),
-        target_id: parsed.value("--target-id").map(str::to_owned),
+        target_id,
+        target_kind,
         org_id: parsed.value("--org-id").map(str::to_owned),
         break_glass: parsed.all_values("--break-glass"),
         schemas: parsed.value("--schemas").map(PathBuf::from),
         no_schemas: parsed.switch("--no-schemas"),
         format,
         strict: parsed.switch("--strict"),
+    }))
+}
+
+fn parse_drift(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &["--format"],
+        &["--fail-on-drift", "--no-unmanaged", "--include-unmanaged"],
+        DRIFT_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(DRIFT_USAGE));
+    }
+    let mut positionals =
+        expect_positionals(&parsed, &["bundle.json", "snapshot.json"], DRIFT_USAGE)?;
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, DRIFT_USAGE)?;
+    let no_unmanaged = parsed.switch("--no-unmanaged");
+    if no_unmanaged && parsed.switch("--include-unmanaged") {
+        return Err(usage(
+            "--no-unmanaged and --include-unmanaged are mutually exclusive",
+            DRIFT_USAGE,
+        ));
+    }
+    let snapshot = positionals.remove(1);
+    let bundle = positionals.remove(0);
+    Ok(Command::Drift(DriftArgs {
+        bundle,
+        snapshot,
+        format,
+        fail_on_drift: parsed.switch("--fail-on-drift"),
+        no_unmanaged,
     }))
 }
 
@@ -820,6 +1147,8 @@ mod tests {
         let Ok(Command::Import(i)) = cmd else {
             panic!("expected import command, got {cmd:?}");
         };
+        assert_eq!(i.cloud, Cloud::Aws, "--cloud defaults to aws");
+        assert_eq!(i.target_kind, None);
         assert_eq!(i.inputs, vec![PathBuf::from("legacy.json")]);
         assert_eq!(i.out, None);
         assert!(!i.rcp && !i.no_schemas && !i.strict);
@@ -912,6 +1241,313 @@ mod tests {
         assert!(err.message.contains("<file-or-dir>"), "{}", err.message);
     }
 
+    fn import_args(items: &[&str]) -> ImportArgs {
+        let cmd = parse(&argv(items));
+        let Ok(Command::Import(i)) = cmd else {
+            panic!("expected import command for {items:?}, got {cmd:?}");
+        };
+        i
+    }
+
+    #[test]
+    fn parses_import_cloud_selection() {
+        assert_eq!(
+            import_args(&["import", "a.json", "--cloud", "aws"]).cloud,
+            Cloud::Aws
+        );
+        let az = import_args(&["import", "az/", "--cloud=azure", "--format", "markdown"]);
+        assert_eq!(az.cloud, Cloud::Azure);
+        assert_eq!(az.format, OutputFormat::Markdown);
+        assert_eq!((az.target_id, az.target_kind), (None, None));
+        let gcp = import_args(&[
+            "import",
+            "gcp/",
+            "--cloud",
+            "gcp",
+            "--break-glass",
+            "group:breakglass@example.com",
+            "--scope",
+            "org",
+            "--strict",
+        ]);
+        assert_eq!(gcp.cloud, Cloud::Gcp);
+        assert_eq!(gcp.break_glass, vec!["group:breakglass@example.com"]);
+        assert_eq!(gcp.scope.as_deref(), Some("org"));
+        assert!(gcp.strict);
+        // --target is an alias of --target-id, for every cloud.
+        let aws = import_args(&["import", "a.json", "--target", "ou-ab12-prod0001"]);
+        assert_eq!(aws.target_id.as_deref(), Some("ou-ab12-prod0001"));
+        assert_eq!(aws.target_kind, None);
+    }
+
+    #[test]
+    fn resolves_azure_import_targets() {
+        let cases: &[(&[&str], TargetKind, &str)] = &[
+            (
+                &["--target", "mg-prod"],
+                TargetKind::ManagementGroup,
+                "mg-prod",
+            ),
+            (
+                &[
+                    "--target",
+                    "/providers/Microsoft.Management/managementGroups/mg-corp/",
+                ],
+                TargetKind::ManagementGroup,
+                "mg-corp",
+            ),
+            (
+                &["--target-id", "/subscriptions/0000-1111"],
+                TargetKind::Subscription,
+                "0000-1111",
+            ),
+            (
+                &[
+                    "--target",
+                    "/SUBSCRIPTIONS/0000-1111",
+                    "--target-kind",
+                    "subscription",
+                ],
+                TargetKind::Subscription,
+                "0000-1111",
+            ),
+            (
+                &["--target", "0000-1111", "--target-kind=subscription"],
+                TargetKind::Subscription,
+                "0000-1111",
+            ),
+            (
+                &["--target", "mg-x", "--target-kind", "management_group"],
+                TargetKind::ManagementGroup,
+                "mg-x",
+            ),
+        ];
+        for (flags, kind, id) in cases {
+            let mut items = vec!["import", "az.json", "--cloud", "azure"];
+            items.extend_from_slice(flags);
+            let i = import_args(&items);
+            assert_eq!(i.target_kind, Some(*kind), "{flags:?}");
+            assert_eq!(i.target_id.as_deref(), Some(*id), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn resolves_gcp_import_targets() {
+        let cases: &[(&[&str], TargetKind, &str)] = &[
+            (
+                &["--target", "organizations/123456789012"],
+                TargetKind::Organization,
+                "organizations/123456789012",
+            ),
+            (
+                &["--target", "folders/42"],
+                TargetKind::Folder,
+                "folders/42",
+            ),
+            (
+                &["--target-id", "projects/my-proj"],
+                TargetKind::Project,
+                "projects/my-proj",
+            ),
+            (
+                &["--target", "123"],
+                TargetKind::Organization,
+                "organizations/123",
+            ),
+            (
+                &["--target", "42", "--target-kind", "folder"],
+                TargetKind::Folder,
+                "folders/42",
+            ),
+        ];
+        for (flags, kind, id) in cases {
+            let mut items = vec!["import", "gcp.json", "--cloud", "gcp"];
+            items.extend_from_slice(flags);
+            let i = import_args(&items);
+            assert_eq!(i.target_kind, Some(*kind), "{flags:?}");
+            assert_eq!(i.target_id.as_deref(), Some(*id), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_multicloud_import_invocations() {
+        let bad: &[(&[&str], &str)] = &[
+            (&["import", "a.json", "--cloud", "oci"], "unknown --cloud"),
+            (&["import", "a.json", "--cloud", "azure", "--rcp"], "--rcp"),
+            (&["import", "a.json", "--cloud", "gcp", "--rcp"], "--rcp"),
+            (
+                &["import", "a.json", "--cloud", "azure", "--org-id", "o-1"],
+                "--org-id",
+            ),
+            (
+                &["import", "a.json", "--cloud=gcp", "--org-id=o-1"],
+                "--org-id",
+            ),
+            (
+                &["import", "a.json", "--target-kind", "subscription"],
+                "--target-kind",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "azure",
+                    "--target-kind",
+                    "folder",
+                ],
+                "not valid for --cloud azure",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "gcp",
+                    "--target-kind",
+                    "subscription",
+                ],
+                "not valid for --cloud gcp",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "gcp",
+                    "--target-kind",
+                    "galaxy",
+                ],
+                "unknown --target-kind",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "azure",
+                    "--target",
+                    "/subscriptions/s-1",
+                    "--target-kind",
+                    "management-group",
+                ],
+                "is a subscription",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "gcp",
+                    "--target",
+                    "folders/1",
+                    "--target-kind",
+                    "project",
+                ],
+                "is a folder",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "gcp",
+                    "--target",
+                    "billingAccounts/1",
+                ],
+                "resource name",
+            ),
+            (
+                &[
+                    "import",
+                    "a.json",
+                    "--cloud",
+                    "azure",
+                    "--target",
+                    "/subscriptions/",
+                ],
+                "not a management group id",
+            ),
+            (
+                &["import", "a.json", "--target", "r-1", "--target-id", "r-2"],
+                "only one of",
+            ),
+            (&["import", "a.json", "--target="], "must not be empty"),
+        ];
+        for (args, needle) in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, IMPORT_USAGE, "{args:?}");
+            assert!(err.message.contains(needle), "{args:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn parses_drift_defaults_and_all_options() {
+        let cmd = parse(&argv(&["drift", "bundle.json", "snapshot.json"]));
+        let Ok(Command::Drift(d)) = cmd else {
+            panic!("expected drift command, got {cmd:?}");
+        };
+        assert_eq!(d.bundle, PathBuf::from("bundle.json"));
+        assert_eq!(d.snapshot, PathBuf::from("snapshot.json"));
+        assert_eq!(d.format, OutputFormat::Text);
+        assert!(!d.fail_on_drift && !d.no_unmanaged);
+
+        let cmd = parse(&argv(&[
+            "drift",
+            "b.json",
+            "s.json",
+            "--format=markdown",
+            "--fail-on-drift",
+            "--no-unmanaged",
+        ]));
+        let Ok(Command::Drift(d)) = cmd else {
+            panic!("expected drift command, got {cmd:?}");
+        };
+        assert_eq!(d.format, OutputFormat::Markdown);
+        assert!(d.fail_on_drift && d.no_unmanaged);
+
+        let cmd = parse(&argv(&[
+            "drift",
+            "b.json",
+            "s.json",
+            "--include-unmanaged",
+            "--format",
+            "json",
+        ]));
+        let Ok(Command::Drift(d)) = cmd else {
+            panic!("expected drift command, got {cmd:?}");
+        };
+        assert_eq!(d.format, OutputFormat::Json);
+        assert!(!d.no_unmanaged);
+    }
+
+    #[test]
+    fn rejects_bad_drift_invocations() {
+        let bad: &[&[&str]] = &[
+            &["drift"],
+            &["drift", "b.json"],
+            &["drift", "b.json", "s.json", "extra.json"],
+            &["drift", "b.json", "s.json", "--format", "yaml"],
+            &["drift", "b.json", "s.json", "--fail-on-drift=yes"],
+            &["drift", "b.json", "s.json", "--bogus"],
+            &[
+                "drift",
+                "b.json",
+                "s.json",
+                "--no-unmanaged",
+                "--include-unmanaged",
+            ],
+        ];
+        for args in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, DRIFT_USAGE, "{args:?}");
+        }
+    }
+
     #[test]
     fn help_and_version() {
         assert_eq!(parse(&[]), Ok(Command::Help(USAGE)));
@@ -932,7 +1568,15 @@ mod tests {
             parse(&argv(&["import", "--help"])),
             Ok(Command::Help(IMPORT_USAGE))
         );
+        assert_eq!(
+            parse(&argv(&["drift", "--help"])),
+            Ok(Command::Help(DRIFT_USAGE))
+        );
         assert!(USAGE.contains("import <file-or-dir>..."));
+        assert!(USAGE.contains("--cloud aws|azure|gcp"));
+        assert!(USAGE.contains("drift <bundle.json> <snapshot.json>"));
+        assert!(IMPORT_USAGE.contains("--cloud <aws|azure|gcp>"));
+        assert!(DRIFT_USAGE.contains("--fail-on-drift"));
         assert!(USAGE.contains("Usage: poly <command>"));
         assert_eq!(BIN, "poly");
     }

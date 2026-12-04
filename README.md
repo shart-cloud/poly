@@ -101,7 +101,7 @@ export default definePolicySet({ org, policies: baseline.policies });
 
 Azure targets may be `management_group` or `subscription` scopes (`{ kind: "subscription", id: "00000000-0000-0000-0000-000000000000" }`); add `protectAwsRoleCreation: true` to `breakGlass` to lock down creation of roles matching your break-glass ARNs.
 
-Compile, simulate, diff, check, import legacy SCPs, and emit Terraform via the `poly` CLI:
+Compile, simulate, diff, check, import existing AWS/Azure/GCP guardrails, detect live drift, and emit Terraform via the `poly` CLI:
 
 ```bash
 # Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON (--balance: even SCP headroom)
@@ -119,6 +119,17 @@ poly check policies.ts --now 2026-12-02T00:00:00Z --warn-expiring-days 30 --bala
 
 # Audit legacy AWS SCP/RCP JSON (byte budgets, break-glass, SAR drift) and scaffold @poly/dsl TypeScript
 poly import legacy-scps/ --out migrated.ts --format markdown
+
+# Import exported Azure Policy assignments/definitions (`az policy assignment list`, ARM JSON)
+poly import --cloud azure azure-export/ --target /providers/Microsoft.Management/managementGroups/mg-corp \
+  --break-glass 11111111-2222-3333-4444-555555555555 --out migrated-az.ts --format markdown
+
+# Import exported GCP Org Policies + custom constraints (`gcloud org-policies list --format=json`)
+poly import --cloud gcp gcp-export/ --target organizations/123456789012 --out migrated-gcp.ts --format json
+
+# Drift: compare a compiled bundle against a live-snapshot.v1 export of AWS/Azure/GCP state
+# (missing, weakened, detached, re-exempted, and unmanaged shadow policies; --no-unmanaged to skip shadows)
+poly drift ./dist/policy-bundle.v1.json live-snapshot.json --format markdown --fail-on-drift
 
 # Launch the interactive browser WASM playground (13 presets, 126 live conformance vectors)
 make playground
@@ -152,7 +163,7 @@ steps:
 | `crates/poly-sim` | Pure Sans-IO offline AWS IAM/SCP/RCP, Azure Policy, GCP Org Policy, and CEL conformance simulator |
 | `crates/poly-emit-tf` | Deterministic Terraform / OpenTofu JSON (`*.tf.json`) emitter consuming `PolicyBundle` only |
 | `crates/poly-wasm` | `wasm-bindgen` browser bridge for `@poly/playground` |
-| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `import`, `coverage`, `schemas fetch`) + executable architecture guardrails |
+| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `import --cloud aws\|azure\|gcp`, `drift`, `coverage`, `schemas fetch`) + executable architecture guardrails |
 | `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>` and call-site `sourceSpan` |
 | `packages/packs` | `@poly/packs` — composable FINOS CCC & CIS Cloud Foundations preventive baselines |
 | `packages/pulumi` | `@poly/pulumi` — Pulumi `PolyGuardrails` `ComponentResource` adapter |

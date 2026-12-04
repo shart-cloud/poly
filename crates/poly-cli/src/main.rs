@@ -5,7 +5,7 @@
 //!
 //! Exit codes: `0` success, `1` compile errors / failed vectors / diff regressions
 //! (`--fail-on-regression`) / check or import audit errors (or warnings with `--strict`) /
-//! operating errors,
+//! detected drift (`poly drift --fail-on-drift`) / operating errors,
 //! `2` usage errors.
 
 mod cli;
@@ -36,6 +36,7 @@ fn json_requested(cmd: &Command) -> bool {
         Command::Diff(a) => a.format,
         Command::Check(a) => a.format,
         Command::Import(a) => a.format,
+        Command::Drift(a) => a.format,
         Command::Help(_) | Command::Version | Command::SchemasFetch(_) => OutputFormat::Text,
     };
     format == OutputFormat::Json
@@ -81,6 +82,7 @@ fn main() -> ExitCode {
         Command::Diff(a) => commands::diff(a),
         Command::Check(a) => commands::check(a),
         Command::Import(a) => commands::import(a),
+        Command::Drift(a) => commands::drift(a),
     };
 
     match result {

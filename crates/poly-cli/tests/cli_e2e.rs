@@ -2,8 +2,10 @@
 //! `.ts` DSL -> Bun -> `PolicySpec` -> core -> `PolicyBundle` / `coverage.json` / Terraform,
 //! fail-closed diagnostics, simulation of the Golden 5 conformance suites, coverage tables,
 //! semantic bundle diffs with behavior flips (`poly diff`), Day-2 health checks (`poly check`),
-//! legacy AWS SCP/RCP import -> generated `@poly/dsl` -> compile round trips (`poly import`),
-//! and a standalone copy of the binary run outside the repo (embedded SchemaPack + evaluator).
+//! legacy AWS SCP/RCP, Azure Policy, and GCP Org Policy import -> generated `@poly/dsl` ->
+//! compile round trips (`poly import --cloud aws|azure|gcp`), desired-vs-observed drift
+//! detection (`poly drift`), and a standalone copy of the binary run outside the repo
+//! (embedded SchemaPack + evaluator).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -512,7 +514,10 @@ fn diff_golden_01_vs_02_in_text_markdown_and_json() {
     assert!(txt.contains("AWS policy bytes +4,544B"), "{txt}");
     assert!(txt.contains("~ aws_scp_r_ab12_slot_0"), "{txt}");
     assert!(txt.contains("+ aws_scp_r_ab12_slot_1"), "{txt}");
-    assert!(txt.contains("+ sid DenyS3PublicCannedAclAfterWaiver"), "{txt}");
+    assert!(
+        txt.contains("+ sid DenyS3PublicCannedAclAfterWaiver"),
+        "{txt}"
+    );
     assert!(txt.contains("- sid RestrictRegionsGlobal"), "{txt}");
     assert!(txt.contains("+ aws_rcp_r_ab12_slot_0"), "{txt}");
 
@@ -1512,12 +1517,23 @@ fn standalone_binary_outside_repo_uses_embedded_schemas_and_inline_evaluator() {
     let poly = dir.join("poly");
     fs::copy(env!("CARGO_BIN_EXE_poly"), &poly).unwrap_or_else(|e| panic!("copy poly binary: {e}"));
     let run_standalone = |args: &[&str]| -> Output {
-        Command::new(&poly)
-            .args(args)
-            .current_dir(&dir)
-            .env_remove("POLY_DSL_EVAL")
-            .output()
-            .unwrap_or_else(|e| panic!("failed to spawn standalone poly {args:?}: {e}"))
+        // On Linux, copying an executable while sibling test threads fork() can transiently
+        // return ETXTBSY (ExecutableFileBusy) until the forked child completes exec().
+        for attempt in 0..10 {
+            match Command::new(&poly)
+                .args(args)
+                .current_dir(&dir)
+                .env_remove("POLY_DSL_EVAL")
+                .output()
+            {
+                Ok(out) => return out,
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => panic!("failed to spawn standalone poly {args:?}: {err}"),
+            }
+        }
+        unreachable!("retry loop always returns or panics")
     };
 
     let version = run_standalone(&["--version"]);
@@ -1609,4 +1625,614 @@ fn standalone_binary_outside_repo_uses_embedded_schemas_and_inline_evaluator() {
     );
 
     fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+}
+
+// ---------------------------------------------------------------------------
+// poly import --cloud azure|gcp
+// ---------------------------------------------------------------------------
+
+const AZURE_BREAK_GLASS: &str = "11111111-2222-3333-4444-555555555555";
+const AZURE_MG_SCOPE: &str = "/providers/Microsoft.Management/managementGroups/mg-corp";
+const GCP_ORG: &str = "organizations/123456789012";
+const GCP_BREAK_GLASS: &str =
+    "serviceAccount:org-breakglass@security-admin.iam.gserviceaccount.com";
+
+fn write_json_file(dir: &Path, name: &str, value: &serde_json::Value) -> PathBuf {
+    let path = dir.join(name);
+    let raw = serde_json::to_string_pretty(value).unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    fs::write(&path, raw).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    path
+}
+
+/// Flattened `az policy assignment list` entry at the `mg-corp` management group.
+fn azure_assignment(
+    name: &str,
+    definition_id: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "displayName": name,
+        "type": "Microsoft.Authorization/policyAssignments",
+        "id": format!("{AZURE_MG_SCOPE}/providers/Microsoft.Authorization/policyAssignments/{name}"),
+        "scope": AZURE_MG_SCOPE,
+        "policyDefinitionId": definition_id,
+        "enforcementMode": "Default",
+        "parameters": params,
+    })
+}
+
+fn azure_custom_id(name: &str) -> String {
+    format!("{AZURE_MG_SCOPE}/providers/Microsoft.Authorization/policyDefinitions/{name}")
+}
+
+/// ARM-shaped custom `deny` definition on storage accounts.
+fn azure_storage_deny(name: &str, condition: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "id": azure_custom_id(name),
+        "type": "Microsoft.Authorization/policyDefinitions",
+        "properties": {
+            "displayName": name,
+            "policyType": "Custom",
+            "mode": "Indexed",
+            "parameters": {},
+            "policyRule": {
+                "if": { "allOf": [
+                    { "field": "type", "equals": "Microsoft.Storage/storageAccounts" },
+                    condition
+                ]},
+                "then": { "effect": "deny" }
+            }
+        }
+    })
+}
+
+fn write_azure_export(dir: &Path) {
+    fs::create_dir_all(dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+    write_json_file(
+        dir,
+        "01-assignments.json",
+        &serde_json::json!({ "value": [
+            azure_assignment(
+                "allowed-regions",
+                "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c",
+                serde_json::json!({ "listOfAllowedLocations": { "value": ["eastus", "westus2"] } }),
+            ),
+            azure_assignment("deny-http-storage", &azure_custom_id("deny-http-storage"), serde_json::json!({})),
+            azure_assignment("deny-legacy-tls", &azure_custom_id("DenyLegacyTls"), serde_json::json!({})),
+        ]}),
+    );
+    write_json_file(
+        dir,
+        "02-definitions.json",
+        &serde_json::json!([
+            azure_storage_deny(
+                "deny-http-storage",
+                serde_json::json!({
+                    "field": "Microsoft.Storage/storageAccounts/supportsHttpsTrafficOnly",
+                    "notEquals": true
+                }),
+            ),
+            azure_storage_deny(
+                "DenyLegacyTls",
+                serde_json::json!({
+                    "field": "Microsoft.Storage/storageAccounts/minimumTlsVersion",
+                    "notEquals": "TLS1_2"
+                }),
+            ),
+        ]),
+    );
+    fs::write(dir.join("NOTES.txt"), "az policy export\n")
+        .unwrap_or_else(|e| panic!("write NOTES.txt: {e}"));
+}
+
+fn compile_generated(project: &Path, ts: &Path, dist: &Path) -> PolicyBundle {
+    let out = run(
+        &[
+            "compile",
+            &path_str(ts),
+            "--now",
+            NOW,
+            "--emit",
+            "all",
+            "--out",
+            &path_str(dist),
+        ],
+        project,
+    );
+    assert_exit(&out, 0, &format!("compile {}", ts.display()));
+    let bundle: PolicyBundle = read_json(&dist.join("policy-bundle.v1.json"));
+    assert_eq!(bundle.schema_version, poly_ir::POLICY_BUNDLE_VERSION);
+    bundle
+}
+
+#[test]
+fn import_azure_policies_and_compile_generated_ts_end_to_end() {
+    let project = fresh_dir("import-azure-roundtrip");
+    link_dsl_package(&project);
+    let export = project.join("azure-export");
+    write_azure_export(&export);
+
+    let migrated = project.join("migrated-az.ts");
+    let out = run(
+        &[
+            "import",
+            "--cloud",
+            "azure",
+            "azure-export",
+            "--out",
+            "migrated-az.ts",
+            "--break-glass",
+            AZURE_BREAK_GLASS,
+            "--format",
+            "markdown",
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "import --cloud azure");
+    let md = text(&out.stdout);
+    assert!(md.starts_with("# Poly Azure import report"), "{md}");
+    assert!(md.contains("| 01-assignments.json |"), "{md}");
+    assert!(md.contains("| 02-definitions.json |"), "{md}");
+    assert!(
+        !md.contains("NOTES.txt"),
+        "non-JSON files are ignored: {md}"
+    );
+    assert!(md.contains("`restrict-regions`"), "{md}");
+    assert!(md.contains("`require-tls-in-transit`"), "{md}");
+    assert!(md.contains("escape hatch `azure_policy`"), "{md}");
+    assert!(md.contains("0 error(s), 0 warning(s)"), "{md}");
+    assert!(text(&out.stderr).contains("wrote migrated-az.ts"));
+
+    let ts = fs::read_to_string(&migrated).unwrap_or_else(|e| panic!("read migrated-az.ts: {e}"));
+    assert!(ts.contains("poly import --cloud azure"), "{ts}");
+    assert!(
+        ts.contains(&format!("azurePrincipalIds: [\"{AZURE_BREAK_GLASS}\"]")),
+        "{ts}"
+    );
+    assert!(
+        ts.contains("{ kind: \"management_group\", id: \"mg-corp\" }"),
+        "{ts}"
+    );
+    assert!(ts.contains("controls.restrictRegions("), "{ts}");
+    assert!(ts.contains("escapeHatch.azurePolicy("), "{ts}");
+
+    let dist = project.join("dist");
+    let bundle = compile_generated(&project, &migrated, &dist);
+    assert!(!bundle.azure.assignments.is_empty(), "no Azure assignments");
+    assert!(
+        bundle
+            .azure
+            .custom_definitions
+            .iter()
+            .any(|d| d.policy_rule.to_string().contains("minimumTlsVersion")),
+        "escape-hatch rule survives compilation"
+    );
+    let tf_main = dist.join("tf/azure/main.tf.json");
+    let tf: serde_json::Value = read_json(&tf_main);
+    assert!(tf.get("resource").is_some(), "{tf:#}");
+    assert!(!dist.join("tf/aws").exists() && !dist.join("tf/gcp").exists());
+
+    // Exit-code parity: malformed input is an audit error (exit 1) and `--strict` fails on
+    // warnings (a `DoNotEnforce` assignment), but plain runs with warnings still pass.
+    let broken = project.join("broken");
+    fs::create_dir_all(&broken).unwrap_or_else(|e| panic!("create broken: {e}"));
+    fs::write(broken.join("bad.json"), "{ not json").unwrap_or_else(|e| panic!("write: {e}"));
+    let out = run(
+        &["import", "--cloud", "azure", "broken", "--format", "json"],
+        &project,
+    );
+    assert_exit(&out, 1, "import --cloud azure malformed JSON");
+    let report = import_json(&out);
+    assert_eq!(report["summary"]["hasErrors"], true, "{report:#}");
+    assert_eq!(finding_kinds(&report), ["invalid_document"]);
+
+    let mut dne = azure_assignment(
+        "tags",
+        "/providers/Microsoft.Authorization/policyDefinitions/871b6d14-10aa-478d-b590-94f262ecfa99",
+        serde_json::json!({ "tagName": { "value": "env" } }),
+    );
+    dne["enforcementMode"] = serde_json::json!("DoNotEnforce");
+    let dne_path = write_json_file(&project, "dne.json", &serde_json::json!([dne]));
+    let args = [
+        "import",
+        "--cloud",
+        "azure",
+        &path_str(&dne_path),
+        "--format",
+        "json",
+    ];
+    let out = run(&args, &project);
+    assert_exit(&out, 0, "import --cloud azure DoNotEnforce (warning)");
+    assert_eq!(finding_kinds(&import_json(&out)), ["non_preventive_effect"]);
+    let strict = [&args[..], &["--strict"]].concat();
+    assert_exit(&run(&strict, &project), 1, "import --cloud azure --strict");
+
+    // AWS-only flags are usage errors for other clouds.
+    let out = run(
+        &["import", "--cloud", "azure", "azure-export", "--rcp"],
+        &project,
+    );
+    assert_exit(&out, 2, "--rcp with --cloud azure");
+    assert!(text(&out.stderr).contains("only supported with --cloud aws"));
+    let out = run(
+        &["import", "--cloud", "gcp", "x.json", "--org-id", "o-1"],
+        &project,
+    );
+    assert_exit(&out, 2, "--org-id with --cloud gcp");
+    assert_exit(
+        &run(&["import", "--cloud", "oci", "x.json"], &project),
+        2,
+        "unknown --cloud",
+    );
+}
+
+#[test]
+fn import_gcp_policies_and_compile_generated_ts_end_to_end() {
+    let project = fresh_dir("import-gcp-roundtrip");
+    link_dsl_package(&project);
+    let export = project.join("gcp-export");
+    fs::create_dir_all(&export).unwrap_or_else(|e| panic!("create gcp-export: {e}"));
+    let policy = |constraint: &str, rules: serde_json::Value| {
+        serde_json::json!({
+            "name": format!("{GCP_ORG}/policies/{constraint}"),
+            "etag": "BwYabc123=",
+            "spec": { "rules": rules },
+        })
+    };
+    write_json_file(
+        &export,
+        "01-org-policies.json",
+        &serde_json::json!([
+            policy(
+                "gcp.resourceLocations",
+                serde_json::json!([{ "values": { "allowedValues": ["in:us-east1-locations"] } }])
+            ),
+            policy(
+                "storage.publicAccessPrevention",
+                serde_json::json!([{ "enforce": true }])
+            ),
+            policy(
+                "custom.requireCmk",
+                serde_json::json!([{ "enforce": true }])
+            ),
+            policy(
+                "custom.gkeTeamLabel",
+                serde_json::json!([{ "enforce": true }])
+            ),
+        ]),
+    );
+    write_json_file(
+        &export,
+        "02-custom-constraints.json",
+        &serde_json::json!({ "customConstraints": [
+            {
+                "name": format!("{GCP_ORG}/customConstraints/custom.requireCmk"),
+                "resourceTypes": ["storage.googleapis.com/Bucket"],
+                "methodTypes": ["CREATE", "UPDATE"],
+                "condition": "!has(resource.encryption.defaultKmsKeyName) || resource.encryption.defaultKmsKeyName == \"\"",
+                "actionType": "DENY",
+                "displayName": "Require CMK"
+            },
+            {
+                "name": format!("{GCP_ORG}/customConstraints/custom.gkeTeamLabel"),
+                "resourceTypes": ["container.googleapis.com/Cluster"],
+                "methodTypes": ["CREATE"],
+                "condition": "!('team' in resource.resourceLabels)",
+                "actionType": "DENY",
+                "displayName": "GKE team label"
+            }
+        ]}),
+    );
+
+    let migrated = project.join("migrated-gcp.ts");
+    let out = run(
+        &[
+            "import",
+            "--cloud=gcp",
+            "gcp-export",
+            "--out",
+            "migrated-gcp.ts",
+            "--break-glass",
+            GCP_BREAK_GLASS,
+            "--format",
+            "json",
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "import --cloud gcp");
+    let report = import_json(&out);
+    assert_eq!(report["summary"]["hasErrors"], false, "{report:#}");
+    assert_eq!(report["summary"]["hasWarnings"], false, "{report:#}");
+    assert_eq!(report["summary"]["policiesRead"], 4, "{report:#}");
+    assert_eq!(report["summary"]["customConstraintsRead"], 2, "{report:#}");
+    assert_eq!(report["summary"]["liftedControls"], 3, "{report:#}");
+    assert_eq!(report["summary"]["escapeHatches"], 1, "{report:#}");
+    let names: Vec<&str> = report["documents"]
+        .as_array()
+        .map(|docs| docs.iter().filter_map(|d| d["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        names,
+        ["01-org-policies.json", "02-custom-constraints.json"]
+    );
+    assert_eq!(finding_kinds(&report), ["unsupported_pattern"]);
+
+    let ts = fs::read_to_string(&migrated).unwrap_or_else(|e| panic!("read migrated-gcp.ts: {e}"));
+    assert_eq!(report["generatedTs"].as_str(), Some(ts.as_str()));
+    assert!(
+        ts.contains(&format!("gcpPrincipals: [\"{GCP_BREAK_GLASS}\"]")),
+        "{ts}"
+    );
+    assert!(
+        ts.contains(&format!("{{ kind: \"organization\", id: \"{GCP_ORG}\" }}")),
+        "{ts}"
+    );
+    assert!(ts.contains("controls.restrictRegions("), "{ts}");
+    assert!(ts.contains("controls.requireCmkEncryption("), "{ts}");
+
+    let dist = project.join("dist");
+    let bundle = compile_generated(&project, &migrated, &dist);
+    assert!(!bundle.gcp.org_policies.is_empty(), "no GCP org policies");
+    assert!(
+        bundle
+            .gcp
+            .custom_constraints
+            .iter()
+            .any(|c| c.condition_cel.contains("resourceLabels")),
+        "escape-hatch CEL survives compilation"
+    );
+    let tf: serde_json::Value = read_json(&dist.join("tf/gcp/main.tf.json"));
+    assert!(tf.get("resource").is_some(), "{tf:#}");
+    assert!(!dist.join("tf/aws").exists() && !dist.join("tf/azure").exists());
+
+    // --target overrides the fallback organization for parentless documents; bad targets
+    // are usage errors.
+    let out = run(
+        &[
+            "import",
+            "--cloud",
+            "gcp",
+            "gcp-export",
+            "--target",
+            "folders/42",
+            "--format",
+            "text",
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "import --cloud gcp --target folders/42");
+    let out = run(
+        &[
+            "import",
+            "--cloud",
+            "gcp",
+            "gcp-export",
+            "--target",
+            "billingAccounts/1",
+        ],
+        &project,
+    );
+    assert_exit(&out, 2, "import --cloud gcp bad --target");
+
+    // dryRunSpec-only policies warn: exit 0 by default, exit 1 with --strict.
+    let dry = write_json_file(
+        &project,
+        "dry-run.json",
+        &serde_json::json!([{
+            "name": format!("{GCP_ORG}/policies/storage.publicAccessPrevention"),
+            "dryRunSpec": { "rules": [{ "enforce": true }] },
+        }]),
+    );
+    let args = [
+        "import",
+        "--cloud",
+        "gcp",
+        &path_str(&dry),
+        "--format",
+        "json",
+    ];
+    let out = run(&args, &project);
+    assert_exit(&out, 0, "import --cloud gcp dryRunSpec (warning)");
+    assert_eq!(finding_kinds(&import_json(&out)), ["dry_run_only"]);
+    let strict = [&args[..], &["--strict"]].concat();
+    assert_exit(&run(&strict, &project), 1, "import --cloud gcp --strict");
+}
+
+// ---------------------------------------------------------------------------
+// poly drift
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drift_in_sync_and_tampered_snapshots_with_fail_on_drift() {
+    use poly_core::drift::{LiveOrgSnapshot, ObservedAwsPolicy};
+    use poly_ir::{AwsPolicyType, AzureEnforcementMode};
+
+    let dir = fresh_dir("drift");
+    let golden = repo_root().join(GOLDEN_02_BUNDLE);
+    let bundle: PolicyBundle = read_json(&golden);
+    let golden = path_str(&golden);
+
+    // In sync: a snapshot generated from the bundle itself.
+    let mut snapshot = LiveOrgSnapshot::from_bundle(&bundle);
+    snapshot.captured_at_utc = Some(NOW.to_owned());
+    let clean = dir.join("snapshot-clean.json");
+    write_json_file(
+        &dir,
+        "snapshot-clean.json",
+        &serde_json::to_value(&snapshot).unwrap_or_default(),
+    );
+    let out = run(
+        &["drift", &golden, &path_str(&clean), "--fail-on-drift"],
+        &dir,
+    );
+    assert_exit(&out, 0, "drift in-sync --fail-on-drift");
+    assert!(
+        text(&out.stdout).starts_with("No drift detected"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // Tamper: drop an AWS SCP, stop enforcing the Azure assignment, add a shadow SCP.
+    let dropped = bundle
+        .aws
+        .scps
+        .last()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| panic!("golden 02 has AWS SCPs"));
+    snapshot.aws.policies.retain(|p| p.name != dropped);
+    let assignment = snapshot
+        .azure
+        .assignments
+        .first_mut()
+        .unwrap_or_else(|| panic!("golden 02 has an Azure assignment"));
+    assignment.enforcement_mode = AzureEnforcementMode::DoNotEnforce;
+    let assignment_name = assignment.name.clone();
+    snapshot.aws.policies.push(ObservedAwsPolicy {
+        name: "ShadowClickOpsDenyAll".to_owned(),
+        policy_type: AwsPolicyType::ServiceControlPolicy,
+        document_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#.to_owned(),
+        attached_target_ids: vec!["ou-shadow-0001".to_owned()],
+    });
+    let tampered = path_str(&write_json_file(
+        &dir,
+        "snapshot-tampered.json",
+        &serde_json::to_value(&snapshot).unwrap_or_default(),
+    ));
+
+    let out = run(&["drift", &golden, &tampered, "--format", "text"], &dir);
+    assert_exit(&out, 0, "drift tampered (report only)");
+    let txt = text(&out.stdout);
+    assert!(txt.starts_with("Drift detected:"), "{txt}");
+    assert!(txt.contains("missing_in_cloud"), "{txt}");
+    assert!(txt.contains(&dropped), "{txt}");
+    assert!(txt.contains("content_drifted"), "{txt}");
+    assert!(txt.contains(&assignment_name), "{txt}");
+    assert!(txt.contains("DoNotEnforce"), "{txt}");
+    assert!(txt.contains("unmanaged_in_cloud"), "{txt}");
+    assert!(txt.contains("ShadowClickOpsDenyAll"), "{txt}");
+    assert!(txt.contains(&format!("observed at {NOW}")), "{txt}");
+
+    let out = run(&["drift", &golden, &tampered, "--format", "markdown"], &dir);
+    assert_exit(&out, 0, "drift tampered markdown");
+    let md = text(&out.stdout);
+    assert!(md.starts_with("## Poly drift report"), "{md}");
+    assert!(md.contains("[!CAUTION]"), "{md}");
+    assert!(md.contains("ShadowClickOpsDenyAll"), "{md}");
+
+    let out = run(&["drift", &golden, &tampered, "--format", "json"], &dir);
+    assert_exit(&out, 0, "drift tampered json");
+    let report = import_json(&out);
+    assert_eq!(report["hasDrift"], true, "{report:#}");
+    assert_eq!(report["hasCriticalDrift"], true, "{report:#}");
+    assert_eq!(report["summary"]["missing"], 1, "{report:#}");
+    assert_eq!(report["summary"]["unmanaged"], 1, "{report:#}");
+    assert!(
+        report["summary"]["contentDrifted"].as_u64() >= Some(1),
+        "{report:#}"
+    );
+
+    let out = run(&["drift", &golden, &tampered, "--fail-on-drift"], &dir);
+    assert_exit(&out, 1, "drift tampered --fail-on-drift");
+
+    // --no-unmanaged omits the shadow policy but still reports managed drift.
+    let out = run(
+        &[
+            "drift",
+            &golden,
+            &tampered,
+            "--no-unmanaged",
+            "--format",
+            "json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "drift --no-unmanaged");
+    let report = import_json(&out);
+    assert_eq!(report["summary"]["unmanaged"], 0, "{report:#}");
+    assert!(!text(&out.stdout).contains("ShadowClickOpsDenyAll"));
+    assert!(
+        !finding_kinds(&report).contains(&"unmanaged_in_cloud".to_owned()),
+        "{report:#}"
+    );
+    assert_eq!(report["hasDrift"], true, "{report:#}");
+
+    // Only shadow policies: drift with defaults, no drift with --no-unmanaged.
+    let mut shadow_only = LiveOrgSnapshot::from_bundle(&bundle);
+    shadow_only.aws.policies.extend(
+        snapshot
+            .aws
+            .policies
+            .iter()
+            .filter(|p| p.name == "ShadowClickOpsDenyAll")
+            .cloned(),
+    );
+    let shadow = path_str(&write_json_file(
+        &dir,
+        "snapshot-shadow.json",
+        &serde_json::to_value(&shadow_only).unwrap_or_default(),
+    ));
+    assert_exit(
+        &run(&["drift", &golden, &shadow, "--fail-on-drift"], &dir),
+        1,
+        "shadow-only --fail-on-drift",
+    );
+    let out = run(
+        &[
+            "drift",
+            &golden,
+            &shadow,
+            "--fail-on-drift",
+            "--no-unmanaged",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "shadow-only --fail-on-drift --no-unmanaged");
+    assert!(text(&out.stdout).starts_with("No drift detected"));
+
+    // Missing / malformed inputs are operating errors (exit 1); bad usage is exit 2.
+    let out = run(
+        &["drift", &golden, "missing.json", "--format", "json"],
+        &dir,
+    );
+    assert_exit(&out, 1, "drift missing snapshot");
+    assert_eq!(import_json(&out)["error"]["kind"], "io");
+    let bad = write_json_file(&dir, "bad.json", &serde_json::json!({ "aws": "nope" }));
+    let out = run(&["drift", &golden, &path_str(&bad)], &dir);
+    assert_exit(&out, 1, "drift malformed snapshot");
+    assert!(
+        text(&out.stderr).contains("not a valid LiveOrgSnapshot"),
+        "{}",
+        text(&out.stderr)
+    );
+    let wrong = write_json_file(
+        &dir,
+        "wrong.json",
+        &serde_json::json!({ "schemaVersion": "live-snapshot.v0" }),
+    );
+    let out = run(&["drift", &golden, &path_str(&wrong)], &dir);
+    assert_exit(&out, 1, "drift wrong snapshot version");
+    assert!(
+        text(&out.stderr).contains("live-snapshot.v1"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = run(&["drift", &path_str(&clean), &path_str(&clean)], &dir);
+    assert_exit(&out, 1, "drift snapshot passed as bundle");
+    assert!(
+        text(&out.stderr).contains("PolicyBundle"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_exit(
+        &run(&["drift", &golden], &dir),
+        2,
+        "drift missing snapshot arg",
+    );
+    assert_exit(
+        &run(&["drift", &golden, &tampered, "--format", "yaml"], &dir),
+        2,
+        "drift bad --format",
+    );
 }

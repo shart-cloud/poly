@@ -9,10 +9,13 @@ use std::process::Command as Process;
 use poly_core::CompileOptions;
 use poly_core::check::{CheckOptions, CheckReport};
 use poly_core::diff::BehaviorFlip;
-use poly_core::import::{AwsImportInput, ImportOptions, ImportReport};
+use poly_core::drift::{DriftOptions, LIVE_SNAPSHOT_VERSION, LiveOrgSnapshot};
+use poly_core::import::{AwsImportInput, FindingSeverity, ImportOptions, ImportReport};
+use poly_core::import_azure::{AzureImportInput, AzureImportOptions, AzureImportReport};
+use poly_core::import_gcp::{GcpImportInput, GcpImportOptions, GcpImportReport};
 use poly_ir::{
-    COVERAGE_REPORT_VERSION, ConformanceSuite, CoverageReport, Lockfile, POLICY_BUNDLE_VERSION,
-    PolicyBundle, PolicySpec, SchemaPack,
+    AzureTargetKind, COVERAGE_REPORT_VERSION, ConformanceSuite, CoverageReport, GcpTargetKind,
+    Lockfile, POLICY_BUNDLE_VERSION, PolicyBundle, PolicySpec, SchemaPack,
 };
 use poly_schemas::{
     SchemaSourcesConfig, fetch_live_schema_pack, load_schema_snapshot, parse_schema_snapshot,
@@ -22,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::cli::{
-    CheckArgs, CompileArgs, CoverageArgs, DiffArgs, ImportArgs, OutputFormat, SchemasFetchArgs,
-    SimulateArgs,
+    CheckArgs, Cloud, CompileArgs, CoverageArgs, DiffArgs, DriftArgs, ImportArgs, OutputFormat,
+    SchemasFetchArgs, SimulateArgs, TargetKind,
 };
 use crate::format;
 
@@ -674,12 +677,23 @@ pub fn check(args: &CheckArgs) -> Result<Outcome, CliError> {
 // import
 // ---------------------------------------------------------------------------
 
-/// Expand each positional into legacy AWS policy documents (directories: sorted `*.json`).
-fn load_import_inputs(args: &ImportArgs) -> Result<Vec<AwsImportInput>, CliError> {
+/// One exported policy document read from disk (`name` is the file name).
+struct RawImportInput {
+    name: String,
+    document_json: String,
+}
+
+/// Expand each positional into exported policy documents (directories: sorted `*.json`).
+fn load_raw_import_inputs(args: &ImportArgs) -> Result<Vec<RawImportInput>, CliError> {
+    let what = match args.cloud {
+        Cloud::Aws => "AWS policy documents",
+        Cloud::Azure => "Azure Policy documents",
+        Cloud::Gcp => "GCP Org Policy documents",
+    };
     let mut inputs = Vec::new();
     for path in &args.inputs {
         let files = if path.is_dir() {
-            json_files_in(path, "AWS policy documents")?
+            json_files_in(path, what)?
         } else {
             vec![path.clone()]
         };
@@ -688,10 +702,9 @@ fn load_import_inputs(args: &ImportArgs) -> Result<Vec<AwsImportInput>, CliError
                 || file.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            inputs.push(AwsImportInput {
+            inputs.push(RawImportInput {
                 name,
                 document_json: read_text(&file)?,
-                is_rcp: args.rcp,
             });
         }
     }
@@ -714,6 +727,47 @@ fn import_options(args: &ImportArgs) -> ImportOptions {
     opts
 }
 
+fn azure_import_options(args: &ImportArgs) -> AzureImportOptions {
+    let mut opts = AzureImportOptions::default();
+    if let Some(scope) = &args.scope {
+        opts.target_scope.clone_from(scope);
+    }
+    if let Some(target_id) = &args.target_id {
+        opts.target_id.clone_from(target_id);
+    }
+    if let Some(kind) = args.target_kind {
+        opts.target_kind = match kind {
+            TargetKind::Subscription => AzureTargetKind::Subscription,
+            _ => AzureTargetKind::ManagementGroup,
+        };
+    }
+    if !args.break_glass.is_empty() {
+        opts.break_glass_principal_ids.clone_from(&args.break_glass);
+    }
+    opts
+}
+
+fn gcp_import_options(args: &ImportArgs) -> GcpImportOptions {
+    let mut opts = GcpImportOptions::default();
+    if let Some(scope) = &args.scope {
+        opts.target_scope.clone_from(scope);
+    }
+    if let Some(target_id) = &args.target_id {
+        opts.target_id.clone_from(target_id);
+    }
+    if let Some(kind) = args.target_kind {
+        opts.target_kind = match kind {
+            TargetKind::Folder => GcpTargetKind::Folder,
+            TargetKind::Project => GcpTargetKind::Project,
+            _ => GcpTargetKind::Organization,
+        };
+    }
+    if !args.break_glass.is_empty() {
+        opts.break_glass_principals.clone_from(&args.break_glass);
+    }
+    opts
+}
+
 /// `--out` is skipped only when nothing could be imported at all (e.g. every document is
 /// broken JSON). Audit errors on the legacy input (lockout risk, budget overflow) still write
 /// the migrated file: it configures `org.breakGlass`, which is the remediation.
@@ -721,27 +775,84 @@ const fn should_write_generated(report: &ImportReport) -> bool {
     !report.policies.is_empty() || !report.has_errors
 }
 
-pub fn import(args: &ImportArgs) -> Result<Outcome, CliError> {
-    let inputs = load_import_inputs(args)?;
-    let schemas = if args.no_schemas {
-        None
-    } else {
-        Some(load_cached_schema_pack(args.schemas.as_deref())?)
+/// Write `generated_ts` to `--out` unless nothing could be imported (see
+/// [`should_write_generated`]).
+fn write_generated(out: Option<&Path>, generated_ts: &str, write: bool) -> Result<(), CliError> {
+    let Some(out) = out else {
+        return Ok(());
     };
+    if write {
+        write_text(out, generated_ts)?;
+        eprintln!("poly import: wrote {}", out.display());
+    } else {
+        eprintln!(
+            "poly import: not writing {}: no policies could be imported",
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+/// Exit 1 on audit errors, or on warnings with `--strict` (shared by every cloud).
+fn audit_outcome<'a>(
+    severities: impl IntoIterator<Item = &'a FindingSeverity>,
+    strict: bool,
+) -> Outcome {
+    let mut failed = false;
+    for severity in severities {
+        failed |= *severity == FindingSeverity::Error
+            || (strict && *severity == FindingSeverity::Warning);
+    }
+    if failed {
+        Outcome::Failure
+    } else {
+        Outcome::Success
+    }
+}
+
+/// Print a cloud importer report, ensuring a trailing newline on stdout.
+fn print_report(rendered: String) {
+    if rendered.ends_with('\n') {
+        print!("{rendered}");
+    } else {
+        println!("{rendered}");
+    }
+}
+
+fn load_import_schemas(args: &ImportArgs) -> Result<Option<SchemaPack>, CliError> {
+    if args.no_schemas {
+        Ok(None)
+    } else {
+        load_cached_schema_pack(args.schemas.as_deref()).map(Some)
+    }
+}
+
+pub fn import(args: &ImportArgs) -> Result<Outcome, CliError> {
+    match args.cloud {
+        Cloud::Aws => import_aws(args),
+        Cloud::Azure => import_azure(args),
+        Cloud::Gcp => import_gcp(args),
+    }
+}
+
+fn import_aws(args: &ImportArgs) -> Result<Outcome, CliError> {
+    let inputs: Vec<AwsImportInput> = load_raw_import_inputs(args)?
+        .into_iter()
+        .map(|raw| AwsImportInput {
+            name: raw.name,
+            document_json: raw.document_json,
+            is_rcp: args.rcp,
+        })
+        .collect();
+    let schemas = load_import_schemas(args)?;
     let report =
         poly_core::import::import_aws_policies(&inputs, schemas.as_ref(), &import_options(args));
 
-    if let Some(out) = &args.out {
-        if should_write_generated(&report) {
-            write_text(out, &report.generated_ts)?;
-            eprintln!("poly import: wrote {}", out.display());
-        } else {
-            eprintln!(
-                "poly import: not writing {}: no policies could be imported",
-                out.display()
-            );
-        }
-    }
+    write_generated(
+        args.out.as_deref(),
+        &report.generated_ts,
+        should_write_generated(&report),
+    )?;
     print_rendered(
         args.format,
         &report,
@@ -755,6 +866,129 @@ pub fn import(args: &ImportArgs) -> Result<Outcome, CliError> {
             Outcome::Success
         },
     )
+}
+
+fn import_azure(args: &ImportArgs) -> Result<Outcome, CliError> {
+    use poly_core::import_azure::{
+        format_azure_import_json, format_azure_import_markdown, format_azure_import_text,
+        import_azure_policies,
+    };
+    let inputs: Vec<AzureImportInput> = load_raw_import_inputs(args)?
+        .into_iter()
+        .map(|raw| AzureImportInput {
+            name: raw.name,
+            document_json: raw.document_json,
+        })
+        .collect();
+    let schemas = load_import_schemas(args)?;
+    let report: AzureImportReport =
+        import_azure_policies(&inputs, schemas.as_ref(), &azure_import_options(args));
+
+    write_generated(
+        args.out.as_deref(),
+        &report.generated_ts,
+        !report.policies.is_empty() || !report.summary.has_errors,
+    )?;
+    print_report(match args.format {
+        OutputFormat::Json => format_azure_import_json(&report),
+        OutputFormat::Markdown => format_azure_import_markdown(&report),
+        OutputFormat::Text => format_azure_import_text(&report),
+    });
+    Ok(audit_outcome(
+        report.findings.iter().map(|f| &f.severity),
+        args.strict,
+    ))
+}
+
+fn import_gcp(args: &ImportArgs) -> Result<Outcome, CliError> {
+    use poly_core::import_gcp::{
+        format_gcp_import_json, format_gcp_import_markdown, format_gcp_import_text,
+        import_gcp_policies,
+    };
+    let inputs: Vec<GcpImportInput> = load_raw_import_inputs(args)?
+        .into_iter()
+        .map(|raw| GcpImportInput {
+            name: raw.name,
+            document_json: raw.document_json,
+        })
+        .collect();
+    let schemas = load_import_schemas(args)?;
+    let report: GcpImportReport =
+        import_gcp_policies(&inputs, schemas.as_ref(), &gcp_import_options(args));
+
+    write_generated(
+        args.out.as_deref(),
+        &report.generated_ts,
+        !report.policies.is_empty() || !report.summary.has_errors,
+    )?;
+    print_report(match args.format {
+        OutputFormat::Json => format_gcp_import_json(&report),
+        OutputFormat::Markdown => format_gcp_import_markdown(&report),
+        OutputFormat::Text => format_gcp_import_text(&report),
+    });
+    Ok(audit_outcome(
+        report.findings.iter().map(|f| &f.severity),
+        args.strict,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// drift
+// ---------------------------------------------------------------------------
+
+fn load_bundle(path: &Path) -> Result<PolicyBundle, CliError> {
+    let bundle: PolicyBundle = read_json(path, "PolicyBundle")?;
+    if bundle.schema_version != POLICY_BUNDLE_VERSION {
+        return Err(CliError::new(
+            "parse",
+            format!(
+                "{} has schemaVersion `{}`; expected `{POLICY_BUNDLE_VERSION}`",
+                path.display(),
+                bundle.schema_version
+            ),
+        ));
+    }
+    Ok(bundle)
+}
+
+fn load_snapshot(path: &Path) -> Result<LiveOrgSnapshot, CliError> {
+    let snapshot: LiveOrgSnapshot = read_json(path, "LiveOrgSnapshot")?;
+    if snapshot.schema_version != LIVE_SNAPSHOT_VERSION {
+        return Err(CliError::new(
+            "parse",
+            format!(
+                "{} has schemaVersion `{}`; expected `{LIVE_SNAPSHOT_VERSION}`",
+                path.display(),
+                snapshot.schema_version
+            ),
+        ));
+    }
+    Ok(snapshot)
+}
+
+pub fn drift(args: &DriftArgs) -> Result<Outcome, CliError> {
+    let bundle = load_bundle(&args.bundle)?;
+    let snapshot = load_snapshot(&args.snapshot)?;
+    let report = poly_core::drift::detect_drift(
+        &bundle,
+        &snapshot,
+        &DriftOptions {
+            include_unmanaged: !args.no_unmanaged,
+        },
+    );
+    print_rendered(
+        args.format,
+        &report,
+        poly_core::drift::format_drift_text,
+        poly_core::drift::format_drift_markdown,
+    )?;
+    // `has_drift` reflects only reported findings: with `--no-unmanaged`, shadow policies
+    // alone never fail the gate.
+    Ok(if args.fail_on_drift && report.has_drift {
+        Outcome::Failure
+    } else {
+        Outcome::Success
+    })
 }
 
 #[cfg(test)]
