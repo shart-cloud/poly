@@ -326,7 +326,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  POLY_VERSION: v0.5.0
+  POLY_VERSION: v0.6.0
 
 jobs:
   drift:

@@ -1,6 +1,6 @@
 {
   "name": "@poly/pulumi",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Pulumi ComponentResource adapter that deploys a compiled Poly policy-bundle.v1.json as AWS SCPs/RCPs, Azure Policy, and GCP Org Policy.",
   "license": "Apache-2.0",
   "keywords": [

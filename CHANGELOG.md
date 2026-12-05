@@ -8,6 +8,74 @@ crates, and the `@poly/*` npm packages share one version.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
+Browser Guardrail Workbench, policy unit testing & step-by-step explainability, auditor evidence
+exports (Markdown, RFC 4180 CSV, NIST OSCAL 1.1.2, SARIF 2.1.0), and v1.0 wire-compatibility &
+supply-chain hardening.
+
+### Added
+
+- **Browser Guardrail Workbench (`poly-wasm` + `@poly/playground`)**:
+  - Exported 8 new Sans-IO workbench entry points from `crates/poly-wasm`: `diff_json`,
+    `check_json`, `drift_json`, `import_aws_json`, `import_azure_json`, `import_gcp_json`,
+    `explain_json`, and `report_json` (all returning structured `{ "error": ... }` envelopes on
+    bad input, with zero panics).
+  - Added three interactive workbench tabs to `@poly/playground` (`shart.cloud/poly`):
+    - **Check** — live Day-2 waiver expiry forecast and AWS SCP/RCP byte-budget headroom dashboard
+      with one-click `--balance` toggle.
+    - **Diff** — live semantic diff and simulated ALLOW↔DENY regression flip detection against the
+      preset baseline (or any custom "Set Baseline" snapshot).
+    - **Import** — paste raw AWS SCP/RCP, Azure Policy, or GCP Org Policy JSON (with sample
+      fixtures for each cloud) for live schema/security audit findings and one-click **"Load into
+      Editor"** directly into the `@poly/dsl` editor.
+- **Policy unit testing (`@poly/dsl` + `poly test`) & evaluation explainability (`poly explain`)**:
+  - Added `definePolicyTests`, `assertDenied`, `assertAllowed`, `awsCall`, `azureDeploy`, and
+    `gcpOperation` builders to `@poly/dsl` emitting canonical `conformance.v1` suites, plus
+    `eval.ts --suite` for `.test.ts` files.
+  - Added `poly-sim::explain` (`explain_vector`, `format_explanation_text`,
+    `format_explanation_markdown`) producing step-by-step traces across AWS SCPs/RCPs (per-slot
+    statement matching, condition evaluation, break-glass exclusions), Azure Assignments,
+    Initiatives, and Exemptions, and GCP Org Policies / CEL custom constraints.
+  - Added `poly test <policy> <tests>` (accepting `.ts`, `.json` specs, compiled bundles, and
+    `.test.ts` / `.json` suites or directories) and `poly explain <bundle> <vector-or-suite>`
+    CLI subcommands.
+- **Compliance evidence & SARIF/OSCAL reporting (`poly-core::report` + `poly report`)**:
+  - Added `poly report <spec> [--format markdown|csv|oscal|sarif|json] [--suite <path>] [--check]
+    [--drift <snapshot.json>]`:
+    - **Markdown** & **RFC 4180 CSV** (with spreadsheet formula-injection neutralization) mapping
+      every `metadata.frameworks` control ID to policies, per-cloud coverage, exact emitted cloud
+      artifact IDs, active waivers, and conformance vector proof counts.
+    - **NIST OSCAL 1.1.2** `assessment-results` JSON with deterministic RFC 4122 v5 UUIDs.
+    - **SARIF 2.1.0** for GitHub Code Scanning / Security tab combining compile diagnostics,
+      `--check` health findings, and `--drift` findings with `ruleIndex`, `partialFingerprints`,
+      and `sourceSpan` locations.
+- **Drift coverage & severity gates (`poly drift` + `scripts/capture-snapshot.sh`)**:
+  - Added `capturedClouds` on `live-snapshot.v1` and `skippedClouds` on `DriftReport` so partial
+    snapshots never produce false `Missing` findings for uncaptured clouds, plus `--all-clouds`
+    in `scripts/capture-snapshot.sh`.
+  - Added `--fail-on critical|warning|info` threshold flag to `poly drift` (with `--fail-on-drift`
+    preserved as a backwards-compatible alias).
+- **Conditional GCP org policy rules & v1 wire-compatibility suite**:
+  - Added `rules` support to `EscapeHatch::GcpOrgPolicy` across `poly-ir`, `poly-core`, and
+    `@poly/dsl`; `import_gcp` now preserves conditional GCP rules verbatim instead of dropping
+    them and skips unbound custom constraints with an explicit warning and commented stub.
+  - Added `crates/poly-ir/tests/v1_compat.rs` freezing wire compatibility across `policy-spec.v1`,
+    `policy-bundle.v1`, `coverage-report.v1`, `policy-lock.v1`, `conformance.v1`, and
+    `live-snapshot.v1`.
+
+### Changed
+
+- **GitHub Action & npm publish supply-chain hardening**:
+  - Pinned `action.yml` default `version` to an immutable release tag (`v0.6.0`, synced with
+    `DEFAULT_VERSION` in `scripts/action-run.sh`) instead of floating `latest`.
+  - Extended symlink refusal in `scripts/action-run.sh` to every input path (`spec`, `lock`,
+    `schemas`, `base-bundle`, `conformance-suite`, and `out`).
+  - Split `.github/workflows/publish-npm.yml` into a read-only `verify-and-pack` job and an
+    isolated `publish` job (`id-token: write`, no checkout or Bun execution, SHA-256 manifest
+    re-verification before `npm publish --provenance`) wired from `release.yml` via
+    `workflow_call`.
+
 ## [0.5.0] - 2026-12-04
 
 Major ecosystem, Day-2 operations, and control catalog release: 13 preventive controls, 7 compliance

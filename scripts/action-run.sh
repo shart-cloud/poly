@@ -30,7 +30,7 @@ set -euo pipefail
 readonly MARKER='<!-- poly-policy-diff -->'
 readonly DEFAULT_RELEASE_BASE_URL='https://github.com/shart-cloud/poly/releases'
 # Keep in sync with the `version` input default in action.yml (an immutable release, not `latest`).
-readonly DEFAULT_VERSION='v0.5.0'
+readonly DEFAULT_VERSION='v0.6.0'
 readonly COMMENT_MAX_CHARS=65000
 
 # --- logging ---------------------------------------------------------------------------------

@@ -22,7 +22,7 @@ Pull requests from forks get a read-only `GITHUB_TOKEN`. The action logs a warni
 
 ## Minimal PR check
 
-`version` defaults to a pinned release (`v0.5.0` for this release of the action). Keep it equal to the `@<tag>` in `uses:`, so the runner script and the binary come from the same release. `version: latest` still works if you want every new release automatically.
+`version` defaults to a pinned release (`v0.6.0` for this release of the action). Keep it equal to the `@<tag>` in `uses:`, so the runner script and the binary come from the same release. `version: latest` still works if you want every new release automatically.
 
 ```yaml
 name: poly
@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: shart-cloud/poly@v0.5.0
+      - uses: shart-cloud/poly@v0.6.0
         with:
           spec: policies/spec.json
-          version: v0.5.0
+          version: v0.6.0
 ```
 
 ## Full PR check: semantic and behavioral diff with a sticky comment
@@ -74,20 +74,20 @@ jobs:
 
       - name: Baseline bundle (base branch)
         id: base
-        uses: shart-cloud/poly@v0.5.0
+        uses: shart-cloud/poly@v0.6.0
         with:
           spec: .poly-base-src/policies/spec.json
-          version: v0.5.0
+          version: v0.6.0
           out: .poly-base
           emit: none
           comment: false
 
       - name: PR check + diff
         id: poly
-        uses: shart-cloud/poly@v0.5.0
+        uses: shart-cloud/poly@v0.6.0
         with:
           spec: policies/spec.json
-          version: v0.5.0
+          version: v0.6.0
           lock: policies/policy.lock.json
           base-bundle: .poly-base/policy-bundle.v1.json
           conformance-suite: .poly-base-src/conformance/   # trusted: from the base branch
@@ -110,10 +110,10 @@ If the base branch has no spec yet (the very first PR that adds one), bootstrap 
 Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte limit. With `strict: true`, that `W_SCP_BUDGET_HIGH` warning fails the job. `balance: true` spreads statements evenly across slots and keeps each one under the threshold.
 
 ```yaml
-      - uses: shart-cloud/poly@v0.5.0
+      - uses: shart-cloud/poly@v0.6.0
         with:
           spec: policies/finos-ccc.json
-          version: v0.5.0
+          version: v0.6.0
           balance: true
           strict: true
           emit: all
@@ -124,7 +124,7 @@ Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte li
 | Input | Default | Description |
 |---|---|---|
 | `spec` | **required** | `.ts` or `.json` PolicySpec, relative to the workspace. `.ts` specs need [Bun](https://bun.sh) on the runner (`oven-sh/setup-bun`). A symlink is refused. |
-| `version` | `v0.5.0` | Release tag to download (`v0.5.0`, `0.5.0`, or `latest`). The default is an immutable release pin, bumped with each action release, so a new poly release never changes what an existing workflow runs. Set it to the same tag as `uses: shart-cloud/poly@<tag>`. `latest` still works, but only as an explicit opt-in. |
+| `version` | `v0.6.0` | Release tag to download (`v0.6.0`, `0.6.0`, or `latest`). The default is an immutable release pin, bumped with each action release, so a new poly release never changes what an existing workflow runs. Set it to the same tag as `uses: shart-cloud/poly@<tag>`. `latest` still works, but only as an explicit opt-in. |
 | `base-bundle` | `""` | Baseline `policy-bundle.v1.json` for `poly diff`. A path that does not exist is reported and skipped, unless `fail-on-regression` is `true` (then it fails; see `allow-missing-base`). A symlink is refused. |
 | `conformance-suite` | `""` | ConformanceSuite file or directory, simulated against both bundles to find behavior flips. Check it out from the base branch, not the PR head. A symlink, or any symlink inside the directory, is refused. |
 | `schemas` | `""` | Custom `schema-pack.v1.json`. The default is the SchemaPack embedded in poly. A symlink is refused. |

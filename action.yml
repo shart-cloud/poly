@@ -14,13 +14,13 @@ inputs:
     required: true
   version:
     description: >-
-      Poly release tag to download, e.g. `v0.5.0`. Defaults to an immutable release pin rather
+      Poly release tag to download, e.g. `v0.6.0`. Defaults to an immutable release pin rather
       than `latest`, so a new release never changes what an existing workflow runs; set it to
       the same tag as `uses: shart-cloud/poly@<tag>`. `latest` is still accepted as an explicit
       opt-in. Ignored when the POLY_BIN env var points at an installed binary.
     required: false
     # Pinned per release (keep in sync with DEFAULT_VERSION in scripts/action-run.sh).
-    default: "v0.5.0"
+    default: "v0.6.0"
   base-bundle:
     description: "Optional baseline `policy-bundle.v1.json` to `poly diff` the compiled bundle against. A symlink is refused."
     required: false

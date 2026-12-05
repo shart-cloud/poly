@@ -1,6 +1,6 @@
 {
   "name": "@poly/packs",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Composable preventive baselines for Poly: Startup, SOC 2, PCI DSS v4.0, HIPAA, NIST 800-53, CIS Cloud Foundations, and FINOS CCC packs built on @poly/dsl.",
   "license": "Apache-2.0",
   "keywords": [

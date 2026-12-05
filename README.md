@@ -8,7 +8,7 @@
 
 Write organizational guardrails once in strongly-typed TypeScript (`@poly/dsl` & `@poly/packs`), compile them deterministically through a pure Sans-IO Rust + WebAssembly core against live-fetched upstream cloud schemas, simulate behavioral conformance offline, and emit native IaC for **Terraform/OpenTofu**, **Pulumi**, or **Alchemy.run**.
 
-> **Live playground:** Try all 13 controls, `@poly/packs` baselines (`startup`, `soc2`, `pciDss`, `hipaa`, `nist80053`, `cis`, `finosCcc`), Terraform emission, balanced SCP packing, and 186 live-simulated vectors across 17 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
+> **Live workbench:** Try all 13 controls, `@poly/packs` baselines (`startup`, `soc2`, `pciDss`, `hipaa`, `nist80053`, `cis`, `finosCcc`), Terraform emission, balanced SCP packing, live Check / Diff / Import workbench tabs, and 186 live-simulated vectors across 17 presets right in your browser at **[shart.cloud/poly](https://shart.cloud/poly)** — no install, no backend.
 
 ```text
 @poly/dsl + @poly/packs (TypeScript)
@@ -54,7 +54,7 @@ poly-core (Sans-IO Rust / WASM) ◄── live upstream SchemaPack (AWS SAR, Azu
 ```bash
 # Prebuilt `poly` CLI (Linux x86_64, macOS arm64), SHA-256 verified against SHA256SUMS.txt
 curl -fsSL https://raw.githubusercontent.com/shart-cloud/poly/main/scripts/install.sh | sh
-# Pin a version / install dir, or preview first:  ... | sh -s -- --version v0.5.0 --dir /usr/local/bin --dry-run
+# Pin a version / install dir, or preview first:  ... | sh -s -- --version v0.6.0 --dir /usr/local/bin --dry-run
 
 # TypeScript DSL, baselines, and IaC adapters
 bun add @poly/dsl @poly/packs        # + @poly/pulumi or @poly/alchemy
@@ -110,8 +110,16 @@ Compile, simulate, diff, check, import existing AWS/Azure/GCP guardrails, detect
 # Compile TypeScript policies -> PolicyBundle + CoverageReport + Terraform JSON (--balance: even SCP headroom)
 poly compile policies.ts --now 2026-12-02T00:00:00Z --emit tf --out ./dist --balance
 
-# Run offline behavioral conformance vectors against a compiled bundle
+# Run offline behavioral conformance vectors or TypeScript @poly/dsl unit tests (`definePolicyTests`)
 poly simulate ./dist/policy-bundle.v1.json conformance/block_public_storage.json
+poly test policies.ts policies.test.ts --now 2026-12-02T00:00:00Z --format markdown
+
+# Step-by-step evaluation trace explaining why a specific AWS/Azure/GCP action was ALLOWED or DENIED
+poly explain ./dist/policy-bundle.v1.json conformance/block_public_storage.json --vector aws-s3-public-acl-denied
+
+# Auditor evidence & GitHub Code Scanning reports (markdown | csv | oscal | sarif | json)
+poly report policies.ts --suite conformance --format oscal > assessment-results.oscal.json
+poly report policies.ts --check --drift live-snapshot.json --format sarif > poly.sarif
 
 # Semantic PolicyBundle diff (SCP/RCP statements + byte budgets, Azure Initiatives, GCP org policies)
 # plus behavioral ALLOW <-> DENY flips across the conformance suites (text | markdown | json)
@@ -131,10 +139,10 @@ poly import --cloud azure azure-export/ --target /providers/Microsoft.Management
 poly import --cloud gcp gcp-export/ --target organizations/123456789012 --out migrated-gcp.ts --format json
 
 # Drift: compare a compiled bundle against a live-snapshot.v1 export of AWS/Azure/GCP state
-# (missing, weakened, detached, re-exempted, and unmanaged shadow policies; --no-unmanaged to skip shadows)
-poly drift ./dist/policy-bundle.v1.json live-snapshot.json --format markdown --fail-on-drift
+# (missing, weakened, detached, re-exempted, and unmanaged shadow policies; --fail-on critical|warning|info)
+poly drift ./dist/policy-bundle.v1.json live-snapshot.json --format markdown --fail-on warning
 
-# Launch the interactive browser WASM playground (13 presets, 126 live conformance vectors)
+# Launch the interactive browser WASM workbench (17 presets, 186 vectors, Check / Diff / Import tabs)
 make playground
 ```
 
@@ -148,9 +156,10 @@ permissions:
   pull-requests: write
 steps:
   - uses: actions/checkout@v4
-  - uses: shart-cloud/poly@v0.5.0
+  - uses: shart-cloud/poly@v0.6.0
     with:
       spec: policies.ts
+      version: v0.6.0
       base-bundle: baseline/policy-bundle.v1.json   # optional: sticky `poly diff` PR comment
       conformance-suite: conformance                # optional: ALLOW <-> DENY flips
       balance: "true"
@@ -166,12 +175,12 @@ steps:
 | `crates/poly-sim` | Pure Sans-IO offline AWS IAM/SCP/RCP, Azure Policy, GCP Org Policy, and CEL conformance simulator |
 | `crates/poly-emit-tf` | Deterministic Terraform / OpenTofu JSON (`*.tf.json`) emitter consuming `PolicyBundle` only |
 | `crates/poly-wasm` | `wasm-bindgen` browser bridge for `@poly/playground` |
-| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `diff`, `check`, `import --cloud aws\|azure\|gcp`, `drift`, `coverage`, `schemas fetch`) + executable architecture guardrails |
-| `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>` and call-site `sourceSpan` |
+| `crates/poly-cli` | `poly` CLI binary (`compile`, `simulate`, `test`, `explain`, `report`, `diff`, `check`, `import --cloud aws\|azure\|gcp`, `drift`, `coverage`, `schemas fetch`) + executable architecture guardrails |
+| `packages/dsl` | `@poly/dsl` — strongly-typed fluent TypeScript DSL with branded `ScopeHandle<K>`, call-site `sourceSpan`, and `definePolicyTests` unit-test builders |
 | `packages/packs` | `@poly/packs` — composable preventive baselines: `startupBaseline`, `soc2Baseline`, `pciDssBaseline`, `hipaaBaseline`, `nist80053Baseline`, `cisFoundationsBaseline`, and `finosCccBaseline` |
 | `packages/pulumi` | `@poly/pulumi` — Pulumi `PolyGuardrails` `ComponentResource` adapter |
 | `packages/alchemy` | `@poly/alchemy` — Alchemy.run v2 / Effect v4 provider adapter |
-| `packages/playground` | `@poly/playground` — zero-backend interactive WASM browser playground |
+| `packages/playground` | `@poly/playground` — zero-backend interactive WASM Browser Guardrail Workbench (Compile, Simulate, Terraform, Check, Diff, Import) |
 
 ## Verification
 

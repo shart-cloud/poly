@@ -43,7 +43,7 @@ assert doc["name"] == "Poly Policy Check & Diff", doc["name"]
 assert doc["description"].strip()
 inputs = doc["inputs"]
 expected = {
-    "spec": None, "version": "v0.5.0", "base-bundle": "", "conformance-suite": "", "schemas": "",
+    "spec": None, "version": "v0.6.0", "base-bundle": "", "conformance-suite": "", "schemas": "",
     "lock": "", "now": "", "emit": "tf", "out": ".poly-out", "balance": "false",
     "strict": "false", "fail-on-regression": "false", "allow-missing-base": "false",
     "warn-expiring-days": "30",
@@ -101,8 +101,8 @@ version_default_is_pinned() {
   v="$(action_yml_version_default)"
   [ "$v" != "latest" ] && printf '%s' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
 }
-check "action.yml version default is a pinned release (v0.5.0), not latest" \
-  test "$(action_yml_version_default)" = "v0.5.0"
+check "action.yml version default is a pinned release (v0.6.0), not latest" \
+  test "$(action_yml_version_default)" = "v0.6.0"
 check "  ...and looks like vX.Y.Z" version_default_is_pinned
 check "  ...and matches DEFAULT_VERSION in action-run.sh" \
   test "$(script_default_version)" = "$(action_yml_version_default)"
