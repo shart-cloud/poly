@@ -46,6 +46,16 @@
 //!
 //! AWS-managed default policies (`FullAWSAccess`, `RCPFullAWSAccess`) are never reported
 //! as unmanaged.
+//!
+//! # Declared coverage
+//!
+//! A snapshot may declare `capturedClouds`. Clouds it omits are not evaluated: their desired
+//! resources are excluded from `desiredTotal` (never reported `missing_in_cloud`), their
+//! observed state is ignored, and clouds the bundle manages are listed in
+//! `DriftReport::skipped_clouds`. Without `capturedClouds` every cloud is evaluated.
+//!
+//! Severity thresholds (`DriftReport::has_finding_at_or_above`) rank
+//! `critical` > `warning` > `info` explicitly via `DriftSeverity::rank`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -95,6 +105,13 @@ fn is_management_group(kind: &AzureTargetKind) -> bool {
 /// Observed policy state exported from live cloud control planes (`live-snapshot.v1`).
 ///
 /// Every section defaults to empty, so single-cloud or partial snapshots deserialize cleanly.
+///
+/// `capturedClouds` declares which clouds the export actually covers. When absent, every
+/// cloud is treated as captured (an empty section means "nothing deployed there", so desired
+/// resources are reported `missing_in_cloud`). When present, clouds not listed are skipped:
+/// their desired resources are neither counted nor reported missing, and their observed
+/// state is ignored (see [`DriftReport::skipped_clouds`]).
+///
 /// Every snapshot struct rejects unknown fields: a cloud-side field this detector does not
 /// model (and so cannot compare) must fail loudly rather than be silently dropped, since it
 /// may narrow or weaken a guardrail.
@@ -105,6 +122,9 @@ pub struct LiveOrgSnapshot {
     pub schema_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at_utc: Option<String>,
+    /// Clouds this snapshot covers (`None` = all clouds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_clouds: Option<Vec<Cloud>>,
     #[serde(default)]
     pub aws: ObservedAwsState,
     #[serde(default)]
@@ -118,6 +138,7 @@ impl Default for LiveOrgSnapshot {
         Self {
             schema_version: default_snapshot_version(),
             captured_at_utc: None,
+            captured_clouds: None,
             aws: ObservedAwsState::default(),
             azure: ObservedAzureState::default(),
             gcp: ObservedGcpState::default(),
@@ -288,6 +309,14 @@ pub struct ObservedGcpOrgPolicy {
 }
 
 impl LiveOrgSnapshot {
+    /// Whether this snapshot declares coverage of `cloud` (always true without
+    /// `capturedClouds`).
+    pub fn covers(&self, cloud: Cloud) -> bool {
+        self.captured_clouds
+            .as_ref()
+            .is_none_or(|clouds| clouds.contains(&cloud))
+    }
+
     /// Synthesize the observed state a perfectly applied `bundle` would produce (zero drift).
     ///
     /// Azure scopes and definition/assignment references are emitted as full ARM IDs, exactly
@@ -409,6 +438,7 @@ impl LiveOrgSnapshot {
         Self {
             schema_version: default_snapshot_version(),
             captured_at_utc: None,
+            captured_clouds: None,
             aws: ObservedAwsState { policies },
             azure,
             gcp,
@@ -493,6 +523,23 @@ impl DriftSeverity {
             Self::Warning => "warning",
             Self::Info => "info",
         }
+    }
+
+    /// Explicit gravity rank (higher is more severe): `info` 1 < `warning` 2 < `critical` 3.
+    ///
+    /// Severity thresholds compare ranks, never the derived `Ord` (which follows declaration
+    /// order and is only used for deterministic sorting).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Critical => 3,
+            Self::Warning => 2,
+            Self::Info => 1,
+        }
+    }
+
+    /// Whether `self` is at least as severe as `min`.
+    pub const fn is_at_least(self, min: Self) -> bool {
+        self.rank() >= min.rank()
     }
 }
 
@@ -589,6 +636,10 @@ pub struct DriftReport {
     pub has_critical_drift: bool,
     /// `capturedAtUtc` copied from the observed snapshot.
     pub captured_at_utc: Option<String>,
+    /// Clouds with desired resources that were not evaluated because the snapshot's
+    /// `capturedClouds` does not list them (sorted; empty when every cloud was evaluated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_clouds: Vec<Cloud>,
     pub summary: DriftSummary,
     pub findings: Vec<DriftFinding>,
 }
@@ -600,6 +651,14 @@ impl DriftReport {
             .iter()
             .filter(|f| f.severity == severity)
             .count()
+    }
+
+    /// True when any reported finding is at least as severe as `min_severity`
+    /// (`critical` > `warning` > `info`, via [`DriftSeverity::rank`]).
+    pub fn has_finding_at_or_above(&self, min_severity: DriftSeverity) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.severity.is_at_least(min_severity))
     }
 }
 
@@ -614,9 +673,20 @@ pub fn detect_drift(
     opts: &DriftOptions,
 ) -> DriftReport {
     let mut out = Collector::default();
-    aws_drift(desired, &observed.aws, &mut out);
-    azure_drift(desired, &observed.azure, &mut out);
-    gcp_drift(desired, &observed.gcp, &mut out);
+    let mut skipped_clouds = Vec::new();
+    for cloud in [Cloud::Aws, Cloud::Azure, Cloud::Gcp] {
+        if observed.covers(cloud) {
+            cloud_drift(cloud, desired, observed, &mut out);
+        } else {
+            // Uncaptured cloud: evaluate against nothing purely to learn whether the bundle
+            // manages anything there, then discard the result.
+            let mut scratch = Collector::default();
+            cloud_drift(cloud, desired, &LiveOrgSnapshot::default(), &mut scratch);
+            if scratch.desired_total > 0 {
+                skipped_clouds.push(cloud);
+            }
+        }
+    }
 
     let mut findings = out.findings;
     if !opts.include_unmanaged {
@@ -652,8 +722,22 @@ pub fn detect_drift(
         has_drift: !findings.is_empty(),
         has_critical_drift,
         captured_at_utc: observed.captured_at_utc.clone(),
+        skipped_clouds,
         summary,
         findings,
+    }
+}
+
+fn cloud_drift(
+    cloud: Cloud,
+    desired: &PolicyBundle,
+    observed: &LiveOrgSnapshot,
+    out: &mut Collector,
+) {
+    match cloud {
+        Cloud::Aws => aws_drift(desired, &observed.aws, out),
+        Cloud::Azure => azure_drift(desired, &observed.azure, out),
+        Cloud::Gcp => gcp_drift(desired, &observed.gcp, out),
     }
 }
 
@@ -2250,11 +2334,24 @@ fn finding_subject(f: &DriftFinding) -> String {
     }
 }
 
+/// `skipped uncaptured clouds: aws, azure` (`None` when every cloud was evaluated).
+fn skipped_clouds_note(report: &DriftReport) -> Option<String> {
+    if report.skipped_clouds.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = report.skipped_clouds.iter().map(|c| c.as_str()).collect();
+    Some(format!("skipped uncaptured clouds: {}", names.join(", ")))
+}
+
 /// Crisp terminal rendering of a `DriftReport`.
 pub fn format_drift_text(report: &DriftReport) -> String {
     let s = &report.summary;
+    let skipped = skipped_clouds_note(report);
     if !report.has_drift {
-        return format!("{}\n", no_drift_text(s));
+        return match skipped {
+            Some(note) => format!("{} ({note})\n", no_drift_text(s)),
+            None => format!("{}\n", no_drift_text(s)),
+        };
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -2267,6 +2364,9 @@ pub fn format_drift_text(report: &DriftReport) -> String {
         s.desired_total
     );
     let _ = writeln!(out, "  {}", counts_line(s));
+    if let Some(note) = skipped {
+        let _ = writeln!(out, "  ({note})");
+    }
     if let Some(at) = &report.captured_at_utc {
         let _ = writeln!(out, "  observed at {at}");
     }
@@ -2357,12 +2457,32 @@ fn severity_badge(s: DriftSeverity) -> &'static str {
     }
 }
 
+/// `_Skipped uncaptured clouds: `aws`, `azure` (not in the snapshot's `capturedClouds`)._`
+fn skipped_clouds_markdown(report: &DriftReport) -> Option<String> {
+    if report.skipped_clouds.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = report
+        .skipped_clouds
+        .iter()
+        .map(|c| code(c.as_str()))
+        .collect();
+    Some(format!(
+        "_Skipped uncaptured clouds: {} (not in the snapshot's `capturedClouds`)._",
+        names.join(", ")
+    ))
+}
+
 /// PR-comment / scheduled-alert Markdown rendering of a `DriftReport`.
 pub fn format_drift_markdown(report: &DriftReport) -> String {
     let s = &report.summary;
     let mut out = String::from("## Poly drift report\n\n");
+    let skipped = skipped_clouds_markdown(report);
     if !report.has_drift {
         let _ = writeln!(out, "✅ {}", no_drift_text(s));
+        if let Some(note) = &skipped {
+            let _ = writeln!(out, "\n{note}");
+        }
         if let Some(at) = &report.captured_at_utc {
             let _ = writeln!(out, "\n_Observed at {}._", code(at));
         }
@@ -2396,6 +2516,9 @@ pub fn format_drift_markdown(report: &DriftReport) -> String {
         s.exemption_drifted,
         s.unmanaged
     );
+    if let Some(note) = &skipped {
+        let _ = writeln!(out, "{note}\n");
+    }
     if let Some(at) = &report.captured_at_utc {
         let _ = writeln!(out, "_Observed at {}._\n", code(at));
     }

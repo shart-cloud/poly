@@ -2236,3 +2236,152 @@ fn drift_in_sync_and_tampered_snapshots_with_fail_on_drift() {
         "drift bad --format",
     );
 }
+
+#[test]
+fn drift_fail_on_severity_threshold_and_captured_clouds() {
+    use poly_core::drift::{LiveOrgSnapshot, ObservedAwsPolicy};
+    use poly_ir::{AwsPolicyType, Cloud};
+
+    let dir = fresh_dir("drift-fail-on");
+    let golden = repo_root().join(GOLDEN_02_BUNDLE);
+    let bundle: PolicyBundle = read_json(&golden);
+    let golden = path_str(&golden);
+    let base = LiveOrgSnapshot::from_bundle(&bundle);
+    let write = |name: &str, snap: &LiveOrgSnapshot| {
+        path_str(&write_json_file(
+            &dir,
+            name,
+            &serde_json::to_value(snap).unwrap_or_default(),
+        ))
+    };
+
+    // Info only: a shadow SCP.
+    let mut info_snap = base.clone();
+    info_snap.aws.policies.push(ObservedAwsPolicy {
+        name: "ShadowClickOps".to_owned(),
+        policy_type: AwsPolicyType::ServiceControlPolicy,
+        document_json: "{}".to_owned(),
+        attached_target_ids: vec![],
+    });
+    let info = write("snapshot-info.json", &info_snap);
+
+    // Warning (+ info): an extra attachment on a managed SCP plus the shadow SCP.
+    let mut warning = info_snap;
+    warning
+        .aws
+        .policies
+        .first_mut()
+        .unwrap_or_else(|| panic!("golden 02 has AWS SCPs"))
+        .attached_target_ids
+        .push("123456789012".to_owned());
+    let warning = write("snapshot-warning.json", &warning);
+
+    // Critical: a managed SCP is missing.
+    let mut critical = base.clone();
+    critical.aws.policies.remove(0);
+    let critical = write("snapshot-critical.json", &critical);
+
+    let clean = write("snapshot-clean.json", &base);
+
+    let cases: &[(&str, &str, i32)] = &[
+        (&clean, "critical", 0),
+        (&clean, "warning", 0),
+        (&clean, "info", 0),
+        (&info, "critical", 0),
+        (&info, "warning", 0),
+        (&info, "info", 1),
+        (&warning, "critical", 0),
+        (&warning, "warning", 1),
+        (&warning, "info", 1),
+        (&critical, "critical", 1),
+        (&critical, "warning", 1),
+        (&critical, "info", 1),
+    ];
+    for (snap, threshold, code) in cases {
+        let out = run(&["drift", &golden, snap, "--fail-on", threshold], &dir);
+        assert_exit(&out, *code, &format!("{snap} --fail-on {threshold}"));
+    }
+
+    // Sanity: the warning snapshot really has a warning and no critical finding.
+    let out = run(&["drift", &golden, &warning, "--format=json"], &dir);
+    assert_exit(&out, 0, "warning snapshot json");
+    let report = import_json(&out);
+    assert_eq!(report["hasCriticalDrift"], false, "{report:#}");
+    assert!(
+        report["findings"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f["severity"] == "warning")),
+        "{report:#}"
+    );
+
+    // --no-unmanaged applies before the threshold: shadow-only never fails --fail-on info.
+    assert_exit(
+        &run(
+            &["drift", &golden, &info, "--fail-on=info", "--no-unmanaged"],
+            &dir,
+        ),
+        0,
+        "info --fail-on info --no-unmanaged",
+    );
+
+    // --fail-on-drift and --fail-on are mutually exclusive usage errors.
+    assert_exit(
+        &run(
+            &[
+                "drift",
+                &golden,
+                &clean,
+                "--fail-on-drift",
+                "--fail-on",
+                "critical",
+            ],
+            &dir,
+        ),
+        2,
+        "--fail-on-drift with --fail-on",
+    );
+    assert_exit(
+        &run(&["drift", &golden, &clean, "--fail-on", "fatal"], &dir),
+        2,
+        "bad --fail-on value",
+    );
+
+    // Declared coverage: an AWS-only capture skips Azure/GCP instead of flagging them missing.
+    let mut aws_only = base.clone();
+    aws_only.azure = LiveOrgSnapshot::default().azure;
+    aws_only.gcp = LiveOrgSnapshot::default().gcp;
+    let undeclared = write("snapshot-aws-undeclared.json", &aws_only);
+    assert_exit(
+        &run(&["drift", &golden, &undeclared, "--fail-on-drift"], &dir),
+        1,
+        "aws-only without capturedClouds",
+    );
+    aws_only.captured_clouds = Some(vec![Cloud::Aws]);
+    let declared = write("snapshot-aws-declared.json", &aws_only);
+    let out = run(
+        &[
+            "drift",
+            &golden,
+            &declared,
+            "--fail-on-drift",
+            "--format",
+            "json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "aws-only with capturedClouds");
+    let report = import_json(&out);
+    assert_eq!(report["hasDrift"], false, "{report:#}");
+    assert_eq!(
+        report["skippedClouds"],
+        serde_json::json!(["azure", "gcp"]),
+        "{report:#}"
+    );
+    let out = run(&["drift", &golden, &declared], &dir);
+    assert_exit(&out, 0, "aws-only with capturedClouds text");
+    assert!(
+        text(&out.stdout).contains("(skipped uncaptured clouds: azure, gcp)"),
+        "{}",
+        text(&out.stdout)
+    );
+}

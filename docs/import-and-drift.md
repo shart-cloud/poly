@@ -94,7 +94,8 @@ Review the generated scopes, break-glass principals, and escape hatches. Commit 
 
 ```text
 poly drift <bundle.json> <snapshot.json> [--format text|markdown|json]
-                                         [--fail-on-drift] [--no-unmanaged | --include-unmanaged]
+                                         [--fail-on-drift | --fail-on critical|warning|info]
+                                         [--no-unmanaged | --include-unmanaged]
 ```
 
 `<bundle.json>` is a compiled `policy-bundle.v1.json`. `<snapshot.json>` is a `live-snapshot.v1` document describing what is actually deployed.
@@ -107,6 +108,7 @@ Every section defaults to empty, so single-cloud snapshots are valid. Field name
 {
   "schemaVersion": "live-snapshot.v1",
   "capturedAtUtc": "2026-12-04T00:00:00Z",
+  "capturedClouds": ["aws", "azure", "gcp"],
   "aws": {
     "policies": [
       { "name": "poly-r-ab12-0", "policyType": "SERVICE_CONTROL_POLICY",
@@ -155,6 +157,13 @@ Every section defaults to empty, so single-cloud snapshots are valid. Field name
 }
 ```
 
+**Declared coverage (`capturedClouds`).** The optional `capturedClouds` array (`aws`, `azure`, `gcp`) says which clouds the snapshot actually covers:
+
+- **Absent:** every cloud is evaluated. An empty section means nothing is deployed there, so every desired resource of that cloud is reported `missing_in_cloud`. Snapshots written before this field existed, and `LiveOrgSnapshot::from_bundle`, behave this way.
+- **Present:** only the listed clouds are evaluated. For any other cloud, desired resources are left out of `desiredTotal` and never reported missing, and observed policies there are ignored. Clouds that the bundle manages but the snapshot skipped are listed in the report's `skippedClouds`. An empty array skips every cloud.
+
+`scripts/capture-snapshot.sh` fills in `capturedClouds` for you (see 2.2).
+
 | Enum field | Values |
 |---|---|
 | `policyType` | `SERVICE_CONTROL_POLICY`, `RESOURCE_CONTROL_POLICY` |
@@ -184,7 +193,7 @@ The comparison is semantic, so a cloud reformatting a policy never produces a fa
 `scripts/capture-snapshot.sh` builds a `live-snapshot.v1` document and **never mutates cloud resources**. It reads local JSON files and, in live mode, calls only the `list` and `describe` subcommands of `aws`, `az`, and `gcloud`. It needs bash 3.2+ (including the macOS default) and `jq` 1.6+.
 
 ```text
-scripts/capture-snapshot.sh [sources...] [--out <file>] [--now <rfc3339>]
+scripts/capture-snapshot.sh [sources...] [--all-clouds] [--out <file>] [--now <rfc3339>]
 ```
 
 **Offline transform.** Convert JSON you already exported. No network is needed. Every flag is repeatable, and flags can be combined into one multi-cloud snapshot.
@@ -241,7 +250,8 @@ If a CLI is not installed, the script fails with a clear message. If a CLI call 
 **Things to know:**
 
 - **Capture every scope your bundle targets.** `az policy assignment list --scope` and `gcloud org-policies list` return only what is set *at* that scope. Pass one `--live-azure-*` flag for every management group or subscription that holds an assignment, definition, or exemption in the bundle, and one `--live-gcp-parent` for every org, folder, or project with an org policy.
-- **Uncaptured clouds read as missing.** A cloud with no source is emitted as an empty section, and `poly drift` then reports every desired resource of that cloud as `missing_in_cloud`. Capture every cloud the bundle targets, or compare against a bundle compiled for just that cloud.
+- **Uncaptured clouds are skipped, not missing.** The script sets `capturedClouds` to the sorted set of clouds that had at least one offline or live source. A GCP-only capture yields `"capturedClouds": ["gcp"]`, so `poly drift` evaluates GCP and lists AWS and Azure under `skippedClouds` instead of reporting their guardrails missing. The text report adds `(skipped uncaptured clouds: aws, azure)`.
+- **`--all-clouds` treats empty clouds as deployed-nothing.** It sets `"capturedClouds": ["aws", "azure", "gcp"]` even when some clouds had no source. Use it when an empty cloud genuinely means its guardrails are gone and every desired resource there should be reported `missing_in_cloud`. `--all-clouds` is not a source by itself.
 - **GCP project identifiers.** Org policies are keyed by `parentTarget` exactly as the API reports it in the policy `name`. Declare projects in your OrgGraph in the same form, `projects/<number>` or `projects/<id>`, that `gcloud org-policies list` returns for them.
 - Use `--now <rfc3339>` to pin `capturedAtUtc` for reproducible snapshots. The default is the current UTC time.
 
@@ -276,17 +286,25 @@ GCP
       Org policy not found in cloud
 ```
 
-`--format markdown` renders the same report as per-cloud tables for job summaries and issues. `--format json` emits `{hasDrift, hasCriticalDrift, capturedAtUtc, summary, findings[]}`, where each finding carries `cloud`, `resourceKind`, `logicalId`, `name`, `kind`, `severity`, `summary`, and `details`.
+`--format markdown` renders the same report as per-cloud tables for job summaries and issues. `--format json` emits `{hasDrift, hasCriticalDrift, capturedAtUtc, skippedClouds?, summary, findings[]}` (`skippedClouds` appears only when the snapshot's `capturedClouds` skipped a cloud the bundle manages), where each finding carries `cloud`, `resourceKind`, `logicalId`, `name`, `kind`, `severity`, `summary`, and `details`.
 
 ### 2.4 Exit codes
 
 | Code | `poly drift` | `scripts/capture-snapshot.sh` |
 |---|---|---|
-| `0` | Report written. Without `--fail-on-drift` this is the result even when drift exists; with it, nothing was reported. | Snapshot written |
-| `1` | `--fail-on-drift` and at least one finding was reported (with `--no-unmanaged`, shadow policies alone never fail the gate), or an operating error such as an unreadable file or a wrong `schemaVersion` | Missing CLI, failed CLI call, or unreadable or invalid input |
-| `2` | Usage error | Usage error |
+| `0` | Report written. Without `--fail-on-drift` or `--fail-on` this is the result even when drift exists. With `--fail-on-drift`, nothing was reported; with `--fail-on <severity>`, nothing at or above that severity was reported. | Snapshot written |
+| `1` | `--fail-on-drift` and at least one finding was reported, or `--fail-on <severity>` and at least one finding at or above that severity was reported, or an operating error such as an unreadable file or a wrong `schemaVersion` | Missing CLI, failed CLI call, or unreadable or invalid input |
+| `2` | Usage error, including `--fail-on-drift` combined with `--fail-on` | Usage error |
 
-To gate only on critical drift, run `--format json` and test `.hasCriticalDrift` with `jq`.
+**Severity thresholds.** `--fail-on <critical|warning|info>` fails the gate only on findings at or above that severity, ranked `critical` > `warning` > `info`:
+
+| Flag | Fails on |
+|---|---|
+| `--fail-on critical` | critical findings only |
+| `--fail-on warning` | warning or critical findings |
+| `--fail-on info` | any finding (same as `--fail-on-drift`) |
+
+Both gates see only reported findings. With `--no-unmanaged`, shadow policies alone never fail the gate. Skipped clouds (see `capturedClouds`) produce no findings and never fail it either.
 
 ### 2.5 Scheduled drift monitor (GitHub Actions)
 
@@ -381,6 +399,7 @@ jobs:
 
 Tips:
 
-- **Alert only on critical drift.** Replace the drift step with `poly drift ... --format json > drift.json` and `jq -e '.hasCriticalDrift | not' drift.json`.
+- **Alert only on critical drift.** Replace `--fail-on-drift` with `--fail-on critical`. Use `--fail-on warning` to also alert on extra AWS attachments and narrowed or missing exemptions.
+- **Single-cloud monitors** need no extra flags. A job that captures only one cloud writes `capturedClouds` for that cloud, so the other clouds in a multi-cloud bundle are skipped rather than reported missing. Pass `--all-clouds` to the capture step if an empty cloud should fail the job.
 - **Ignore click-ops noise** with `--no-unmanaged` while you migrate shadow policies into the bundle.
 - **Pin `POLY_VERSION`** so the snapshot schema and the drift engine always match the CLI that compiled the bundle.

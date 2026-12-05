@@ -9,7 +9,7 @@ use std::process::Command as Process;
 use poly_core::CompileOptions;
 use poly_core::check::{CheckOptions, CheckReport};
 use poly_core::diff::BehaviorFlip;
-use poly_core::drift::{DriftOptions, LIVE_SNAPSHOT_VERSION, LiveOrgSnapshot};
+use poly_core::drift::{DriftOptions, DriftSeverity, LIVE_SNAPSHOT_VERSION, LiveOrgSnapshot};
 use poly_core::import::{AwsImportInput, FindingSeverity, ImportOptions, ImportReport};
 use poly_core::import_azure::{AzureImportInput, AzureImportOptions, AzureImportReport};
 use poly_core::import_gcp::{GcpImportInput, GcpImportOptions, GcpImportReport};
@@ -25,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::cli::{
-    CheckArgs, Cloud, CompileArgs, CoverageArgs, DiffArgs, DriftArgs, ImportArgs, OutputFormat,
-    SchemasFetchArgs, SimulateArgs, TargetKind,
+    CheckArgs, Cloud, CompileArgs, CoverageArgs, DiffArgs, DriftArgs, DriftThreshold, ImportArgs,
+    OutputFormat, SchemasFetchArgs, SimulateArgs, TargetKind,
 };
 use crate::format;
 
@@ -982,13 +982,25 @@ pub fn drift(args: &DriftArgs) -> Result<Outcome, CliError> {
         poly_core::drift::format_drift_text,
         poly_core::drift::format_drift_markdown,
     )?;
-    // `has_drift` reflects only reported findings: with `--no-unmanaged`, shadow policies
-    // alone never fail the gate.
-    Ok(if args.fail_on_drift && report.has_drift {
+    // Both gates see only reported findings: with `--no-unmanaged`, shadow policies alone
+    // never fail the gate.
+    let failed = match args.fail_on {
+        Some(threshold) => report.has_finding_at_or_above(drift_severity(threshold)),
+        None => args.fail_on_drift && report.has_drift,
+    };
+    Ok(if failed {
         Outcome::Failure
     } else {
         Outcome::Success
     })
+}
+
+fn drift_severity(threshold: DriftThreshold) -> DriftSeverity {
+    match threshold {
+        DriftThreshold::Critical => DriftSeverity::Critical,
+        DriftThreshold::Warning => DriftSeverity::Warning,
+        DriftThreshold::Info => DriftSeverity::Info,
+    }
 }
 
 #[cfg(test)]

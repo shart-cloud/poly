@@ -151,6 +151,11 @@ missing, content-drifted, attachment-drifted, exemption-drifted, and unmanaged p
 Options:
   --format <text|markdown|json>  Output format (default: text)
   --fail-on-drift                Exit 1 if any drift is reported (default: report only, exit 0)
+  --fail-on <critical|warning|info>
+                                 Exit 1 only if a finding at or above this severity is
+                                 reported (critical > warning > info); --fail-on info is
+                                 equivalent to --fail-on-drift. Not combinable with
+                                 --fail-on-drift.
   --no-unmanaged                 Omit unmanaged (shadow / click-ops) cloud policies
   --include-unmanaged            Report unmanaged cloud policies (default)
 ";
@@ -323,7 +328,17 @@ pub struct DriftArgs {
     pub snapshot: PathBuf,
     pub format: OutputFormat,
     pub fail_on_drift: bool,
+    /// `--fail-on <severity>`: minimum finding severity that fails the gate.
+    pub fail_on: Option<DriftThreshold>,
     pub no_unmanaged: bool,
+}
+
+/// `poly drift --fail-on` severity threshold.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DriftThreshold {
+    Critical,
+    Warning,
+    Info,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -956,7 +971,7 @@ fn parse_import(args: &[String]) -> Result<Command, UsageError> {
 fn parse_drift(args: &[String]) -> Result<Command, UsageError> {
     let parsed = split_args(
         args,
-        &["--format"],
+        &["--format", "--fail-on"],
         &["--fail-on-drift", "--no-unmanaged", "--include-unmanaged"],
         DRIFT_USAGE,
     )?;
@@ -973,13 +988,33 @@ fn parse_drift(args: &[String]) -> Result<Command, UsageError> {
             DRIFT_USAGE,
         ));
     }
+    let fail_on_drift = parsed.switch("--fail-on-drift");
+    let fail_on = match parsed.value("--fail-on") {
+        None => None,
+        Some("critical") => Some(DriftThreshold::Critical),
+        Some("warning") => Some(DriftThreshold::Warning),
+        Some("info") => Some(DriftThreshold::Info),
+        Some(other) => {
+            return Err(usage(
+                format!("--fail-on must be critical, warning, or info (got `{other}`)"),
+                DRIFT_USAGE,
+            ));
+        }
+    };
+    if fail_on_drift && fail_on.is_some() {
+        return Err(usage(
+            "--fail-on-drift and --fail-on are mutually exclusive",
+            DRIFT_USAGE,
+        ));
+    }
     let snapshot = positionals.remove(1);
     let bundle = positionals.remove(0);
     Ok(Command::Drift(DriftArgs {
         bundle,
         snapshot,
         format,
-        fail_on_drift: parsed.switch("--fail-on-drift"),
+        fail_on_drift,
+        fail_on,
         no_unmanaged,
     }))
 }
@@ -1493,6 +1528,7 @@ mod tests {
         assert_eq!(d.snapshot, PathBuf::from("snapshot.json"));
         assert_eq!(d.format, OutputFormat::Text);
         assert!(!d.fail_on_drift && !d.no_unmanaged);
+        assert_eq!(d.fail_on, None);
 
         let cmd = parse(&argv(&[
             "drift",
@@ -1524,6 +1560,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_drift_fail_on_thresholds() {
+        for (raw, want) in [
+            ("critical", DriftThreshold::Critical),
+            ("warning", DriftThreshold::Warning),
+            ("info", DriftThreshold::Info),
+        ] {
+            for args in [
+                argv(&["drift", "b.json", "s.json", "--fail-on", raw]),
+                argv(&["drift", "b.json", "s.json", &format!("--fail-on={raw}")]),
+            ] {
+                let cmd = parse(&args);
+                let Ok(Command::Drift(d)) = cmd else {
+                    panic!("expected drift command for {args:?}, got {cmd:?}");
+                };
+                assert_eq!(d.fail_on, Some(want), "{args:?}");
+                assert!(!d.fail_on_drift, "{args:?}");
+            }
+        }
+
+        let Err(err) = parse(&argv(&[
+            "drift",
+            "b.json",
+            "s.json",
+            "--fail-on-drift",
+            "--fail-on=warning",
+        ])) else {
+            panic!("--fail-on-drift with --fail-on must be rejected");
+        };
+        assert!(
+            err.message.contains("mutually exclusive"),
+            "{}",
+            err.message
+        );
+        let Err(err) = parse(&argv(&["drift", "b.json", "s.json", "--fail-on=high"])) else {
+            panic!("unknown severity must be rejected");
+        };
+        assert!(
+            err.message.contains("critical, warning, or info"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn rejects_bad_drift_invocations() {
         let bad: &[&[&str]] = &[
             &["drift"],
@@ -1538,6 +1618,25 @@ mod tests {
                 "s.json",
                 "--no-unmanaged",
                 "--include-unmanaged",
+            ],
+            &["drift", "b.json", "s.json", "--fail-on"],
+            &["drift", "b.json", "s.json", "--fail-on", "error"],
+            &["drift", "b.json", "s.json", "--fail-on=CRITICAL"],
+            &["drift", "b.json", "s.json", "--fail-on="],
+            &[
+                "drift",
+                "b.json",
+                "s.json",
+                "--fail-on-drift",
+                "--fail-on",
+                "info",
+            ],
+            &[
+                "drift",
+                "b.json",
+                "s.json",
+                "--fail-on=critical",
+                "--fail-on-drift",
             ],
         ];
         for args in bad {
@@ -1577,6 +1676,7 @@ mod tests {
         assert!(USAGE.contains("drift <bundle.json> <snapshot.json>"));
         assert!(IMPORT_USAGE.contains("--cloud <aws|azure|gcp>"));
         assert!(DRIFT_USAGE.contains("--fail-on-drift"));
+        assert!(DRIFT_USAGE.contains("--fail-on <critical|warning|info>"));
         assert!(USAGE.contains("Usage: poly <command>"));
         assert_eq!(BIN, "poly");
     }

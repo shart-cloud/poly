@@ -318,6 +318,8 @@ expect_exit "capture offline multi-cloud snapshot" 0 \
   --azure-assignments "$FX/az-assignments.json" "${ALL_AZURE_ARGS[@]}" "${ALL_GCP_ARGS[@]}"
 check "schemaVersion is live-snapshot.v1" jq_true "$S1" '.schemaVersion == "live-snapshot.v1"'
 check "capturedAtUtc honours --now" jq_true "$S1" ".capturedAtUtc == \"$NOW\""
+check "capturedClouds lists every cloud with a source (sorted)" jq_true "$S1" \
+  '.capturedClouds == ["aws", "azure", "gcp"]'
 check "AWS policies normalized (name, policyType, documentJson string, targets)" jq_true "$S1" '
   (.aws.policies | length) == 2
   and (.aws.policies | map(.name) | sort) == ["FullAWSAccess", "poly-r-ab12-0"]
@@ -486,12 +488,30 @@ expect_exit "capture GCP-only snapshot" 0 "$SCRIPT" --now "$NOW" --out "$S3" "${
 check "GCP-only snapshot has empty AWS/Azure sections" jq_true "$S3" '
   .aws.policies == [] and .azure == {customDefinitions: [], initiatives: [], assignments: [], exemptions: []}
   and (.gcp.orgPolicies | length) == 2 and (.gcp.customConstraints | length) == 1'
-expect_exit "poly drift on GCP-only snapshot with --fail-on-drift (AWS/Azure uncaptured)" 1 \
+check "GCP-only snapshot declares capturedClouds [gcp]" jq_true "$S3" '.capturedClouds == ["gcp"]'
+expect_exit "poly drift on GCP-only snapshot with --fail-on-drift (AWS/Azure skipped)" 0 \
   "$POLY" drift "$GOLDEN05" "$S3" --fail-on-drift --format json >"$WORK/c3.json"
-check "GCP resources in sync; uncaptured AWS/Azure reported missing, never content-drifted" jq_true "$WORK/c3.json" '
+check "GCP resources in sync; uncaptured AWS/Azure skipped, not reported missing" jq_true "$WORK/c3.json" '
+  .hasDrift == false and .findings == [] and .skippedClouds == ["aws", "azure"]
+  and .summary.desiredTotal == 3 and .summary.inSync == 3'
+"$POLY" drift "$GOLDEN05" "$S3" >"$WORK/c3.txt"
+check "text report notes the skipped clouds" contains "$WORK/c3.txt" "(skipped uncaptured clouds: aws, azure)"
+
+S3A="$WORK/snapshot-gcp-only-all-clouds.json"
+expect_exit "capture GCP-only snapshot with --all-clouds" 0 \
+  "$SCRIPT" --now "$NOW" --out "$S3A" --all-clouds "${ALL_GCP_ARGS[@]}"
+check "--all-clouds declares every cloud captured" jq_true "$S3A" '.capturedClouds == ["aws", "azure", "gcp"]'
+expect_exit "poly drift on --all-clouds GCP-only snapshot with --fail-on-drift (AWS/Azure missing)" 1 \
+  "$POLY" drift "$GOLDEN05" "$S3A" --fail-on-drift --format json >"$WORK/c3a.json"
+check "--all-clouds: GCP in sync; empty AWS/Azure reported missing, never content-drifted" jq_true "$WORK/c3a.json" '
   ([.findings[] | select(.cloud == "gcp")] == [])
+  and ([.findings[] | .cloud] | unique) == ["aws", "azure"]
   and all(.findings[]; .kind == "missing_in_cloud" or .kind == "exemption_drifted")
-  and .summary.inSync == 3'
+  and .summary.inSync == 3 and has("skippedClouds") == false'
+expect_exit "--fail-on warning fails on the --all-clouds missing guardrails" 1 \
+  "$POLY" drift "$GOLDEN05" "$S3A" --fail-on warning >/dev/null
+expect_exit "--fail-on-drift together with --fail-on is a usage error" 2 \
+  "$POLY" drift "$GOLDEN05" "$S3A" --fail-on-drift --fail-on critical 2>/dev/null
 
 # Golden 03: Azure-only snapshot with a custom Initiative assigned at a management group.
 cat >"$FX/az-set-definitions.json" <<'EOF'
@@ -546,7 +566,13 @@ check "Initiative members mapped (referenceId, policyDefinitionId, parameterValu
   .azure.initiatives[0] | .name == "ps-init-mg-prod-default" and (.members | length) == 2
   and (.members | map(.referenceId) | sort) == ["require_tags_on_create_env", "require_tags_on_create_owner"]'
 "$POLY" drift "$GOLDEN03" "$S3B" --format json >"$WORK/c3b.json"
-check "Golden 03: no Azure drift; only the uncaptured AWS SCP is missing" jq_true "$WORK/c3b.json" '
+check "Golden 03: Azure-only capture is in sync and skips the uncaptured AWS SCP" jq_true "$WORK/c3b.json" '
+  .findings == [] and .skippedClouds == ["aws"] and .capturedAtUtc == "2026-12-04T00:00:00Z"'
+S3BA="$WORK/snapshot-azure-only-all-clouds.json"
+"$SCRIPT" --now "$NOW" --out "$S3BA" --all-clouds \
+  --azure-initiatives "$FX/az-set-definitions.json" --azure-assignments "$FX/az-assignments-03.json" 2>/dev/null
+"$POLY" drift "$GOLDEN03" "$S3BA" --format json >"$WORK/c3ba.json"
+check "Golden 03 --all-clouds: no Azure drift; only the uncaptured AWS SCP is missing" jq_true "$WORK/c3ba.json" '
   ([.findings[] | select(.cloud == "azure")] == [])
   and ([.findings[] | select(.cloud == "aws") | .kind] == ["missing_in_cloud"])'
 
@@ -629,6 +655,9 @@ check "missing-CLI error names gcloud" contains "$WORK/nocli.err" "gcloud is not
 expect_exit "--help" 0 "$SCRIPT" --help >"$WORK/help.txt"
 check "--help documents offline and live flags" sh -c \
   'grep -q -- "--aws-policies" "$1" && grep -q -- "--live-azure-mg" "$1" && grep -q -- "--gcp-custom-constraints" "$1"' _ "$WORK/help.txt"
+check "--help documents --all-clouds and capturedClouds" sh -c \
+  'grep -q -- "--all-clouds" "$1" && grep -q "capturedClouds" "$1"' _ "$WORK/help.txt"
+expect_exit "--all-clouds alone is not a source" 2 "$SCRIPT" --all-clouds 2>/dev/null
 expect_exit "no sources" 2 "$SCRIPT" 2>/dev/null
 expect_exit "unknown option" 2 "$SCRIPT" --bogus 2>/dev/null
 expect_exit "positional argument" 2 "$SCRIPT" snapshot.json 2>/dev/null

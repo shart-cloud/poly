@@ -1433,3 +1433,279 @@ fn drift_markdown_escapes_untrusted_observed_text() {
         .count();
     assert_eq!(unescaped, 7, "{row}");
 }
+
+// ---------------------------------------------------------------------------
+// Declared coverage (`capturedClouds`, ticket `v0.9-01`)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of `bundle` restricted to `clouds`: uncaptured sections are emptied and the
+/// declared coverage is set, mirroring a single-cloud `capture-snapshot.sh` export.
+fn captured_only(bundle: &PolicyBundle, clouds: &[Cloud]) -> LiveOrgSnapshot {
+    let mut snap = LiveOrgSnapshot::from_bundle(bundle);
+    let full = LiveOrgSnapshot::default();
+    if !clouds.contains(&Cloud::Aws) {
+        snap.aws = full.aws.clone();
+    }
+    if !clouds.contains(&Cloud::Azure) {
+        snap.azure = full.azure.clone();
+    }
+    if !clouds.contains(&Cloud::Gcp) {
+        snap.gcp = full.gcp.clone();
+    }
+    snap.captured_clouds = Some(clouds.to_vec());
+    snap
+}
+
+#[test]
+fn captured_clouds_defaults_to_none_and_keeps_full_coverage() {
+    let empty: LiveOrgSnapshot = serde_json::from_str("{}").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(empty.captured_clouds, None);
+    for cloud in [Cloud::Aws, Cloud::Azure, Cloud::Gcp] {
+        assert!(empty.covers(cloud));
+    }
+
+    // `from_bundle` leaves coverage undeclared and never serializes the field.
+    let bundle = golden(GOLDEN[4]);
+    let snap = LiveOrgSnapshot::from_bundle(&bundle);
+    assert_eq!(snap.captured_clouds, None);
+    let json = serde_json::to_value(&snap).unwrap_or_else(|e| panic!("{e}"));
+    assert!(json.get("capturedClouds").is_none(), "{json}");
+
+    // Without `capturedClouds`, an empty snapshot still reports every cloud missing.
+    let report = drift(&bundle, &LiveOrgSnapshot::default());
+    assert!(report.skipped_clouds.is_empty());
+    assert_eq!(report.summary.desired_total, 7);
+    let report_json = serde_json::to_value(&report).unwrap_or_else(|e| panic!("{e}"));
+    assert!(report_json.get("skippedClouds").is_none(), "{report_json}");
+}
+
+#[test]
+fn captured_clouds_deserializes_and_round_trips() {
+    let snap: LiveOrgSnapshot = serde_json::from_value(json!({
+        "schemaVersion": LIVE_SNAPSHOT_VERSION,
+        "capturedClouds": ["gcp", "aws"],
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(snap.captured_clouds, Some(vec![Cloud::Gcp, Cloud::Aws]));
+    assert!(snap.covers(Cloud::Aws) && snap.covers(Cloud::Gcp) && !snap.covers(Cloud::Azure));
+    let back: LiveOrgSnapshot =
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(back, snap);
+
+    let bad = serde_json::from_value::<LiveOrgSnapshot>(json!({ "capturedClouds": ["oci"] }));
+    assert!(bad.is_err(), "unknown cloud must be rejected");
+}
+
+#[test]
+fn single_cloud_capture_skips_uncaptured_clouds() {
+    let bundle = golden(GOLDEN[4]);
+    let snap = captured_only(&bundle, &[Cloud::Gcp]);
+    let report = drift(&bundle, &snap);
+    assert!(!report.has_drift, "{:#?}", report.findings);
+    assert_eq!(report.skipped_clouds, vec![Cloud::Aws, Cloud::Azure]);
+    // 05: GCP = 1 custom constraint + 2 org policies.
+    assert_eq!(report.summary.desired_total, 3);
+    assert_eq!(report.summary.in_sync, 3);
+    assert_eq!(report.summary.missing, 0);
+
+    let json = serde_json::to_value(&report).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(json["skippedClouds"], json!(["aws", "azure"]));
+
+    // The same snapshot without declared coverage flags AWS + Azure as missing.
+    let mut undeclared = snap.clone();
+    undeclared.captured_clouds = None;
+    let full = drift(&bundle, &undeclared);
+    assert!(full.has_critical_drift && full.skipped_clouds.is_empty());
+    assert!(
+        full.findings
+            .iter()
+            .any(|f| f.cloud == Cloud::Aws && f.kind == DriftKind::MissingInCloud)
+    );
+    assert!(
+        full.findings
+            .iter()
+            .any(|f| f.cloud == Cloud::Azure && f.kind == DriftKind::MissingInCloud)
+    );
+    assert!(full.findings.iter().all(|f| f.cloud != Cloud::Gcp));
+}
+
+#[test]
+fn two_cloud_capture_still_detects_drift_in_captured_clouds() {
+    let bundle = golden(GOLDEN[4]);
+    let mut snap = captured_only(&bundle, &[Cloud::Azure, Cloud::Aws]);
+    snap.aws.policies.clear();
+    let report = drift(&bundle, &snap);
+    assert_eq!(report.skipped_clouds, vec![Cloud::Gcp]);
+    // 05: AWS 1 SCP + Azure def/assignment/exemption.
+    assert_eq!(report.summary.desired_total, 4);
+    let f = only(&report);
+    assert_eq!((f.cloud, f.kind), (Cloud::Aws, DriftKind::MissingInCloud));
+    assert!(report.has_critical_drift);
+}
+
+#[test]
+fn uncaptured_cloud_observed_state_is_ignored_and_duplicates_are_harmless() {
+    let bundle = golden(GOLDEN[4]);
+    let mut snap = LiveOrgSnapshot::from_bundle(&bundle);
+    // Shadow AWS policy + tampered GCP policy in clouds the snapshot does not claim.
+    snap.aws.policies.push(ObservedAwsPolicy {
+        name: "shadow".to_owned(),
+        policy_type: AwsPolicyType::ServiceControlPolicy,
+        document_json: "{}".to_owned(),
+        attached_target_ids: vec![],
+    });
+    org_policy(&mut snap, "organizations/123456789").rules[0].enforce = Some(false);
+    snap.captured_clouds = Some(vec![Cloud::Azure, Cloud::Azure]);
+    let report = drift(&bundle, &snap);
+    assert!(!report.has_drift, "{:#?}", report.findings);
+    assert_eq!(report.skipped_clouds, vec![Cloud::Aws, Cloud::Gcp]);
+    assert_eq!(report.summary.desired_total, 3);
+}
+
+#[test]
+fn skipped_clouds_only_lists_clouds_the_bundle_manages() {
+    // Bundle with only AWS resources: skipping Azure/GCP is not worth reporting.
+    let mut bundle = golden(GOLDEN[4]);
+    let aws_only = captured_only(&bundle, &[Cloud::Aws]);
+    bundle.azure = poly_ir::AzureBundle::default();
+    bundle.gcp = poly_ir::GcpBundle::default();
+    let report = drift(&bundle, &aws_only);
+    assert!(!report.has_drift && report.skipped_clouds.is_empty());
+    assert_eq!(report.summary.desired_total, 1);
+}
+
+#[test]
+fn empty_captured_clouds_skips_every_cloud() {
+    let bundle = golden(GOLDEN[4]);
+    let snap = LiveOrgSnapshot {
+        captured_clouds: Some(vec![]),
+        ..LiveOrgSnapshot::default()
+    };
+    let report = drift(&bundle, &snap);
+    assert!(!report.has_drift);
+    assert_eq!(
+        report.skipped_clouds,
+        vec![Cloud::Aws, Cloud::Azure, Cloud::Gcp]
+    );
+    assert_eq!(report.summary.desired_total, 0);
+    assert_eq!(
+        format_drift_text(&report),
+        "No drift detected (0/0 resources in sync). (skipped uncaptured clouds: aws, azure, gcp)\n"
+    );
+}
+
+#[test]
+fn skipped_clouds_are_noted_in_text_and_markdown() {
+    let bundle = golden(GOLDEN[4]);
+
+    // Clean report.
+    let clean = drift(&bundle, &captured_only(&bundle, &[Cloud::Gcp]));
+    assert_eq!(
+        format_drift_text(&clean),
+        "No drift detected (3/3 resources in sync). (skipped uncaptured clouds: aws, azure)\n"
+    );
+    let md = format_drift_markdown(&clean);
+    assert!(
+        md.contains(
+            "_Skipped uncaptured clouds: `aws`, `azure` (not in the snapshot's `capturedClouds`)._"
+        ),
+        "{md}"
+    );
+
+    // Drifted report.
+    let mut snap = captured_only(&bundle, &[Cloud::Gcp]);
+    snap.gcp.custom_constraints.clear();
+    let drifted = drift(&bundle, &snap);
+    assert!(drifted.has_drift);
+    let text = format_drift_text(&drifted);
+    assert!(
+        text.contains("\n  (skipped uncaptured clouds: aws, azure)\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\nAWS\n") && !text.contains("\nAzure\n"),
+        "{text}"
+    );
+    let md = format_drift_markdown(&drifted);
+    assert!(
+        md.contains("_Skipped uncaptured clouds: `aws`, `azure`"),
+        "{md}"
+    );
+    assert!(!md.contains("### AWS") && !md.contains("### Azure"), "{md}");
+
+    // Full coverage never mentions skipped clouds.
+    let full = drift(&bundle, &messy_snapshot(&bundle));
+    assert!(!format_drift_text(&full).contains("skipped"));
+    assert!(!format_drift_markdown(&full).contains("Skipped"));
+}
+
+// ---------------------------------------------------------------------------
+// Severity threshold (`--fail-on`, ticket `v0.9-01`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn severity_rank_is_explicit() {
+    assert!(DriftSeverity::Critical.rank() > DriftSeverity::Warning.rank());
+    assert!(DriftSeverity::Warning.rank() > DriftSeverity::Info.rank());
+    assert!(DriftSeverity::Critical.is_at_least(DriftSeverity::Info));
+    assert!(DriftSeverity::Warning.is_at_least(DriftSeverity::Warning));
+    assert!(!DriftSeverity::Info.is_at_least(DriftSeverity::Warning));
+    assert!(!DriftSeverity::Warning.is_at_least(DriftSeverity::Critical));
+}
+
+/// Golden 01 drifted so that its most severe finding is `max` (`None` = clean).
+fn report_with_max(bundle: &PolicyBundle, max: Option<DriftSeverity>) -> DriftReport {
+    let mut snap = LiveOrgSnapshot::from_bundle(bundle);
+    match max {
+        None => {}
+        // Shadow SCP only.
+        Some(DriftSeverity::Info) => snap.aws.policies.push(ObservedAwsPolicy {
+            name: "shadow".to_owned(),
+            policy_type: AwsPolicyType::ServiceControlPolicy,
+            document_json: "{}".to_owned(),
+            attached_target_ids: vec![],
+        }),
+        // Extra attachment only.
+        Some(DriftSeverity::Warning) => aws_policy(&mut snap, "poly-r-ab12-0")
+            .attached_target_ids
+            .push("123456789012".to_owned()),
+        // Missing SCP.
+        Some(DriftSeverity::Critical) => snap.aws.policies.retain(|p| p.name != "poly-r-ab12-0"),
+    }
+    drift(bundle, &snap)
+}
+
+#[test]
+fn has_finding_at_or_above_across_all_severities() {
+    let bundle = golden(GOLDEN[0]);
+    let all = [
+        DriftSeverity::Critical,
+        DriftSeverity::Warning,
+        DriftSeverity::Info,
+    ];
+
+    let clean = report_with_max(&bundle, None);
+    assert!(all.iter().all(|s| !clean.has_finding_at_or_above(*s)));
+
+    let info = report_with_max(&bundle, Some(DriftSeverity::Info));
+    assert_eq!(info.count_severity(DriftSeverity::Info), 1);
+    assert!(info.has_finding_at_or_above(DriftSeverity::Info));
+    assert!(!info.has_finding_at_or_above(DriftSeverity::Warning));
+    assert!(!info.has_finding_at_or_above(DriftSeverity::Critical));
+
+    let warning = report_with_max(&bundle, Some(DriftSeverity::Warning));
+    assert_eq!(warning.count_severity(DriftSeverity::Warning), 1);
+    assert_eq!(warning.count_severity(DriftSeverity::Critical), 0);
+    assert!(warning.has_finding_at_or_above(DriftSeverity::Info));
+    assert!(warning.has_finding_at_or_above(DriftSeverity::Warning));
+    assert!(!warning.has_finding_at_or_above(DriftSeverity::Critical));
+
+    let critical = report_with_max(&bundle, Some(DriftSeverity::Critical));
+    assert!(critical.count_severity(DriftSeverity::Critical) > 0);
+    assert!(all.iter().all(|s| critical.has_finding_at_or_above(*s)));
+    assert_eq!(
+        critical.has_finding_at_or_above(DriftSeverity::Critical),
+        critical.has_critical_drift
+    );
+}

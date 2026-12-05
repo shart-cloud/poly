@@ -14,7 +14,7 @@ SNAPSHOT_VERSION="live-snapshot.v1"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/capture-snapshot.sh [sources...] [--out <file>] [--now <rfc3339>]
+Usage: scripts/capture-snapshot.sh [sources...] [--all-clouds] [--out <file>] [--now <rfc3339>]
 
 Normalize AWS Organizations, Azure Policy, and GCP Org Policy state into a
 `live-snapshot.v1` JSON document for `poly drift <bundle.json> <snapshot.json>`.
@@ -48,13 +48,21 @@ Live read-only capture sources (repeatable; output goes through the same normali
   --live-gcp <parent>                gcloud org-policies list (+ list-custom-constraints
                                      for organizations)
 
+Coverage:
+  --all-clouds                     Declare every cloud captured (capturedClouds:
+                                   ["aws","azure","gcp"]) even when some had no source, so
+                                   `poly drift` reports their desired resources as missing
+
 Output:
   --out <file>                     Write the snapshot to <file> (default: stdout)
   --now <rfc3339>                  capturedAtUtc value (default: current UTC time)
   -h, --help                       Show this help
 
-Clouds with no source are emitted as empty sections; `poly drift` then reports every
-desired resource of that cloud as missing, so capture every cloud your bundle targets.
+The snapshot declares `capturedClouds`: the sorted set of clouds that had at least one
+source (e.g. ["gcp"] for a GCP-only capture). Clouds with no source are emitted as empty
+sections and `poly drift` skips them (reported as `skippedClouds`) instead of flagging
+every desired resource there as missing. Pass --all-clouds to treat an empty cloud as
+"nothing deployed" and get those resources reported missing.
 
 Exit status: 0 success, 1 capture/normalization error, 2 usage error.
 EOF
@@ -249,6 +257,7 @@ LIVE_AWS_TYPES="scp,rcp"
 OFFLINE_INPUTS=""   # lines of "<source>\t<path>"
 LIVE_AZURE_SCOPES=""
 LIVE_GCP_PARENTS=""
+ALL_CLOUDS=0
 
 add_offline() {
   [ -n "$2" ] || usage_error "option '$1' requires a value"
@@ -309,6 +318,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --live-aws)
       LIVE_AWS=1
+      shift
+      ;;
+    --all-clouds)
+      ALL_CLOUDS=1
       shift
       ;;
     -*)
@@ -374,6 +387,35 @@ if [ -n "$LIVE_GCP_PARENTS" ]; then
 $LIVE_GCP_PARENTS
 EOF
 fi
+
+# Declared coverage: every cloud with at least one offline or live source (or all three with
+# --all-clouds), in sorted order.
+CAPTURED_AWS="$LIVE_AWS"
+CAPTURED_AZURE=0
+CAPTURED_GCP=0
+if [ -n "$LIVE_AZURE_SCOPES" ]; then CAPTURED_AZURE=1; fi
+if [ -n "$LIVE_GCP_PARENTS" ]; then CAPTURED_GCP=1; fi
+if [ -n "$OFFLINE_INPUTS" ]; then
+  while IFS='	' read -r src _; do
+    case "$src" in
+      aws-*) CAPTURED_AWS=1 ;;
+      azure-*) CAPTURED_AZURE=1 ;;
+      gcp-*) CAPTURED_GCP=1 ;;
+    esac
+  done <<EOF
+$OFFLINE_INPUTS
+EOF
+fi
+if [ "$ALL_CLOUDS" -eq 1 ]; then
+  CAPTURED_AWS=1
+  CAPTURED_AZURE=1
+  CAPTURED_GCP=1
+fi
+CAPTURED_CLOUDS=""
+if [ "$CAPTURED_AWS" -eq 1 ]; then CAPTURED_CLOUDS="${CAPTURED_CLOUDS},\"aws\""; fi
+if [ "$CAPTURED_AZURE" -eq 1 ]; then CAPTURED_CLOUDS="${CAPTURED_CLOUDS},\"azure\""; fi
+if [ "$CAPTURED_GCP" -eq 1 ]; then CAPTURED_CLOUDS="${CAPTURED_CLOUDS},\"gcp\""; fi
+CAPTURED_CLOUDS="[${CAPTURED_CLOUDS#,}]"
 
 need_cmd jq "https://jqlang.github.io/jq/"
 
@@ -529,6 +571,7 @@ normalize gcp-custom-constraints norm_gcp_constraints "$WORK/n.gcpcc.json"
 jq -n \
   --arg version "$SNAPSHOT_VERSION" \
   --arg now "$NOW" \
+  --argjson captured "$CAPTURED_CLOUDS" \
   --slurpfile aws "$WORK/n.aws.json" \
   --slurpfile asg "$WORK/n.azasg.json" \
   --slurpfile def "$WORK/n.azdef.json" \
@@ -539,6 +582,7 @@ jq -n \
   '{
     schemaVersion: $version,
     capturedAtUtc: $now,
+    capturedClouds: $captured,
     aws: { policies: ($aws[0] | unique_by([.policyType, .name])) },
     azure: {
       customDefinitions: ($def[0] | unique_by([(.scope | ascii_downcase), (.name | ascii_downcase)])),
@@ -552,7 +596,7 @@ jq -n \
     }
   }' >"$WORK/snapshot.json"
 
-COUNTS="$(jq -r '"aws.policies=\(.aws.policies|length) azure.customDefinitions=\(.azure.customDefinitions|length) azure.initiatives=\(.azure.initiatives|length) azure.assignments=\(.azure.assignments|length) azure.exemptions=\(.azure.exemptions|length) gcp.customConstraints=\(.gcp.customConstraints|length) gcp.orgPolicies=\(.gcp.orgPolicies|length)"' "$WORK/snapshot.json")"
+COUNTS="$(jq -r '"capturedClouds=\(.capturedClouds|join(",")) aws.policies=\(.aws.policies|length) azure.customDefinitions=\(.azure.customDefinitions|length) azure.initiatives=\(.azure.initiatives|length) azure.assignments=\(.azure.assignments|length) azure.exemptions=\(.azure.exemptions|length) gcp.customConstraints=\(.gcp.customConstraints|length) gcp.orgPolicies=\(.gcp.orgPolicies|length)"' "$WORK/snapshot.json")"
 
 if [ -n "$OUT" ]; then
   out_dir="$(dirname "$OUT")"
