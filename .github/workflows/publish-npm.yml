@@ -1,23 +1,50 @@
-# npm publish pipeline for @poly/{dsl,packs,pulumi,alchemy} (ticket v0.5-03).
+# npm publish pipeline for @poly/{dsl,packs,pulumi,alchemy} (tickets v0.5-03, v0.9-03).
 #
-# - workflow_dispatch: dry run by default (`npm publish --dry-run`); set dry_run=false to publish.
-# - release (published): publishes the release tag when the NPM_TOKEN secret is configured,
-#   otherwise reports a clean dry-run skip.
+# Two jobs with a hard privilege boundary between them:
 #
-# Every run re-checks typecheck + tests, asserts the four packages share one version (== the
-# release tag on `release`), packs each package with `bun pm pack` (which rewrites
-# `workspace:*` ranges), and fails closed on tarball hygiene problems before anything is
-# published. Packages publish in dependency order: @poly/dsl first.
+#   verify-and-pack  contents: read ONLY. Checks out the repo, runs repo code (bun install,
+#                    typecheck, tests, `bun pm pack`), asserts version parity and tarball
+#                    hygiene, and uploads the packed .tgz files + pack-manifest.json as an
+#                    artifact. It never sees NPM_TOKEN and cannot mint an OIDC token.
+#   publish          contents: read + id-token: write (npm provenance). Never checks out or runs
+#                    repo code: it downloads the verified tarballs, re-validates them as data
+#                    (names, versions, SHA-256, no workspace: ranges), and runs
+#                    `npm publish <tgz> --ignore-scripts` in dependency order.
+#
+# Triggers:
+# - workflow_call (from release.yml after the GitHub Release is published): `tag` is the release
+#   tag (v1.2.3). dist-tag is `next` for prereleases (tag contains `-`), else `latest`. If the
+#   NPM_TOKEN secret is not configured, it falls back to a dry run with a notice.
+# - workflow_dispatch: manual run from `ref` with npm dist-tag `dist_tag`; dry run by default.
+#   dry_run=false requires NPM_TOKEN.
+#
+# Every input is validated before checkout and reaches shell code only through env: (never
+# `${{ }}` inside run:).
 name: Publish npm packages
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.5.0 (must equal every package version)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (npm publish --dry-run)"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      NPM_TOKEN:
+        description: "npm automation token; without it the run is a dry run"
+        required: false
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Dry run only (npm publish --dry-run); uncheck to publish"
         type: boolean
         default: true
-      tag:
+      dist_tag:
         description: "npm dist-tag (e.g. latest, next)"
         type: string
         default: latest
@@ -25,87 +52,98 @@ on:
         description: "Git ref to publish from (branch, tag, or SHA)"
         type: string
         default: main
-  release:
-    types: [published]
 
-# Least privilege: read the repo and mint an OIDC token for npm provenance; nothing else.
+# Least privilege by default; only the `publish` job adds id-token: write.
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
-  group: publish-npm-${{ github.event.release.tag_name || inputs.ref || github.ref }}
+  group: publish-npm-${{ inputs.tag || inputs.ref || github.ref }}
   cancel-in-progress: false
 
+env:
+  # Dependency order: @poly/packs depends on @poly/dsl.
+  PACKAGES: "packages/dsl packages/packs packages/pulumi packages/alchemy"
+  PACKAGE_NAMES: "@poly/dsl @poly/packs @poly/pulumi @poly/alchemy"
+  ARTIFACT_NAME: npm-tarballs
+
 jobs:
-  publish:
-    name: npm publish (@poly/*)
+  verify-and-pack:
+    name: verify + pack (@poly/*)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Runs repo code: read-only token, no OIDC, no npm credentials.
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      dist_tag: ${{ steps.mode.outputs.dist_tag }}
+      dry_run: ${{ steps.mode.outputs.dry_run }}
+      release_tag: ${{ steps.mode.outputs.release_tag }}
     env:
       # All event/input data reaches shell code through env vars only (never `${{ }}` in run:).
-      EVENT_NAME: ${{ github.event_name }}
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
-      RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+      INPUT_RELEASE_TAG: ${{ inputs.tag }}
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
-      INPUT_DIST_TAG: ${{ inputs.tag }}
+      INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+      INPUT_REF: ${{ inputs.ref }}
       PACK_DIR: ${{ github.workspace }}/.npm-tarballs
-      # Dependency order: @poly/packs depends on @poly/dsl.
-      PACKAGES: "packages/dsl packages/packs packages/pulumi packages/alchemy"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || inputs.ref }}
-          persist-credentials: false
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install Node.js (npm CLI for publish --provenance)
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-
-      - name: Resolve publish mode
+      # Validate every input before it is used anywhere (including checkout's `ref:`).
+      - name: Resolve + validate inputs
         id: mode
         shell: bash
-        env:
-          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "release" ]]; then
-            if [[ "${RELEASE_PRERELEASE}" == "true" ]]; then dist_tag="next"; else dist_tag="latest"; fi
-            if [[ "${HAS_NPM_TOKEN}" == "true" ]]; then
-              dry_run="false"
-            else
-              dry_run="true"
-              echo "::notice title=npm publish skipped::NPM_TOKEN secret is not configured; running a dry run only for ${RELEASE_TAG}."
-            fi
-          else
-            dist_tag="${INPUT_DIST_TAG}"
-            dry_run="${INPUT_DRY_RUN}"
-            if [[ "${dry_run}" == "false" && "${HAS_NPM_TOKEN}" != "true" ]]; then
-              echo "::error::dry_run=false requires the NPM_TOKEN repository secret"
+          if [[ -n "${INPUT_RELEASE_TAG}" ]]; then
+            # workflow_call from release.yml
+            release_tag="${INPUT_RELEASE_TAG}"
+            if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::invalid release tag '${release_tag}' (expected v1.2.3 or v1.2.3-rc.1)"
               exit 1
             fi
+            checkout_ref="refs/tags/${release_tag}"
+            if [[ "${release_tag}" == *-* ]]; then dist_tag="next"; else dist_tag="latest"; fi
+          else
+            # workflow_dispatch
+            release_tag=""
+            checkout_ref="${INPUT_REF}"
+            dist_tag="${INPUT_DIST_TAG}"
+            # A plain git ref name or SHA: no whitespace, no leading `-` (option injection), no
+            # `..`, `//`, `@{`, trailing `/`, `.`, or `.lock`.
+            if [[ ! "${checkout_ref}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] ||
+              [[ "${checkout_ref}" == *..* || "${checkout_ref}" == *//* ]] ||
+              [[ "${checkout_ref}" == */ || "${checkout_ref}" == *. || "${checkout_ref}" == *.lock ]]; then
+              echo "::error::invalid ref '${checkout_ref}' (expected a branch, tag, or commit SHA)"
+              exit 1
+            fi
+          fi
+          dry_run="${INPUT_DRY_RUN}"
+          if [[ "${dry_run}" != "true" && "${dry_run}" != "false" ]]; then
+            echo "::error::invalid dry_run value '${dry_run}'"
+            exit 1
           fi
           if [[ ! "${dist_tag}" =~ ^[a-z][a-z0-9._-]{0,63}$ ]]; then
             echo "::error::invalid npm dist-tag '${dist_tag}'"
             exit 1
           fi
-          if [[ "${dry_run}" != "true" && "${dry_run}" != "false" ]]; then
-            echo "::error::invalid dry_run value '${dry_run}'"
-            exit 1
-          fi
-          echo "dist_tag=${dist_tag}" >> "${GITHUB_OUTPUT}"
-          echo "dry_run=${dry_run}" >> "${GITHUB_OUTPUT}"
-          echo "mode: dry_run=${dry_run} dist_tag=${dist_tag}"
+          {
+            echo "release_tag=${release_tag}"
+            echo "checkout_ref=${checkout_ref}"
+            echo "dist_tag=${dist_tag}"
+            echo "dry_run=${dry_run}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "mode: ref=${checkout_ref} dist_tag=${dist_tag} dry_run(requested)=${dry_run}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.mode.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          # Pinned for a reproducible pack (bun.lock is lockfileVersion 2: needs Bun >= 1.3).
+          bun-version: "1.4.0"
 
       - name: bun install --frozen-lockfile
         run: bun install --frozen-lockfile
@@ -116,9 +154,11 @@ jobs:
       - name: bun test
         run: bun run test
 
-      - name: Packages share one version (== release tag on release)
+      - name: Packages share one version (== release tag when called from release.yml)
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.mode.outputs.release_tag }}
         run: |
           set -euo pipefail
           version=""
@@ -137,20 +177,20 @@ jobs:
             echo "::error::invalid package version '${version}'"
             exit 1
           fi
-          if [[ "${EVENT_NAME}" == "release" && "${RELEASE_TAG#v}" != "${version}" ]]; then
+          if [[ -n "${RELEASE_TAG}" && "${RELEASE_TAG#v}" != "${version}" ]]; then
             echo "::error::release tag ${RELEASE_TAG} does not match package version ${version}"
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Pack + tarball hygiene (no tests, LICENSE present, no workspace ranges)
+      - name: Pack + tarball hygiene (no tests, LICENSE present, no workspace ranges, exact @poly/* deps)
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           rm -rf "${PACK_DIR}" && mkdir -p "${PACK_DIR}"
-          : > "${PACK_DIR}/order.txt"
+          entries="[]"
           for pkg in ${PACKAGES}; do
             name="$(jq -r .name "${pkg}/package.json")"
             echo "::group::${name}"
@@ -185,24 +225,138 @@ jobs:
               echo "::error::${name} depends on ${stale//$'\n'/, } but is publishing ${VERSION}; refresh bun.lock (bun install)"
               exit 1
             fi
-            echo "${name} ${tgz}" >> "${PACK_DIR}/order.txt"
+            sha="$(sha256sum "${tgz}" | cut -d' ' -f1)"
+            entries="$(jq -c --arg n "${name}" --arg f "$(basename "${tgz}")" --arg s "${sha}" \
+              '. + [{name: $n, file: $f, sha256: $s}]' <<<"${entries}")"
             echo "::endgroup::"
           done
-          cat "${PACK_DIR}/order.txt"
+          jq -n --arg v "${VERSION}" --argjson p "${entries}" '{version: $v, packages: $p}' \
+            > "${PACK_DIR}/pack-manifest.json"
+          cat "${PACK_DIR}/pack-manifest.json"
+
+      - name: Upload verified tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            .npm-tarballs/*.tgz
+            .npm-tarballs/pack-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: npm publish (@poly/*)
+    needs: verify-and-pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only privileged job: OIDC for npm provenance. It never checks out or runs repo code.
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.verify-and-pack.outputs.version }}
+      DIST_TAG: ${{ needs.verify-and-pack.outputs.dist_tag }}
+      REQUESTED_DRY_RUN: ${{ needs.verify-and-pack.outputs.dry_run }}
+      RELEASE_TAG: ${{ needs.verify-and-pack.outputs.release_tag }}
+      TARBALL_DIR: ${{ github.workspace }}/npm-tarballs
+    steps:
+      - name: Download verified tarballs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: npm-tarballs
+
+      - name: Install Node.js (npm CLI for publish --provenance)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Resolve publish mode
+        id: mode
+        shell: bash
+        env:
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          dry_run="${REQUESTED_DRY_RUN}"
+          if [[ "${dry_run}" != "true" && "${dry_run}" != "false" ]]; then
+            echo "::error::invalid dry_run value '${dry_run}'"
+            exit 1
+          fi
+          if [[ "${dry_run}" == "false" && "${HAS_NPM_TOKEN}" != "true" ]]; then
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              dry_run="true"
+              echo "::notice title=npm publish skipped::NPM_TOKEN secret is not configured; running a dry run only for ${RELEASE_TAG}."
+            else
+              echo "::error::dry_run=false requires the NPM_TOKEN repository secret"
+              exit 1
+            fi
+          fi
+          echo "dry_run=${dry_run}" >> "${GITHUB_OUTPUT}"
+          echo "mode: dry_run=${dry_run} dist_tag=${DIST_TAG}"
+
+      # The artifact was produced by a job that ran repo code: treat it as untrusted data and
+      # re-check it here without executing anything from it.
+      - name: Re-validate tarballs (names, version, SHA-256, no workspace ranges)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid package version '${VERSION}'"
+            exit 1
+          fi
+          if [[ -n "${RELEASE_TAG}" && "${RELEASE_TAG#v}" != "${VERSION}" ]]; then
+            echo "::error::release tag ${RELEASE_TAG} does not match package version ${VERSION}"
+            exit 1
+          fi
+          if [[ ! "${DIST_TAG}" =~ ^[a-z][a-z0-9._-]{0,63}$ ]]; then
+            echo "::error::invalid npm dist-tag '${DIST_TAG}'"
+            exit 1
+          fi
+          manifest="${TARBALL_DIR}/pack-manifest.json"
+          [[ "$(jq -r .version "${manifest}")" == "${VERSION}" ]] ||
+            { echo "::error::pack-manifest.json version does not match ${VERSION}"; exit 1; }
+          : > "${RUNNER_TEMP}/publish-order.txt"
+          # Order and names come from this workflow, never from the artifact.
+          for name in ${PACKAGE_NAMES}; do
+            entry="$(jq -c --arg n "${name}" '[.packages[] | select(.name == $n)]' "${manifest}")"
+            [[ "$(jq 'length' <<<"${entry}")" == "1" ]] ||
+              { echo "::error::pack-manifest.json needs exactly one entry for ${name}"; exit 1; }
+            file="$(jq -r '.[0].file' <<<"${entry}")"
+            sha="$(jq -r '.[0].sha256' <<<"${entry}")"
+            if [[ ! "${file}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.tgz$ ]]; then
+              echo "::error::unsafe tarball file name '${file}' for ${name}"
+              exit 1
+            fi
+            tgz="${TARBALL_DIR}/${file}"
+            [[ -f "${tgz}" && ! -L "${tgz}" ]] || { echo "::error::${file} missing"; exit 1; }
+            [[ "$(sha256sum "${tgz}" | cut -d' ' -f1)" == "${sha}" ]] ||
+              { echo "::error::SHA-256 mismatch for ${file}"; exit 1; }
+            pkg_json="$(tar -xzOf "${tgz}" package/package.json)"
+            if [[ "$(jq -r '.name + "@" + .version' <<<"${pkg_json}")" != "${name}@${VERSION}" ]]; then
+              echo "::error::${file} is not ${name}@${VERSION}"
+              exit 1
+            fi
+            if grep -q '"workspace:' <<<"${pkg_json}"; then
+              echo "::error::${file} still has workspace: dependency ranges"
+              exit 1
+            fi
+            echo "${name} ${tgz}" >> "${RUNNER_TEMP}/publish-order.txt"
+          done
+          cat "${RUNNER_TEMP}/publish-order.txt"
 
       - name: npm publish (dependency order)
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
           DRY_RUN: ${{ steps.mode.outputs.dry_run }}
-          DIST_TAG: ${{ steps.mode.outputs.dist_tag }}
           NODE_AUTH_TOKEN: ${{ steps.mode.outputs.dry_run == 'false' && secrets.NPM_TOKEN || '' }}
         run: |
           set -euo pipefail
           while read -r name tgz; do
             if [[ "${DRY_RUN}" == "true" ]]; then
               echo "::group::npm publish --dry-run ${name}@${VERSION} (tag ${DIST_TAG})"
-              npm publish "${tgz}" --dry-run --access public --tag "${DIST_TAG}"
+              npm publish "${tgz}" --dry-run --ignore-scripts --access public --tag "${DIST_TAG}"
               echo "::endgroup::"
               continue
             fi
@@ -212,9 +366,9 @@ jobs:
               continue
             fi
             echo "::group::npm publish ${name}@${VERSION} (tag ${DIST_TAG})"
-            npm publish "${tgz}" --access public --provenance --tag "${DIST_TAG}"
+            npm publish "${tgz}" --ignore-scripts --access public --provenance --tag "${DIST_TAG}"
             echo "::endgroup::"
-          done < "${PACK_DIR}/order.txt"
+          done < "${RUNNER_TEMP}/publish-order.txt"
           if [[ "${DRY_RUN}" == "true" ]]; then
             echo "### npm publish: dry run (nothing published)" >> "${GITHUB_STEP_SUMMARY}"
           else

@@ -10,26 +10,31 @@ branding:
 
 inputs:
   spec:
-    description: "Path to the `.ts` or `.json` PolicySpec (relative to the workspace)."
+    description: "Path to the `.ts` or `.json` PolicySpec (relative to the workspace). A symlink is refused."
     required: true
   version:
-    description: "Poly release tag to download, e.g. `v0.4.0`, or `latest`. Ignored when the POLY_BIN env var points at an installed binary."
+    description: >-
+      Poly release tag to download, e.g. `v0.5.0`. Defaults to an immutable release pin rather
+      than `latest`, so a new release never changes what an existing workflow runs; set it to
+      the same tag as `uses: shart-cloud/poly@<tag>`. `latest` is still accepted as an explicit
+      opt-in. Ignored when the POLY_BIN env var points at an installed binary.
     required: false
-    default: "latest"
+    # Pinned per release (keep in sync with DEFAULT_VERSION in scripts/action-run.sh).
+    default: "v0.5.0"
   base-bundle:
-    description: "Optional baseline `policy-bundle.v1.json` to `poly diff` the compiled bundle against."
+    description: "Optional baseline `policy-bundle.v1.json` to `poly diff` the compiled bundle against. A symlink is refused."
     required: false
     default: ""
   conformance-suite:
-    description: "Optional ConformanceSuite file or directory; simulated against both bundles to detect ALLOW<->DENY flips."
+    description: "Optional ConformanceSuite file or directory; simulated against both bundles to detect ALLOW<->DENY flips. A symlink (or any symlink inside the directory) is refused."
     required: false
     default: ""
   schemas:
-    description: "Optional custom `schema-pack.v1.json` (default: the SchemaPack embedded in poly)."
+    description: "Optional custom `schema-pack.v1.json` (default: the SchemaPack embedded in poly). A symlink is refused."
     required: false
     default: ""
   lock:
-    description: "Optional `policy.lock.json` to honour. It is copied into `out`; the original is never modified."
+    description: "Optional `policy.lock.json` to honour. It is copied into `out`; the original is never modified. A symlink is refused."
     required: false
     default: ""
   now:

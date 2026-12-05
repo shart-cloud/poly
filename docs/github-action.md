@@ -22,6 +22,8 @@ Pull requests from forks get a read-only `GITHUB_TOKEN`. The action logs a warni
 
 ## Minimal PR check
 
+`version` defaults to a pinned release (`v0.5.0` for this release of the action). Keep it equal to the `@<tag>` in `uses:`, so the runner script and the binary come from the same release. `version: latest` still works if you want every new release automatically.
+
 ```yaml
 name: poly
 on: pull_request
@@ -121,11 +123,11 @@ Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte li
 
 | Input | Default | Description |
 |---|---|---|
-| `spec` | **required** | `.ts` or `.json` PolicySpec, relative to the workspace. `.ts` specs need [Bun](https://bun.sh) on the runner (`oven-sh/setup-bun`). |
-| `version` | `latest` | Release tag to download (`v0.5.0`, `0.5.0`, or `latest`). Pin a tag for reproducible CI. |
-| `base-bundle` | `""` | Baseline `policy-bundle.v1.json` for `poly diff`. A path that does not exist is reported and skipped, unless `fail-on-regression` is `true` (then it fails; see `allow-missing-base`). |
-| `conformance-suite` | `""` | ConformanceSuite file or directory, simulated against both bundles to find behavior flips. Check it out from the base branch, not the PR head. |
-| `schemas` | `""` | Custom `schema-pack.v1.json`. The default is the SchemaPack embedded in poly. |
+| `spec` | **required** | `.ts` or `.json` PolicySpec, relative to the workspace. `.ts` specs need [Bun](https://bun.sh) on the runner (`oven-sh/setup-bun`). A symlink is refused. |
+| `version` | `v0.5.0` | Release tag to download (`v0.5.0`, `0.5.0`, or `latest`). The default is an immutable release pin, bumped with each action release, so a new poly release never changes what an existing workflow runs. Set it to the same tag as `uses: shart-cloud/poly@<tag>`. `latest` still works, but only as an explicit opt-in. |
+| `base-bundle` | `""` | Baseline `policy-bundle.v1.json` for `poly diff`. A path that does not exist is reported and skipped, unless `fail-on-regression` is `true` (then it fails; see `allow-missing-base`). A symlink is refused. |
+| `conformance-suite` | `""` | ConformanceSuite file or directory, simulated against both bundles to find behavior flips. Check it out from the base branch, not the PR head. A symlink, or any symlink inside the directory, is refused. |
+| `schemas` | `""` | Custom `schema-pack.v1.json`. The default is the SchemaPack embedded in poly. A symlink is refused. |
 | `lock` | `""` | `policy.lock.json` to honour. It is copied to `<out>/policy.lock.json`, and the updated copy is written there. Your file is never modified. A symlink is refused. |
 | `now` | `""` | RFC 3339 UTC clock. The default is the current UTC time, and `check` and `compile` use the same instant. |
 | `emit` | `tf` | `none` (bundle only), `tf`, or `all`. The bundle is always written. |
@@ -159,7 +161,7 @@ Ten FINOS CCC controls fill three AWS SCP slots to 96–99% of the 5,120-byte li
 
 - an input is invalid, or the release download or checksum verification fails,
 - `fail-on-regression: true` is set and `base-bundle` is empty or missing (unless `allow-missing-base: true`),
-- `out` or `lock` is, or contains, a symlink,
+- `out`, `spec`, `lock`, `schemas`, `base-bundle`, or `conformance-suite` is a symlink, sits under a symlinked directory inside the workspace, or (for `out` and a `conformance-suite` directory) contains one. This is checked before poly runs,
 - `poly compile` fails,
 - `poly check` reports errors, or reports warnings with `strict: true`,
 - `poly diff` errors, or finds regressions with `fail-on-regression: true`.
@@ -173,7 +175,9 @@ Comment failures never fail the step. They log a warning instead.
 - poly's output is printed between `::stop-commands::` markers, so text from the spec cannot inject workflow commands.
 - The sticky comment is matched by the `<!-- poly-policy-diff -->` marker, and only on comments written by the token's own identity: the Actions bot for `GITHUB_TOKEN`, or the token's user for a PAT. A human comment that copies the marker is never edited.
 - poly runs with `GITHUB_TOKEN`, `INPUT_GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` removed from its environment, so a `.ts` spec evaluated by Bun cannot read the comment token from its environment. A `.ts` spec is still arbitrary code running as the runner user. Check out with `persist-credentials: false` so the token is not left in `.git/config` either.
-- The action refuses to follow symlinks in `out` (the directory, its in-workspace parents, and every file inside it) and in `lock`, so a committed symlink cannot redirect the report, the lockfile copy, or emitted IaC to another file.
+- The action refuses to follow symlinks in `out` (the directory, its in-workspace parents, and every file inside it), so a committed symlink cannot redirect the report, the lockfile copy, or emitted IaC to another file.
+- It also refuses symlinks in every input it reads: `spec`, `lock`, `schemas`, `base-bundle`, and `conformance-suite` (the path, its in-workspace parents, and, for a suite directory, every entry inside it). Otherwise a pull request could commit `spec.json -> /etc/passwd`, or a link to a runner credential file, and leak its contents through compile errors into the job summary and PR comment. The check runs before poly is downloaded or started, and again before `poly diff`.
+- The default `version` is a pinned release tag, not `latest`, so the binary a workflow runs only changes when the workflow changes.
 - The `fail-on-regression` gate fails closed when the baseline is missing (see `allow-missing-base`). Build the baseline and take the ConformanceSuite from the base branch, so the PR under test cannot edit what it is checked against.
 - Untrusted text in the report (compile, check, and diff stderr) is put in a code fence longer than any `~` run in it, so it cannot close the fence and inject Markdown into the PR comment.
 - The PR comment is created with a single, non-retried `POST`, so a timeout cannot create duplicate comments. With the curl transport, reads and updates (`GET`, `PATCH`) are retried.

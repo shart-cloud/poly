@@ -303,40 +303,134 @@ expect_fail scripts/render-homebrew-formula.sh --checksums "${sums}"
 ok "render-homebrew-formula.sh fails closed on missing, malformed, or duplicate hashes and bad versions"
 
 # --------------------------------------------------------------------------------------------
-# 4. publish-npm.yml parses as YAML with the expected shape
+# 4. publish-npm.yml (split verify/publish jobs) + release.yml (calls it after the release)
 # --------------------------------------------------------------------------------------------
 wf=".github/workflows/publish-npm.yml"
+rwf=".github/workflows/release.yml"
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' 2>/dev/null; then
-  python3 - "${wf}" <<'PY'
+  python3 -I - "${wf}" <<'PY'
 import sys, yaml
 w = yaml.safe_load(open(sys.argv[1]))
 on = w.get("on", w.get(True))  # PyYAML 1.1 parses the `on` key as boolean True
-assert "workflow_dispatch" in on and "release" in on, on
+assert set(on) == {"workflow_call", "workflow_dispatch"}, sorted(on)
+
+call = on["workflow_call"]
+assert call["inputs"]["tag"]["type"] == "string" and call["inputs"]["tag"]["required"] is True
+assert call["inputs"]["dry_run"]["type"] == "boolean"
+assert set(call.get("secrets", {})) == {"NPM_TOKEN"}, call.get("secrets")
+assert call["secrets"]["NPM_TOKEN"]["required"] is False  # unset -> dry-run fallback
+
 inputs = on["workflow_dispatch"]["inputs"]
 assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] is True
-assert inputs["tag"]["default"] == "latest" and inputs["ref"]["default"] == "main"
-assert on["release"]["types"] == ["published"]
-assert w["permissions"] == {"contents": "read", "id-token": "write"}, w["permissions"]
-job = w["jobs"]["publish"]
-assert job["permissions"] == {"contents": "read", "id-token": "write"}
-runs = "\n".join(s.get("run", "") for s in job["steps"])
-assert "${{" not in runs, "expression interpolated into run: shell code"
-for needle in ("bun install --frozen-lockfile", "bun run typecheck", "bun run test", "npm publish", "--provenance", "--dry-run"):
-    assert needle in runs, needle
-order = job["env"]["PACKAGES"].split()
+assert inputs["dist_tag"]["default"] == "latest" and inputs["ref"]["default"] == "main"
+
+# Least privilege: no id-token at the workflow level; exactly two jobs.
+assert w["permissions"] == {"contents": "read"}, w["permissions"]
+jobs = w["jobs"]
+assert set(jobs) == {"verify-and-pack", "publish"}, sorted(jobs)
+
+def steps_run(job):
+    return "\n".join(s.get("run", "") for s in job["steps"])
+
+def step_using(job, prefix):
+    return [s for s in job["steps"] if s.get("uses", "").startswith(prefix)]
+
+for name, job in jobs.items():
+    assert "${{" not in steps_run(job), f"{name}: expression interpolated into run: shell code"
+
+# verify-and-pack: runs repo code with a read-only token and no OIDC / npm credentials.
+vp = jobs["verify-and-pack"]
+assert vp["permissions"] == {"contents": "read"}, vp["permissions"]
+assert "needs" not in vp
+vp_text = yaml.safe_dump(vp)
+assert "NPM_TOKEN" not in vp_text and "NODE_AUTH_TOKEN" not in vp_text, "npm credentials in verify-and-pack"
+assert "run" in vp["steps"][0] and "invalid ref" in vp["steps"][0]["run"], \
+    "inputs must be validated before checkout"
+(checkout,) = step_using(vp, "actions/checkout@")
+assert checkout["with"]["persist-credentials"] is False
+assert checkout["with"]["ref"] == "${{ steps.mode.outputs.checkout_ref }}", checkout["with"]["ref"]
+(bun,) = step_using(vp, "oven-sh/setup-bun@")
+bv = str(bun["with"]["bun-version"])
+assert bv != "latest" and bv.count(".") == 2, f"bun-version must be pinned, got {bv!r}"
+run = steps_run(vp)
+for needle in ("bun install --frozen-lockfile", "bun run typecheck", "bun run test", "bun pm pack",
+               "package/LICENSE", '"workspace:', 'startswith("@poly/")', ".test(-d)?",
+               "pack-manifest.json", "does not match package version", "invalid ref"):
+    assert needle in run, needle
+assert "npm publish" not in run, "verify-and-pack must not publish"
+(up,) = step_using(vp, "actions/upload-artifact@")
+assert "*.tgz" in up["with"]["path"] and "pack-manifest.json" in up["with"]["path"]
+assert up["with"]["if-no-files-found"] == "error"
+
+# publish: privileged, but never checks out or runs repo code.
+pub = jobs["publish"]
+assert pub["needs"] == "verify-and-pack", pub.get("needs")
+assert pub["permissions"] == {"contents": "read", "id-token": "write"}, pub["permissions"]
+assert not step_using(pub, "actions/checkout@"), "publish must not check out the repo"
+assert not step_using(pub, "oven-sh/setup-bun@"), "publish must not install Bun"
+(dl,) = step_using(pub, "actions/download-artifact@")
+assert dl["with"]["name"] == up["with"]["name"]
+run = steps_run(pub)
+for banned in ("bun ", "npm install", "npm ci", "npm run", "make "):
+    assert banned not in run, f"publish runs repo code: {banned!r}"
+for needle in ("npm publish", "--provenance", "--dry-run", "--access public", "--ignore-scripts",
+               "sha256sum", "NPM_TOKEN secret is not configured"):
+    assert needle in run, needle
+for line in run.splitlines():  # every npm publish skips lifecycle scripts
+    if line.strip().startswith("npm publish"):
+        assert "--ignore-scripts" in line, line
+
+order = w["env"]["PACKAGES"].split()
 assert order == ["packages/dsl", "packages/packs", "packages/pulumi", "packages/alchemy"], order
+names = w["env"]["PACKAGE_NAMES"].split()
+assert names == ["@poly/dsl", "@poly/packs", "@poly/pulumi", "@poly/alchemy"], names
 PY
-  ok "publish-npm.yml parses (python3 yaml): triggers, least privilege, no \${{ }} in run:, dsl-first order"
+  ok "publish-npm.yml: read-only verify-and-pack -> publish (needs, id-token), workflow_call, no \${{ }} in run:, dsl-first"
+
+  python3 -I - "${rwf}" "${wf}" <<'PY'
+import sys, yaml
+w = yaml.safe_load(open(sys.argv[1]))
+pub_wf = yaml.safe_load(open(sys.argv[2]))
+on = w.get("on", w.get(True))
+assert on["push"]["tags"] == ["v*"], on["push"]
+assert w["permissions"] == {"contents": "read"}, w["permissions"]
+jobs = w["jobs"]
+for name, job in jobs.items():
+    for s in job.get("steps", []):
+        assert "${{" not in s.get("run", ""), f"{name}: expression interpolated into run: shell code"
+assert jobs["build-cli"]["timeout-minutes"] == 45, jobs["build-cli"]["timeout-minutes"]
+first = jobs["verify"]["steps"][0]
+assert "run" in first and "invalid release tag" in first["run"], "verify must validate the tag before checkout"
+
+npm = jobs["publish-npm"]
+assert npm["uses"] == "./.github/workflows/publish-npm.yml", npm["uses"]
+assert npm["needs"] == "publish-release", npm["needs"]
+assert npm["permissions"] == {"contents": "read", "id-token": "write"}, npm["permissions"]
+assert npm["with"]["dry_run"] is False
+assert npm["with"]["tag"] == "${{ inputs.tag || github.ref_name }}", npm["with"]["tag"]
+assert npm["secrets"] == "inherit" or set(npm["secrets"]) <= {"NPM_TOKEN"}, npm["secrets"]
+callee = pub_wf.get("on", pub_wf.get(True))["workflow_call"]["inputs"]
+missing = [k for k, v in callee.items() if v.get("required") and k not in npm["with"]]
+assert not missing, missing
+PY
+  ok "release.yml: valid YAML, publish-npm calls publish-npm.yml after publish-release, build-cli timeout 45"
 elif command -v ruby >/dev/null 2>&1; then
-  ruby -ryaml -e 'w = YAML.safe_load(File.read(ARGV[0])); abort("bad permissions") unless w["permissions"] == {"contents" => "read", "id-token" => "write"}' "${wf}"
-  ok "publish-npm.yml parses (ruby yaml)"
+  ruby -ryaml -e '
+    w = YAML.safe_load(File.read(ARGV[0]))
+    abort("bad permissions") unless w["permissions"] == {"contents" => "read"}
+    abort("missing jobs") unless w["jobs"].keys.sort == ["publish", "verify-and-pack"]
+    abort("verify-and-pack must be read-only") unless w["jobs"]["verify-and-pack"]["permissions"] == {"contents" => "read"}
+    r = YAML.safe_load(File.read(ARGV[1]))
+    abort("release.yml lacks publish-npm") unless r["jobs"]["publish-npm"]
+  ' "${wf}" "${rwf}"
+  ok "publish-npm.yml + release.yml parse (ruby yaml)"
 else
   fail "no YAML parser available (python3 + PyYAML or ruby) to validate ${wf}"
 fi
 
 if command -v actionlint >/dev/null 2>&1; then
-  actionlint "${wf}" || fail "actionlint ${wf}"
-  ok "actionlint ${wf}"
+  actionlint "${wf}" "${rwf}" || fail "actionlint ${wf} ${rwf}"
+  ok "actionlint ${wf} ${rwf}"
 fi
 
 echo "test-packaging: all ${pass} checks passed"

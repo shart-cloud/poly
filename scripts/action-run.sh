@@ -20,14 +20,17 @@
 # credentials) removed from its environment, because `.ts` specs are executed by Bun.
 #
 # Exit status: 0 on success; 1 if inputs are invalid (including fail-on-regression without an
-# existing base-bundle, unless allow-missing-base), `out`/`lock` involve a symlink, the binary
-# cannot be verified, compile fails,
+# existing base-bundle, unless allow-missing-base), `out`, `spec`, `lock`, `schemas`,
+# `base-bundle`, or `conformance-suite` involve a symlink, the binary cannot be verified, compile
+# fails,
 # `poly check` fails (errors, or warnings under strict), `poly diff` errors, or the regression gate
 # trips. The report, outputs, and PR comment are always written before a policy failure exits.
 set -euo pipefail
 
 readonly MARKER='<!-- poly-policy-diff -->'
 readonly DEFAULT_RELEASE_BASE_URL='https://github.com/shart-cloud/poly/releases'
+# Keep in sync with the `version` input default in action.yml (an immutable release, not `latest`).
+readonly DEFAULT_VERSION='v0.5.0'
 readonly COMMENT_MAX_CHARS=65000
 
 # --- logging ---------------------------------------------------------------------------------
@@ -109,8 +112,75 @@ safe_path() {
   esac
 }
 
+# --- symlink guards --------------------------------------------------------------------------
+#
+# A repository (and so a pull request) can commit symlinks. Following one would let a PR point
+# `spec: policy.json -> /etc/passwd` (or at a runner credential file) and leak its contents into
+# compile errors, the job summary, and the PR comment, or redirect the report and emitted IaC into
+# another file. Every path input is therefore refused, not followed, if it involves a symlink.
+
+# assert_path_has_no_symlinks <input-name> <path> <read|write>
+# Checks every component of <path> that lies inside the workspace (relative paths, or absolute
+# paths under $PWD); parents outside the workspace (e.g. /tmp -> /private/tmp) belong to the
+# runner, so only the final component of such a path is checked.
+assert_path_has_no_symlinks() {
+  local name="$1" path="$2" verb="$3" rel prefix part
+  # `[ -L dir/ ]` follows the link: drop trailing slashes so `suite-link/` is still caught.
+  while [ "${#path}" -gt 1 ] && [ "${path%/}" != "$path" ]; do path="${path%/}"; done
+  case "$path" in
+    /*)
+      case "$path" in
+        "$PWD"/*) rel="${path#"$PWD"/}" prefix="$PWD" ;;
+        *) rel="" prefix="$path" ;;
+      esac
+      ;;
+    *) rel="$path" prefix="" ;;
+  esac
+  if [ -z "$rel" ]; then
+    if [ -L "$prefix" ]; then
+      die "$name \`$2\` is a symlink; refusing to $verb through it"
+    fi
+    return 0
+  fi
+  while [ -n "$rel" ]; do
+    part="${rel%%/*}"
+    case "$rel" in */*) rel="${rel#*/}" ;; *) rel="" ;; esac
+    [ -n "$part" ] || continue
+    if [ -z "$prefix" ]; then prefix="$part"; else prefix="$prefix/$part"; fi
+    if [ -L "$prefix" ]; then
+      if [ -z "$rel" ]; then
+        die "$name \`$2\` is a symlink; refusing to $verb through it"
+      fi
+      die "$name \`$2\` contains a symlink (\`$prefix\`); refusing to $verb through it"
+    fi
+  done
+}
+
+# assert_tree_has_no_symlinks <input-name> <dir> <read|write> [hint]: no symlink anywhere under it.
+assert_tree_has_no_symlinks() {
+  local name="$1" dir="$2" verb="$3" hint="${4:-Remove them.}" links nl=$'\n'
+  links="$(find "$(safe_path "$dir")" -type l -print 2>/dev/null)" ||
+    die "could not scan $name \`$dir\` for symlinks"
+  if [ -n "$links" ]; then
+    die "$name \`$dir\` contains symlinks (first: \`${links%%"$nl"*}\`); refusing to $verb through them. $hint"
+  fi
+}
+
+# Read-side inputs. Runs before poly (so nothing is ever read through a link) and again before
+# `poly diff`, after a `.ts` spec has had a chance to run.
+assert_inputs_have_no_symlinks() {
+  assert_path_has_no_symlinks spec "$SPEC" read
+  if [ -n "$LOCK" ]; then assert_path_has_no_symlinks lock "$LOCK" read; fi
+  if [ -n "$SCHEMAS" ]; then assert_path_has_no_symlinks schemas "$SCHEMAS" read; fi
+  if [ -n "$BASE_BUNDLE" ]; then assert_path_has_no_symlinks base-bundle "$BASE_BUNDLE" read; fi
+  if [ -n "$SUITE" ]; then
+    assert_path_has_no_symlinks conformance-suite "$SUITE" read
+    if [ -d "$SUITE" ]; then assert_tree_has_no_symlinks conformance-suite "$SUITE" read; fi
+  fi
+}
+
 SPEC="${INPUT_SPEC:-}"
-VERSION="${INPUT_VERSION:-latest}"
+VERSION="${INPUT_VERSION:-$DEFAULT_VERSION}"
 BASE_BUNDLE="${INPUT_BASE_BUNDLE:-}"
 SUITE="${INPUT_CONFORMANCE_SUITE:-}"
 SCHEMAS="${INPUT_SCHEMAS:-}"
@@ -134,6 +204,8 @@ WARN_EXPIRING_DAYS="$(uint_input warn-expiring-days "${INPUT_WARN_EXPIRING_DAYS:
 WARN_BUDGET_PCT="$(uint_input warn-budget-pct "${INPUT_WARN_BUDGET_PCT:-85}" 100)"
 
 [ -n "$SPEC" ] || die "input \`spec\` is required (path to a .ts or .json PolicySpec)"
+# Before any existence check, so a dangling link is reported as a symlink, not as "not found".
+assert_inputs_have_no_symlinks
 [ -f "$SPEC" ] || die "spec \`$SPEC\` not found (paths are relative to the workspace: $(pwd))"
 [ -n "$OUT" ] || die "input \`out\` must not be empty"
 
@@ -171,11 +243,7 @@ if [ -n "$SUITE" ] && [ ! -e "$SUITE" ]; then
   die "conformance-suite \`$SUITE\` not found"
 fi
 if [ -n "$SCHEMAS" ] && [ ! -f "$SCHEMAS" ]; then die "schemas \`$SCHEMAS\` not found"; fi
-if [ -n "$LOCK" ]; then
-  # Refuse a symlinked lockfile: it could point the copy at any file readable by the runner.
-  if [ -L "$LOCK" ]; then die "lock \`$LOCK\` is a symlink; refusing to follow it (pass the real file)"; fi
-  [ -f "$LOCK" ] || die "lock \`$LOCK\` not found"
-fi
+if [ -n "$LOCK" ] && [ ! -f "$LOCK" ]; then die "lock \`$LOCK\` not found"; fi
 
 command -v jq >/dev/null 2>&1 || die "jq is required (preinstalled on GitHub-hosted runners)"
 
@@ -274,46 +342,12 @@ log "$POLY_VERSION"
 
 # --- prepare the output directory ------------------------------------------------------------
 
-# A repository can commit symlinks. If `out` (or a directory on its path, or any file inside it)
-# were a symlink, the action would write the report, lockfile copy, or emitted IaC wherever that
-# link points. Refuse instead of following.
-#
-# Checks every component of OUT that lies inside the workspace (relative paths, or absolute paths
-# under $PWD); parents outside the workspace (e.g. /tmp -> /private/tmp) belong to the runner.
-assert_out_path_has_no_symlinks() {
-  local rel prefix part
-  case "$OUT" in
-    /*)
-      case "$OUT" in
-        "$PWD"/*) rel="${OUT#"$PWD"/}" prefix="$PWD" ;;
-        *) rel="" prefix="$OUT" ;;
-      esac
-      ;;
-    *) rel="$OUT" prefix="" ;;
-  esac
-  if [ -z "$rel" ]; then
-    if [ -L "$prefix" ]; then die "out \`$OUT\` is a symlink; refusing to write through it"; fi
-    return 0
-  fi
-  while [ -n "$rel" ]; do
-    part="${rel%%/*}"
-    case "$rel" in */*) rel="${rel#*/}" ;; *) rel="" ;; esac
-    [ -n "$part" ] || continue
-    if [ -z "$prefix" ]; then prefix="$part"; else prefix="$prefix/$part"; fi
-    if [ -L "$prefix" ]; then
-      die "out \`$OUT\` contains a symlink (\`$prefix\`); refusing to write through it"
-    fi
-  done
-}
-
-# Any symlink anywhere under OUT (stale or committed) is refused, not followed.
+# `out` must not be, or sit under, a symlink inside the workspace, and nothing in it (stale or
+# committed) may be a symlink: the report, lockfile copy, and emitted IaC would be written
+# wherever the link points.
+assert_out_path_has_no_symlinks() { assert_path_has_no_symlinks out "$OUT" write; }
 assert_out_tree_has_no_symlinks() {
-  local links nl=$'\n'
-  links="$(find "$(safe_path "$OUT")" -type l -print 2>/dev/null)" ||
-    die "could not scan out \`$OUT\` for symlinks"
-  if [ -n "$links" ]; then
-    die "out \`$OUT\` contains symlinks (first: \`${links%%"$nl"*}\`); refusing to write through them. Remove them or use a fresh out directory."
-  fi
+  assert_tree_has_no_symlinks out "$OUT" write "Remove them or use a fresh out directory."
 }
 
 assert_out_path_has_no_symlinks
@@ -401,6 +435,9 @@ FLIPS=0
 DIFF_STATE=skipped # skipped | missing-base | no-bundle | ran | error
 diff_rc=0
 regression_gate_tripped=false
+
+# poly has run (and a `.ts` spec with it); re-check the inputs `poly diff` is about to read.
+if [ -n "$BASE_BUNDLE" ]; then assert_inputs_have_no_symlinks; fi
 
 if [ -n "$BASE_BUNDLE" ]; then
   if [ ! -f "$BASE_BUNDLE" ]; then

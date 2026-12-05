@@ -43,7 +43,7 @@ assert doc["name"] == "Poly Policy Check & Diff", doc["name"]
 assert doc["description"].strip()
 inputs = doc["inputs"]
 expected = {
-    "spec": None, "version": "latest", "base-bundle": "", "conformance-suite": "", "schemas": "",
+    "spec": None, "version": "v0.5.0", "base-bundle": "", "conformance-suite": "", "schemas": "",
     "lock": "", "now": "", "emit": "tf", "out": ".poly-out", "balance": "false",
     "strict": "false", "fail-on-regression": "false", "allow-missing-base": "false",
     "warn-expiring-days": "30",
@@ -88,6 +88,24 @@ PY
   fi
 }
 check "action.yml structure + env-only input hardening" validate_action_yml
+
+# The default `version` is an immutable release pin, never the moving `latest`, and the script's
+# own fallback (used when INPUT_VERSION is unset) is the same pin.
+action_yml_version_default() {
+  awk '/^  version:/ { f = 1; next } f && /^  [a-z]/ { exit } f && $1 == "default:" { print $2; exit }' \
+    "$ROOT/action.yml" | tr -d '"'
+}
+script_default_version() { sed -n "s/^readonly DEFAULT_VERSION='\(.*\)'$/\1/p" "$SCRIPT"; }
+version_default_is_pinned() {
+  local v
+  v="$(action_yml_version_default)"
+  [ "$v" != "latest" ] && printf '%s' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+}
+check "action.yml version default is a pinned release (v0.5.0), not latest" \
+  test "$(action_yml_version_default)" = "v0.5.0"
+check "  ...and looks like vX.Y.Z" version_default_is_pinned
+check "  ...and matches DEFAULT_VERSION in action-run.sh" \
+  test "$(script_default_version)" = "$(action_yml_version_default)"
 
 # --- build poly ------------------------------------------------------------------------------
 
@@ -285,6 +303,14 @@ else
   printf '%s  %s\n' "$(printf '%064d' 1)" "other.tar.gz" >"$REL/bad/download/v9.9.9/SHA256SUMS.txt"
   run_action s7c INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="file://$REL/bad"
   check "missing SHA256SUMS entry fails closed" expect_rc nonzero
+
+  # No version input: the pinned default is downloaded, never /latest/download.
+  PIN="$(script_default_version)"
+  mkdir -p "$REL/download/$PIN"
+  cp "$REL/download/v9.9.9/$ASSET.tar.gz" "$REL/download/v9.9.9/SHA256SUMS.txt" "$REL/download/$PIN/"
+  run_action s7pin INPUT_SPEC="$G01" INPUT_NOW="$NOW_PIN" POLY_RELEASE_BASE_URL="file://$REL"
+  check "unset version downloads the pinned default ($PIN)" expect_rc 0
+  check "  ...from /download/$PIN, not /latest/download" file_has "$LOG" "/download/$PIN"
 
   run_action s7d INPUT_SPEC="$G01" INPUT_VERSION=v9.9.9 POLY_RELEASE_BASE_URL="http://example.invalid"
   check "non-https release URL rejected" expect_rc nonzero
@@ -600,6 +626,82 @@ fence_contains_injection() {
        inside && $0 == "## Injected heading" { found = 1 } END { exit !found }' "$OUT/poly-summary.md"
 }
 check "  ...with the injected text inside it" fence_contains_injection
+show_log_on_fail "$f0"
+
+# --- 13. symlinked read-side inputs are refused before poly runs -------------------------------
+
+echo "== 13. Symlinks in spec, base-bundle, schemas, or conformance-suite are refused"
+f0=$FAIL
+# A secret the runner can read, as a PR's committed `spec.json -> /etc/passwd` would target.
+SECRET="$WORK/runner-secret.txt"
+printf 'POLY-CANARY-%s\n' "$$" >"$SECRET"
+CANARY="$(cat "$SECRET")"
+LINKS="$WORK/links"
+mkdir -p "$LINKS"
+ln -s "$SECRET" "$LINKS/spec.json"
+ln -s "$SECRET" "$LINKS/base.json"
+ln -s "$SECRET" "$LINKS/schema-pack.v1.json"
+ln -s "$SECRET" "$LINKS/suite.json"
+ln -s "$LINKS/does-not-exist.json" "$LINKS/dangling.json"
+mkdir -p "$LINKS/suite-dir"
+cp conformance/restrict_regions.json "$LINKS/suite-dir/"
+ln -s "$SECRET" "$LINKS/suite-dir/zz-leak.json"
+mkdir -p "$LINKS/suite-nested/sub"
+cp conformance/restrict_regions.json "$LINKS/suite-nested/"
+ln -s "$SECRET" "$LINKS/suite-nested/sub/leak.json"
+mkdir -p "$LINKS/suite-real"
+cp conformance/restrict_regions.json "$LINKS/suite-real/"
+ln -s "$LINKS/suite-real" "$LINKS/suite-dir-link"
+
+# poly_never_ran: the probe POLY_BIN logs every invocation (even --version).
+poly_never_ran() { [ ! -s "$PROBE_LOG" ]; }
+no_canary_leak() {
+  ! grep -qF "$CANARY" "$LOG" && ! grep -rqF "$CANARY" "$OUT" 2>/dev/null && ! grep -qF "$CANARY" "$GHS"
+}
+# expect_refused <scenario> <input-name> <log-needle> [VAR=value...]
+expect_refused() {
+  local name="$1" input="$2" needle="$3"
+  shift 3
+  : >"$PROBE_LOG"
+  run_action "$name" POLY_BIN="$ENV_PROBE" REAL_POLY="$POLY" PROBE_LOG="$PROBE_LOG" INPUT_NOW="$NOW_PIN" "$@"
+  check "$input: exits non-zero" expect_rc nonzero
+  check "  ...says why ($needle)" file_has "$LOG" "$needle"
+  check "  ...before running poly" poly_never_ran
+  check "  ...writes no report or bundle" test ! -e "$OUT/poly-summary.md" -a ! -e "$OUT/policy-bundle.v1.json"
+  check "  ...leaks nothing from the link target" no_canary_leak
+}
+
+expect_refused s13a "symlinked spec" "spec \`$LINKS/spec.json\` is a symlink" \
+  INPUT_SPEC="$LINKS/spec.json"
+expect_refused s13b "dangling symlinked spec" "is a symlink" INPUT_SPEC="$LINKS/dangling.json"
+expect_refused s13c "symlinked base-bundle" "base-bundle \`$LINKS/base.json\` is a symlink" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$LINKS/base.json"
+expect_refused s13d "symlinked base-bundle under fail-on-regression" "base-bundle" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$LINKS/base.json" \
+  INPUT_CONFORMANCE_SUITE=conformance/restrict_regions.json INPUT_FAIL_ON_REGRESSION=true
+expect_refused s13e "symlinked schemas" "schemas \`$LINKS/schema-pack.v1.json\` is a symlink" \
+  INPUT_SPEC="$G01" INPUT_SCHEMAS="$LINKS/schema-pack.v1.json"
+expect_refused s13f "symlinked conformance-suite file" "conformance-suite \`$LINKS/suite.json\` is a symlink" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE="$LINKS/suite.json"
+expect_refused s13g "symlink inside a conformance-suite directory" "suite-dir/zz-leak.json" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE="$LINKS/suite-dir"
+expect_refused s13h "symlink nested deep in a conformance-suite directory" "sub/leak.json" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE="$LINKS/suite-nested/"
+expect_refused s13i "symlinked conformance-suite directory (trailing slash)" "is a symlink" \
+  INPUT_SPEC="$G01" INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE="$LINKS/suite-dir-link/"
+
+# Relative spec under a symlinked parent directory, as a committed `policies -> /etc` would be.
+mkdir -p "$WORK/s13j-cwd"
+ln -s "$ROOT/tests/golden/01-restrict-regions" "$WORK/s13j-cwd/policies"
+RUN_CWD="$WORK/s13j-cwd" RUN_OUT=poly-out expect_refused s13j "spec under a symlinked parent" \
+  "contains a symlink (\`policies\`)" INPUT_SPEC=policies/spec.json
+
+# Control: a real suite directory (no links) still diffs.
+: >"$PROBE_LOG"
+run_action s13k POLY_BIN="$ENV_PROBE" REAL_POLY="$POLY" PROBE_LOG="$PROBE_LOG" INPUT_SPEC="$G01" \
+  INPUT_NOW="$NOW_PIN" INPUT_BASE_BUNDLE="$BASE01" INPUT_CONFORMANCE_SUITE="$LINKS/suite-real/"
+check "real conformance-suite directory without symlinks: exits 0" expect_rc 0
+check "  ...and runs poly diff" grep -q '^diff ' "$PROBE_LOG"
 show_log_on_fail "$f0"
 
 # --- result ----------------------------------------------------------------------------------
