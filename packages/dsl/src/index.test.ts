@@ -694,6 +694,82 @@ describe("@poly/dsl", () => {
     });
   });
 
+  it("emits conditional gcpOrgPolicy rules verbatim and validates them against the v1 schema", () => {
+    const shorthand = escapeHatch.gcpOrgPolicy({
+      constraint: "constraints/compute.disableSerialPortAccess",
+      enforce: true,
+      rules: [],
+    });
+    expect("rules" in shorthand).toBe(false);
+
+    const conditional = escapeHatch.gcpOrgPolicy({
+      constraint: "constraints/compute.requireOsLogin",
+      rules: [
+        {
+          enforce: false,
+          conditionCel: "resource.matchTag('123456789/env', 'sandbox')",
+          allowAll: null,
+        },
+        { enforce: true },
+      ],
+    });
+    expect(conditional).toEqual({
+      allowedValues: [],
+      constraint: "constraints/compute.requireOsLogin",
+      deniedValues: [],
+      kind: "gcp_org_policy",
+      rules: [
+        {
+          allowedValues: [],
+          conditionCel: "resource.matchTag('123456789/env', 'sandbox')",
+          deniedValues: [],
+          enforce: false,
+        },
+        { allowedValues: [], deniedValues: [], enforce: true },
+      ],
+    });
+    expect("enforce" in conditional).toBe(false);
+
+    const listRules = escapeHatch.gcpOrgPolicy({
+      constraint: "constraints/gcp.resourceLocations",
+      rules: [
+        { allowAll: true, conditionCel: "resource.hasTagKey('123456789/global')" },
+        { allowedValues: ["in:eu-locations"] },
+      ],
+    });
+    expect(listRules.rules?.[0]).toEqual({
+      allowAll: true,
+      allowedValues: [],
+      conditionCel: "resource.hasTagKey('123456789/global')",
+      deniedValues: [],
+    });
+
+    const org = defineOrg({
+      scopes: {
+        root: { gcp: [{ kind: "organization", id: "organizations/123456789" }] },
+      },
+    });
+    const spec = definePolicySet({
+      org,
+      policies: [
+        policy("conditional-os-login")
+          .in(org.scopes.root)
+          .clouds("gcp")
+          .escapeHatch("gcp", conditional)
+          .sourceSpan(null),
+        policy("conditional-locations")
+          .in(org.scopes.root)
+          .clouds("gcp")
+          .escapeHatch("gcp", listRules)
+          .sourceSpan(null),
+      ],
+    });
+    assertNoUndefinedDeep(spec);
+    assertKeysSortedDeep(spec);
+    const parsed: unknown = JSON.parse(serializePolicySet(spec));
+    expect(validateAgainstSchema(POLICY_SPEC_SCHEMA, POLICY_SPEC_SCHEMA, parsed)).toEqual([]);
+  });
+
   it("supports fluent chaining, immutability, waivers, and captures call-site sourceSpan", () => {
     const org = defineOrg({
       breakGlass: {

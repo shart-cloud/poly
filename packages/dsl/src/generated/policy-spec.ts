@@ -180,6 +180,10 @@ export type EscapeHatch = ({
   deniedValues?: Array<string> | undefined;
   enforce?: boolean | null | undefined;
   kind: "gcp_org_policy";
+  /**
+   * Optional ordered GCP org policy rules (including conditional rules via `conditionCel`). When non-empty, supersedes the shorthand `enforce`/`allowedValues`/`deniedValues` fields.
+   */
+  rules?: Array<GcpOrgPolicyRule> | undefined;
 }) | ({
   actionType: GcpActionType;
   conditionCel: string;
@@ -192,6 +196,18 @@ export type EscapeHatch = ({
  * GCP Custom Org Policy enforcement action.
  */
 export type GcpActionType = "ALLOW" | "DENY";
+
+/**
+ * One rule inside a GCP Org Policy spec.
+ */
+export interface GcpOrgPolicyRule {
+  allowAll?: boolean | null | undefined;
+  allowedValues?: Array<string> | undefined;
+  conditionCel?: string | null | undefined;
+  deniedValues?: Array<string> | undefined;
+  denyAll?: boolean | null | undefined;
+  enforce?: boolean | null | undefined;
+}
 
 /**
  * Concrete GCP target binding.

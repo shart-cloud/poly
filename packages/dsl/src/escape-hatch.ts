@@ -1,5 +1,10 @@
 import { canonicalizeJson } from "./canonical.ts";
-import type { Cloud, EscapeHatch, GcpActionType } from "./generated/policy-spec.ts";
+import type {
+  Cloud,
+  EscapeHatch,
+  GcpActionType,
+  GcpOrgPolicyRule,
+} from "./generated/policy-spec.ts";
 
 export type AwsScpEscapeHatch = Extract<EscapeHatch, { kind: "aws_scp" }>;
 export type AwsRcpEscapeHatch = Extract<EscapeHatch, { kind: "aws_rcp" }>;
@@ -37,6 +42,12 @@ export interface GcpOrgPolicyOptions {
   readonly enforce?: boolean | null | undefined;
   readonly allowedValues?: readonly string[] | undefined;
   readonly deniedValues?: readonly string[] | undefined;
+  /**
+   * Ordered GCP Org Policy rules, including conditional rules (`conditionCel`). When non-empty,
+   * the rules are emitted verbatim and must not be combined with `enforce` / `allowedValues` /
+   * `deniedValues` (the compiler rejects the combination with `E_INVALID_SPEC`).
+   */
+  readonly rules?: readonly GcpOrgPolicyRule[] | undefined;
 }
 
 export interface GcpCelOptions {
@@ -83,6 +94,9 @@ export const escapeHatch = Object.freeze({
     if (options.enforce != null) {
       hatch.enforce = options.enforce;
     }
+    if (options.rules && options.rules.length > 0) {
+      hatch.rules = options.rules.map(gcpOrgPolicyRule);
+    }
     return canonicalizeJson(hatch);
   },
 
@@ -96,3 +110,24 @@ export const escapeHatch = Object.freeze({
     });
   },
 });
+
+/** Copy one rule into the canonical wire shape (value lists always present, null flags omitted). */
+function gcpOrgPolicyRule(rule: GcpOrgPolicyRule): GcpOrgPolicyRule {
+  const out: GcpOrgPolicyRule = {
+    allowedValues: rule.allowedValues ? [...rule.allowedValues] : [],
+    deniedValues: rule.deniedValues ? [...rule.deniedValues] : [],
+  };
+  if (rule.enforce != null) {
+    out.enforce = rule.enforce;
+  }
+  if (rule.allowAll != null) {
+    out.allowAll = rule.allowAll;
+  }
+  if (rule.denyAll != null) {
+    out.denyAll = rule.denyAll;
+  }
+  if (rule.conditionCel != null) {
+    out.conditionCel = rule.conditionCel;
+  }
+  return out;
+}

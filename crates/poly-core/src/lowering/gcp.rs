@@ -126,6 +126,9 @@ enum RuleSpec {
         /// RFC 3339 expiry of an active waiver relaxing this binding (only when `enforce`).
         waiver_expires_at: Option<String>,
     },
+    /// Ordered rules supplied verbatim by a `gcp_org_policy` escape hatch (`rules`), including
+    /// conditional rules. Never merged with a different rule set on the same binding.
+    Explicit(Vec<GcpOrgPolicyRule>),
 }
 
 /// One policy's contribution to a `(target, constraint)` binding.
@@ -332,6 +335,11 @@ fn record_waiver_gaps(
         .filter(|(_, rule)| matches!(rule, RuleSpec::List { .. }))
         .map(|(constraint, _)| constraint.as_str())
         .collect();
+    let explicit_constraints: Vec<&str> = bindings
+        .iter()
+        .filter(|(_, rule)| matches!(rule, RuleSpec::Explicit(_)))
+        .map(|(constraint, _)| constraint.as_str())
+        .collect();
     for waiver in waivers {
         let mut reasons: Vec<String> = Vec::new();
         match (waiver.scope.as_deref(), waiver.principal.as_deref()) {
@@ -350,6 +358,12 @@ fn record_waiver_gaps(
                         reasons.push(format!(
                             "list constraint(s) {} cannot express a time-bound exemption",
                             list_constraints.join(", ")
+                        ));
+                    }
+                    if !explicit_constraints.is_empty() {
+                        reasons.push(format!(
+                            "explicit `rules` on constraint(s) {} are emitted verbatim and cannot express a time-bound exemption",
+                            explicit_constraints.join(", ")
                         ));
                     }
                     if waived != item_scope && gcp_targets(ctx, waived).is_empty() {
@@ -737,6 +751,7 @@ fn lower_escape_hatch(
             enforce,
             allowed_values,
             denied_values,
+            rules,
         } => {
             if constraint.trim().is_empty() {
                 return Err(invalid_spec_err(
@@ -744,6 +759,20 @@ fn lower_escape_hatch(
                     Some(scope),
                     "GCP org policy escape hatch has an empty `constraint`".to_owned(),
                 ));
+            }
+            if !rules.is_empty() {
+                if enforce.is_some() || !allowed_values.is_empty() || !denied_values.is_empty() {
+                    return Err(invalid_spec_err(
+                        &pol.id,
+                        Some(scope),
+                        format!(
+                            "GCP org policy escape hatch for `{constraint}` sets both `rules` and the `enforce` / `allowedValues` / `deniedValues` shorthand; use one or the other"
+                        ),
+                    ));
+                }
+                validate_explicit_rules(constraint, rules)
+                    .map_err(|msg| invalid_spec_err(&pol.id, Some(scope), msg))?;
+                return Ok(binding_only(constraint, RuleSpec::Explicit(rules.clone())));
             }
             let rule = if allowed_values.is_empty() && denied_values.is_empty() {
                 RuleSpec::Boolean {
@@ -781,6 +810,45 @@ fn lower_escape_hatch(
             "GCP escape hatch must be `gcp_org_policy` or `gcp_cel`".to_owned(),
         )),
     }
+}
+
+/// Structural checks on verbatim escape-hatch rules (CEL and constraint existence are validated by
+/// the Pass 6 Schema Gate): exactly one unconditional default rule, non-blank conditions, and
+/// exactly one effect per rule (`enforce`, `allowAll`, `denyAll`, or value lists).
+fn validate_explicit_rules(constraint: &str, rules: &[GcpOrgPolicyRule]) -> Result<(), String> {
+    let unconditional = rules.iter().filter(|r| r.condition_cel.is_none()).count();
+    if unconditional != 1 {
+        return Err(format!(
+            "GCP org policy escape hatch for `{constraint}` has {unconditional} unconditional rules; `rules` must contain exactly one rule without `conditionCel` (the default)"
+        ));
+    }
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule
+            .condition_cel
+            .as_deref()
+            .is_some_and(|cel| cel.trim().is_empty())
+        {
+            return Err(format!(
+                "GCP org policy escape hatch for `{constraint}` has a blank `conditionCel` on rule {idx}"
+            ));
+        }
+        let has_values = !rule.allowed_values.is_empty() || !rule.denied_values.is_empty();
+        let effects = [
+            rule.enforce.is_some(),
+            rule.allow_all == Some(true),
+            rule.deny_all == Some(true),
+            has_values,
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count();
+        if effects != 1 {
+            return Err(format!(
+                "GCP org policy escape hatch for `{constraint}` rule {idx} must set exactly one of `enforce`, `allowAll: true`, `denyAll: true`, or `allowedValues` / `deniedValues` (found {effects})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn lower_cel_hatch(
@@ -1393,6 +1461,16 @@ fn merge_pair(left: RuleSpec, right: &RuleSpec) -> Result<RuleSpec, String> {
                 waiver_expires_at,
             })
         }
+        (RuleSpec::Explicit(left), RuleSpec::Explicit(right)) => {
+            if left == *right {
+                Ok(RuleSpec::Explicit(left))
+            } else {
+                Err("different explicit `rules` target the same constraint".to_owned())
+            }
+        }
+        (RuleSpec::Explicit(_), _) | (_, RuleSpec::Explicit(_)) => Err(
+            "explicit `rules` cannot be merged with other rules for the same constraint".to_owned(),
+        ),
         _ => Err("list and boolean rules target the same constraint".to_owned()),
     }
 }
@@ -1407,6 +1485,7 @@ fn render_rules(rule: &RuleSpec) -> Vec<GcpOrgPolicyRule> {
         condition_cel: None,
     };
     match rule {
+        RuleSpec::Explicit(rules) => rules.clone(),
         RuleSpec::List {
             deny_all: true,
             allowed,
@@ -1658,6 +1737,7 @@ fn describe_rule(rule: &RuleSpec) -> String {
             denied.iter().cloned().collect::<Vec<_>>().join(", ")
         ),
         RuleSpec::Boolean { enforce, .. } => format!("sets enforce={enforce}"),
+        RuleSpec::Explicit(rules) => format!("sets {} explicit rule(s)", rules.len()),
     }
 }
 

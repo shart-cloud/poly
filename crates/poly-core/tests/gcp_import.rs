@@ -19,7 +19,8 @@ use poly_core::import_gcp::{
 use poly_core::{CompileOptions, compile};
 use poly_ir::{
     AuditTarget, Cloud, CompileOutput, ControlIntent, EncryptionScope, EscapeHatch, GcpActionType,
-    GcpTargetKind, Lockfile, PublicNetworkTarget, SchemaPack, StorageType, TlsService,
+    GcpOrgPolicyRule, GcpTargetKind, Lockfile, PublicNetworkTarget, SchemaPack, StorageType,
+    TlsService,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +64,12 @@ fn custom(short: &str, resource_type: &str, methods: &[&str], condition: &str) -
         "displayName": short,
         "description": "imported",
     })
+}
+
+/// An org-level `enforce: true` binding of custom constraint `short` (unbound custom constraints
+/// are skipped by the importer).
+fn bind(short: &str) -> Value {
+    pol(ORG, short, json!([{ "enforce": true }]))
 }
 
 fn import(inputs: &[GcpImportInput]) -> GcpImportReport {
@@ -341,6 +348,7 @@ fn unmappable_location_groups_stay_escape_hatches() {
                 "in:us-east1-locations".to_owned()
             ],
             denied_values: vec![],
+            rules: vec![],
         }
     );
     assert_eq!(kinds(&report), vec![GcpFindingKind::UnsupportedPattern]);
@@ -370,6 +378,7 @@ fn verified_but_unmapped_managed_constraint_is_preserved_verbatim() {
             enforce: Some(true),
             allowed_values: vec![],
             denied_values: vec![],
+            rules: vec![],
         }
     );
     assert_eq!(kinds(&report), vec![GcpFindingKind::UnsupportedPattern]);
@@ -383,13 +392,15 @@ fn verified_but_unmapped_managed_constraint_is_preserved_verbatim() {
 // Conditional rules
 // ---------------------------------------------------------------------------
 
+const SANDBOX_TAG: &str = "resource.matchTag('123456789012/env', 'sandbox')";
+
 #[test]
-fn conditional_rules_are_never_lifted_or_silently_dropped() {
+fn conditional_rules_are_preserved_verbatim_and_never_lifted() {
     let doc = pol(
         ORG,
         "storage.publicAccessPrevention",
         json!([
-            { "condition": { "expression": "resource.matchTag('123456789012/env', 'sandbox')", "title": "sandbox" }, "enforce": false },
+            { "condition": { "expression": SANDBOX_TAG, "title": "sandbox" }, "enforce": false },
             { "enforce": true },
         ]),
     );
@@ -402,30 +413,158 @@ fn conditional_rules_are_never_lifted_or_silently_dropped() {
         hatch_of(&report, "storage-public-access-prevention"),
         &EscapeHatch::GcpOrgPolicy {
             constraint: "constraints/storage.publicAccessPrevention".to_owned(),
-            enforce: Some(true),
+            enforce: None,
             allowed_values: vec![],
             denied_values: vec![],
+            rules: vec![
+                GcpOrgPolicyRule {
+                    enforce: Some(false),
+                    allow_all: None,
+                    deny_all: None,
+                    allowed_values: vec![],
+                    denied_values: vec![],
+                    condition_cel: Some(SANDBOX_TAG.to_owned()),
+                },
+                GcpOrgPolicyRule {
+                    enforce: Some(true),
+                    allow_all: None,
+                    deny_all: None,
+                    allowed_values: vec![],
+                    denied_values: vec![],
+                    condition_cel: None,
+                },
+            ],
         }
     );
-    assert!(has(&report, GcpFindingKind::ConditionalRule));
+    assert!(
+        !has(&report, GcpFindingKind::ConditionalRule),
+        "preserved conditions are not reported as dropped: {:#?}",
+        report.findings
+    );
     assert!(
         !has(&report, GcpFindingKind::SchemaDrift),
         "valid tag CEL: {:#?}",
         report.findings
     );
+    assert!(!report.summary.has_warnings, "{:#?}", report.findings);
     let f = report
         .findings
         .iter()
-        .find(|f| f.kind == GcpFindingKind::ConditionalRule)
+        .find(|f| f.kind == GcpFindingKind::UnsupportedPattern)
         .unwrap();
-    assert_eq!(f.severity, FindingSeverity::Warning);
+    assert_eq!(f.severity, FindingSeverity::Info);
+    assert!(f.message.contains("1 conditional rule(s)"), "{}", f.message);
+    let ts = &report.generated_ts;
+    assert!(ts.contains("escapeHatch.gcpOrgPolicy({"), "{ts}");
+    assert!(ts.contains("rules: ["), "{ts}");
     assert!(
-        f.message
-            .contains("resource.matchTag('123456789012/env', 'sandbox')")
+        ts.contains(&format!(
+            "conditionCel: {}",
+            serde_json::to_string(SANDBOX_TAG).unwrap()
+        )),
+        "{ts}"
     );
-    assert!(report.generated_ts.contains(
-        "// NOTE: dropped conditional rule `resource.matchTag('123456789012/env', 'sandbox')`"
-    ));
+    assert!(!ts.contains("dropped conditional rule"), "{ts}");
+    assert!(
+        ts.contains("// NOTE: 1 conditional rule(s) preserved verbatim"),
+        "{ts}"
+    );
+    assert_compiles(&report);
+}
+
+#[test]
+fn imported_conditional_policy_round_trips_condition_cel_through_compile() {
+    let window = "request.time < timestamp('2027-01-01T00:00:00Z')";
+    let doc = json!([
+        pol(
+            ORG,
+            "compute.disableSerialPortAccess",
+            json!([
+                { "condition": { "expression": SANDBOX_TAG }, "enforce": false },
+                { "condition": { "expression": window }, "enforce": false },
+                { "enforce": true },
+            ]),
+        ),
+        pol(
+            "folders/42",
+            "compute.vmExternalIpAccess",
+            json!([
+                { "condition": { "expression": "resource.hasTagKey('123456789012/public')" }, "allowAll": true },
+                { "denyAll": true },
+            ]),
+        ),
+    ]);
+    let report = import(&[input("conditional.json", &doc)]);
+    assert_eq!(report.summary.lifted_controls, 0);
+    assert_eq!(report.summary.escape_hatches, 2);
+    assert!(!has(&report, GcpFindingKind::ConditionalRule));
+
+    let out = assert_compiles(&report);
+    let bundle = out.bundle.unwrap();
+    let serial = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| p.constraint_name == "constraints/compute.disableSerialPortAccess")
+        .unwrap();
+    assert_eq!(serial.parent_target, ORG);
+    let conds: Vec<Option<&str>> = serial
+        .rules
+        .iter()
+        .map(|r| r.condition_cel.as_deref())
+        .collect();
+    assert_eq!(conds, vec![Some(SANDBOX_TAG), Some(window), None]);
+    let enforce: Vec<Option<bool>> = serial.rules.iter().map(|r| r.enforce).collect();
+    assert_eq!(enforce, vec![Some(false), Some(false), Some(true)]);
+
+    let ext_ip = bundle
+        .gcp
+        .org_policies
+        .iter()
+        .find(|p| p.constraint_name == "constraints/compute.vmExternalIpAccess")
+        .unwrap();
+    assert_eq!(ext_ip.parent_target, "folders/42");
+    assert_eq!(ext_ip.rules.len(), 2);
+    assert_eq!(ext_ip.rules[0].allow_all, Some(true));
+    assert_eq!(
+        ext_ip.rules[0].condition_cel.as_deref(),
+        Some("resource.hasTagKey('123456789012/public')")
+    );
+    assert_eq!(ext_ip.rules[1].deny_all, Some(true));
+    assert_eq!(ext_ip.rules[1].condition_cel, None);
+}
+
+#[test]
+fn conditional_rules_with_parameters_or_mixed_effects_are_unrepresentable() {
+    let doc = json!([
+        pol(
+            ORG,
+            "compute.requireOsLogin",
+            json!([
+                { "condition": { "expression": SANDBOX_TAG }, "enforce": false, "parameters": { "x": 1 } },
+                { "enforce": true },
+            ]),
+        ),
+        pol(
+            "folders/7",
+            "gcp.resourceLocations",
+            json!([
+                { "condition": { "expression": SANDBOX_TAG }, "values": { "allowedValues": ["in:us-locations"], "deniedValues": ["in:asia-locations"] } },
+                { "values": { "allowedValues": ["in:eu-locations"] } },
+            ]),
+        ),
+    ]);
+    let report = import(&[input("bad.json", &doc)]);
+    assert!(report.policies.is_empty(), "{:#?}", report.policies);
+    let unrepresentable: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == GcpFindingKind::UnrepresentableRule)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(unrepresentable.len(), 2, "{unrepresentable:#?}");
+    assert!(unrepresentable.iter().any(|m| m.contains("`parameters`")));
+    assert!(unrepresentable.iter().any(|m| m.contains("deniedValues")));
     assert_compiles(&report);
 }
 
@@ -529,22 +668,83 @@ fn lifts_cmk_tls_and_log_sink_custom_constraints_from_wrapper_export() {
 }
 
 #[test]
-fn standalone_deny_custom_constraint_lifts_at_its_organization() {
-    let doc = json!([custom(
-        "custom.requireCmk",
-        "storage.googleapis.com/Bucket",
-        &["CREATE", "UPDATE"],
-        CMK_CEL
-    )]);
+fn bound_deny_custom_constraint_lifts_at_its_binding_organization() {
+    let doc = json!([
+        custom(
+            "custom.requireCmk",
+            "storage.googleapis.com/Bucket",
+            &["CREATE", "UPDATE"],
+            CMK_CEL
+        ),
+        pol(ORG, "custom.requireCmk", json!([{ "enforce": true }])),
+    ]);
     let report = import(&[input("custom.json", &doc)]);
     assert_eq!(report.summary.lifted_controls, 1);
-    assert_eq!(
-        kinds(&report),
-        vec![GcpFindingKind::UnboundCustomConstraint]
-    );
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
     assert_eq!(report.spec.policies[0].scopes, vec!["root"]);
     assert_eq!(report.spec.org.scopes["root"].targets.gcp[0].id, ORG);
     assert_compiles(&report);
+}
+
+#[test]
+fn unbound_custom_constraint_is_skipped_with_a_warning_and_note() {
+    let doc = json!([
+        custom(
+            "custom.requireCmk",
+            "storage.googleapis.com/Bucket",
+            &["CREATE", "UPDATE"],
+            CMK_CEL
+        ),
+        custom(
+            "custom.denyAllBuckets",
+            "storage.googleapis.com/Bucket",
+            &["CREATE"],
+            "resource.name != ''"
+        ),
+    ]);
+    let report = import(&[input("custom.json", &doc)]);
+    assert!(
+        report.spec.policies.is_empty(),
+        "{:#?}",
+        report.spec.policies
+    );
+    assert!(report.policies.is_empty());
+    assert_eq!(report.summary.generated_policies, 0);
+    assert_eq!(
+        kinds(&report),
+        vec![
+            GcpFindingKind::UnboundCustomConstraint,
+            GcpFindingKind::UnboundCustomConstraint
+        ]
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.severity == FindingSeverity::Warning
+                && f.message.contains("was not imported"))
+    );
+    // `poly import --strict` fails on warnings without any errors.
+    assert!(report.summary.has_warnings && !report.summary.has_errors);
+
+    let ts = &report.generated_ts;
+    assert!(
+        ts.contains("// NOTE: unbound custom constraints were skipped"),
+        "{ts}"
+    );
+    assert!(
+        ts.contains(&format!(
+            "//   - custom constraint {ORG}/customConstraints/custom.denyAllBuckets (custom.json)"
+        )),
+        "{ts}"
+    );
+    assert!(!ts.contains("escapeHatch."), "{ts}");
+    assert!(ts.contains("policies: [],"), "{ts}");
+
+    let out = assert_compiles(&report);
+    let bundle = out.bundle.unwrap();
+    assert!(bundle.gcp.custom_constraints.is_empty());
+    assert!(bundle.gcp.org_policies.is_empty());
 }
 
 #[test]
@@ -589,6 +789,7 @@ fn unrecognized_custom_constraint_is_preserved_with_its_name_and_exemptions() {
             enforce: Some(false),
             allowed_values: vec![],
             denied_values: vec![],
+            rules: vec![],
         }
     );
     assert!(has(&report, GcpFindingKind::UnsupportedPattern));
@@ -653,7 +854,7 @@ fn narrower_custom_constraints_are_never_widened_by_lifting() {
             .next()
             .unwrap()
             .to_owned();
-        let report = import(&[input("cc.json", &json!([constraint.clone()]))]);
+        let report = import(&[input("cc.json", &json!([constraint.clone(), bind(&short)]))]);
         assert_eq!(report.summary.lifted_controls, 0, "{short}");
         let hatch_id = short.trim_start_matches("custom.");
         match hatch_of(&report, hatch_id) {
@@ -702,7 +903,15 @@ fn allow_action_and_broader_cel_custom_constraints_are_not_lifted() {
         &["CREATE"],
         "resource.encryption.defaultKmsKeyName.startsWith('projects/legacy/')",
     );
-    let report = import(&[input("cc.json", &json!([allow, narrower]))]);
+    let report = import(&[input(
+        "cc.json",
+        &json!([
+            allow,
+            narrower,
+            bind("custom.allowCmk"),
+            bind("custom.cmkFromProject")
+        ]),
+    )]);
     assert_eq!(report.summary.lifted_controls, 0);
     assert!(matches!(
         hatch_of(&report, "allowCmk"),
@@ -764,6 +973,7 @@ fn unenforced_policies_are_flagged() {
             enforce: Some(false),
             allowed_values: vec![],
             denied_values: vec![],
+            rules: vec![],
         }
     );
     assert_compiles(&report);
@@ -824,6 +1034,9 @@ fn broken_cel_is_schema_drift() {
             &["CREATE"],
             "resource.name == 'x'"
         ),
+        bind("custom.brokenCel"),
+        bind("custom.unknownField"),
+        bind("custom.badResource"),
         pol(
             ORG,
             "storage.publicAccessPrevention",
@@ -864,6 +1077,12 @@ fn broken_cel_is_schema_drift() {
             .any(|m| m.contains("rules[0]") && m.contains("invalid CEL")),
         "{drift:#?}"
     );
+    // Invalid rule conditions are dropped (never preserved verbatim into a spec that fails to compile).
+    assert!(has(&report, GcpFindingKind::ConditionalRule));
+    assert!(matches!(
+        hatch_of(&report, "storage-public-access-prevention"),
+        EscapeHatch::GcpOrgPolicy { rules, .. } if rules.is_empty()
+    ));
     // Broken CEL is never lifted.
     assert!(matches!(
         hatch_of(&report, "brokenCel"),
@@ -1136,6 +1355,7 @@ fn untrusted_text_cannot_escape_strings_or_comments() {
             &["CREATE"],
             cel
         ),
+        bind("custom.evilCel"),
         pol(
             ORG,
             "storage.publicAccessPrevention",

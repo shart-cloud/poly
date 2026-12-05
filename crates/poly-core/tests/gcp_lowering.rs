@@ -1920,3 +1920,302 @@ fn v07_managed_constraints_missing_from_schema_pack_fail_with_schema_drift() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// v0.9-02: explicit (conditional) `gcp_org_policy` escape-hatch rules
+// ---------------------------------------------------------------------------
+
+const SANDBOX_TAG_CEL: &str = "resource.matchTag('123456789/env', 'sandbox')";
+const WINDOW_CEL: &str = "request.time < timestamp('2027-01-01T00:00:00Z')";
+
+fn rules_hatch(id: &str, scope: &str, constraint: &str, rules: Value) -> Value {
+    json!({
+        "id": id, "scopes": [scope], "clouds": ["gcp"],
+        "escapeHatches": { "gcp": {
+            "kind": "gcp_org_policy",
+            "constraint": constraint,
+            "rules": rules
+        } }
+    })
+}
+
+fn tag_exempt_rules() -> Value {
+    json!([
+        { "enforce": false, "conditionCel": SANDBOX_TAG_CEL },
+        { "enforce": false, "conditionCel": WINDOW_CEL },
+        { "enforce": true }
+    ])
+}
+
+#[test]
+fn explicit_conditional_rules_lower_verbatim_in_order() {
+    let out = compile_spec(&gcp_only_spec(json!([
+        rules_hatch(
+            "serial-port",
+            "prod",
+            DISABLE_SERIAL_PORT,
+            tag_exempt_rules()
+        ),
+        rules_hatch(
+            "ext-ip",
+            "sandbox",
+            "constraints/compute.vmExternalIpAccess",
+            json!([
+                { "allowAll": true, "conditionCel": "resource.hasTagKey('123456789/public')" },
+                { "denyAll": true }
+            ])
+        ),
+    ])));
+    let bundle = assert_clean(&out, "explicit rules");
+
+    let serial = org_policy(&bundle, "folders/987654321", DISABLE_SERIAL_PORT);
+    assert_eq!(serial.source_policy_ids, ["serial-port"]);
+    assert!(!serial.inherit_from_parent && !serial.reset);
+    let conds: Vec<Option<&str>> = serial
+        .rules
+        .iter()
+        .map(|r| r.condition_cel.as_deref())
+        .collect();
+    assert_eq!(conds, [Some(SANDBOX_TAG_CEL), Some(WINDOW_CEL), None]);
+    let enforce: Vec<Option<bool>> = serial.rules.iter().map(|r| r.enforce).collect();
+    assert_eq!(enforce, [Some(false), Some(false), Some(true)]);
+
+    let ext_ip = org_policy(
+        &bundle,
+        "projects/sandbox-1",
+        "constraints/compute.vmExternalIpAccess",
+    );
+    assert_eq!(ext_ip.rules.len(), 2);
+    assert_eq!(ext_ip.rules[0].allow_all, Some(true));
+    assert_eq!(
+        ext_ip.rules[0].condition_cel.as_deref(),
+        Some("resource.hasTagKey('123456789/public')")
+    );
+    assert_eq!(ext_ip.rules[1].deny_all, Some(true));
+    assert_eq!(ext_ip.rules[1].condition_cel, None);
+
+    // Deterministic: compiling twice yields byte-identical GCP sections.
+    let again = assert_clean(
+        &compile_spec(&gcp_only_spec(json!([
+            rules_hatch(
+                "serial-port",
+                "prod",
+                DISABLE_SERIAL_PORT,
+                tag_exempt_rules()
+            ),
+            rules_hatch(
+                "ext-ip",
+                "sandbox",
+                "constraints/compute.vmExternalIpAccess",
+                json!([
+                    { "allowAll": true, "conditionCel": "resource.hasTagKey('123456789/public')" },
+                    { "denyAll": true }
+                ])
+            ),
+        ]))),
+        "explicit rules (again)",
+    );
+    assert_eq!(bundle.gcp, again.gcp);
+}
+
+#[test]
+fn shorthand_without_rules_is_unchanged() {
+    // `rules` omitted (the pre-v0.9 wire shape) keeps the exact shorthand lowering.
+    let out = compile_spec(&gcp_only_spec(json!([org_policy_hatch("ubla", true)])));
+    let bundle = assert_clean(&out, "shorthand");
+    let op = org_policy(
+        &bundle,
+        "folders/987654321",
+        "constraints/storage.uniformBucketLevelAccess",
+    );
+    assert_eq!(assert_single_rule(op).enforce, Some(true));
+}
+
+#[test]
+fn explicit_rules_combined_with_shorthand_fail_with_invalid_spec() {
+    for (label, extra) in [
+        ("enforce", json!({ "enforce": true })),
+        (
+            "allowedValues",
+            json!({ "allowedValues": ["in:us-locations"] }),
+        ),
+        (
+            "deniedValues",
+            json!({ "deniedValues": ["in:asia-locations"] }),
+        ),
+    ] {
+        let mut pol = rules_hatch("mixed", "prod", DISABLE_SERIAL_PORT, tag_exempt_rules());
+        let hatch = pol["escapeHatches"]["gcp"].as_object_mut().unwrap();
+        for (k, v) in extra.as_object().unwrap() {
+            hatch.insert(k.clone(), v.clone());
+        }
+        let out = compile_spec(&gcp_only_spec(json!([pol])));
+        assert_fails_with(&out, DiagnosticCode::E_INVALID_SPEC, label);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.contains("sets both `rules` and the")),
+            "{label}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn malformed_explicit_rules_fail_with_invalid_spec() {
+    let cases = [
+        (
+            "no default rule",
+            json!([{ "enforce": false, "conditionCel": SANDBOX_TAG_CEL }]),
+            "0 unconditional rules",
+        ),
+        (
+            "two default rules",
+            json!([{ "enforce": true }, { "enforce": false }]),
+            "2 unconditional rules",
+        ),
+        (
+            "blank condition",
+            json!([{ "enforce": false, "conditionCel": "  " }, { "enforce": true }]),
+            "blank `conditionCel`",
+        ),
+        (
+            "two effects",
+            json!([{ "enforce": true, "denyAll": true }]),
+            "exactly one of",
+        ),
+        ("no effect", json!([{}]), "exactly one of"),
+    ];
+    for (label, rules, needle) in cases {
+        let out = compile_spec(&gcp_only_spec(json!([rules_hatch(
+            "bad",
+            "prod",
+            DISABLE_SERIAL_PORT,
+            rules
+        )])));
+        assert_fails_with(&out, DiagnosticCode::E_INVALID_SPEC, label);
+        assert!(
+            out.diagnostics.iter().any(|d| d.message.contains(needle)),
+            "{label}: {:#?}",
+            out.diagnostics
+        );
+    }
+    let out = compile_spec(&gcp_only_spec(json!([rules_hatch(
+        "empty-constraint",
+        "prod",
+        " ",
+        tag_exempt_rules()
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_INVALID_SPEC, "empty constraint");
+}
+
+#[test]
+fn explicit_rules_are_schema_gated() {
+    // Invalid condition CEL.
+    let out = compile_spec(&gcp_only_spec(json!([rules_hatch(
+        "bad-cel",
+        "prod",
+        DISABLE_SERIAL_PORT,
+        json!([
+            { "enforce": false, "conditionCel": "resource.matchTag('a/b', " },
+            { "enforce": true }
+        ])
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_SCHEMA_DRIFT, "invalid CEL");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("invalid CEL condition on rule 0")),
+        "{:#?}",
+        out.diagnostics
+    );
+    // Unknown managed constraint.
+    let out = compile_spec(&gcp_only_spec(json!([rules_hatch(
+        "bogus",
+        "prod",
+        "constraints/made.upConstraint",
+        tag_exempt_rules()
+    )])));
+    assert_fails_with(&out, DiagnosticCode::E_SCHEMA_DRIFT, "unknown constraint");
+}
+
+#[test]
+fn explicit_rules_conflict_with_other_rules_but_identical_ones_merge() {
+    // Explicit rules vs. a shorthand boolean on the same (target, constraint).
+    let mut shorthand = org_policy_hatch("serial-bool", true);
+    shorthand["escapeHatches"]["gcp"]["constraint"] = json!(DISABLE_SERIAL_PORT);
+    let out = compile_spec(&gcp_only_spec(json!([
+        rules_hatch(
+            "serial-rules",
+            "prod",
+            DISABLE_SERIAL_PORT,
+            tag_exempt_rules()
+        ),
+        shorthand,
+    ])));
+    assert_fails_with(
+        &out,
+        DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT,
+        "explicit vs boolean",
+    );
+    assert!(
+        conflicts(&out)
+            .iter()
+            .any(|d| d.message.contains("explicit `rules` cannot be merged")),
+        "{:#?}",
+        out.diagnostics
+    );
+
+    // Two different explicit rule sets.
+    let out = compile_spec(&gcp_only_spec(json!([
+        rules_hatch("a", "prod", DISABLE_SERIAL_PORT, tag_exempt_rules()),
+        rules_hatch(
+            "b",
+            "prod",
+            DISABLE_SERIAL_PORT,
+            json!([{ "enforce": false, "conditionCel": WINDOW_CEL }, { "enforce": true }])
+        ),
+    ])));
+    assert_fails_with(
+        &out,
+        DiagnosticCode::E_GCP_CONSTRAINT_CONFLICT,
+        "different explicit",
+    );
+
+    // Identical explicit rule sets merge into one org policy.
+    let out = compile_spec(&gcp_only_spec(json!([
+        rules_hatch("a", "prod", DISABLE_SERIAL_PORT, tag_exempt_rules()),
+        rules_hatch("b", "prod", DISABLE_SERIAL_PORT, tag_exempt_rules()),
+    ])));
+    let bundle = assert_clean(&out, "identical explicit");
+    let op = org_policy(&bundle, "folders/987654321", DISABLE_SERIAL_PORT);
+    assert_eq!(op.source_policy_ids, ["a", "b"]);
+    assert_eq!(op.rules.len(), 3);
+}
+
+#[test]
+fn waivers_on_explicit_rules_are_reported_not_enforceable() {
+    let mut pol = rules_hatch(
+        "serial-rules",
+        "root",
+        DISABLE_SERIAL_PORT,
+        tag_exempt_rules(),
+    );
+    pol["waivers"] = json!([waiver("root", "2027-06-01T00:00:00Z")]);
+    let out = compile_spec(&gcp_only_spec(json!([pol])));
+    let bundle = assert_clean(&out, "explicit + waiver");
+    let op = org_policy(&bundle, "organizations/123456789", DISABLE_SERIAL_PORT);
+    assert_eq!(
+        op.rules.len(),
+        3,
+        "explicit rules are never rewritten by waivers"
+    );
+    assert!(
+        out.diagnostics.iter().any(|d| {
+            d.code == DiagnosticCode::W_WAIVER_NOT_ENFORCEABLE
+                && d.message.contains("explicit `rules`")
+        }),
+        "{:#?}",
+        out.diagnostics
+    );
+}

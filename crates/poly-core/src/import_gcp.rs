@@ -22,9 +22,12 @@
 //! 4. renders the result as TypeScript (`generated_ts`) plus text / Markdown / JSON reports.
 //!
 //! Lifting is conservative: only a policy whose single unconditional rule matches a known shape
-//! is lifted. Rule conditions (tag-based exemptions, `request.time` windows) cannot be carried by
-//! any Poly construct, so a conditional policy is never lifted: its unconditional rule is kept as
-//! an escape hatch and every dropped conditional rule is reported (`ConditionalRule`). Custom
+//! is lifted. A conditional managed-constraint policy (tag-based exemptions, `request.time`
+//! windows) is never lifted: its ordered rules are preserved verbatim behind
+//! `escapeHatch.gcpOrgPolicy({ constraint, rules })`. Conditions that cannot be carried (invalid
+//! CEL, conditional bindings of custom constraints) are dropped and reported (`ConditionalRule`).
+//! A custom constraint that no imported policy binds is never enforced in the source estate, so
+//! it is audited but skipped (`UnboundCustomConstraint`) rather than enforced org-wide. Custom
 //! constraints are lifted only when their CEL is a disjunction of known clauses that the Poly
 //! template fully covers, so a lift never weakens the source constraint.
 
@@ -37,9 +40,10 @@ use poly_ir::cel::{
 };
 use poly_ir::{
     AuditTarget, BreakGlassConfig, Cloud, CloudTargets, ControlIntent, EncryptionScope,
-    EnforcementMode, EscapeHatch, Fidelity, GcpActionType, GcpTarget, GcpTargetKind, OrgGraph,
-    POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyDefinition, PolicyMetadata, PolicySpec,
-    PublicNetworkTarget, SchemaPack, ScopeNode, StorageType, TlsService, UnsupportedPolicyBehavior,
+    EnforcementMode, EscapeHatch, Fidelity, GcpActionType, GcpOrgPolicyRule, GcpTarget,
+    GcpTargetKind, OrgGraph, POLICY_SPEC_VERSION, PartialPolicyBehavior, PolicyDefinition,
+    PolicyMetadata, PolicySpec, PublicNetworkTarget, SchemaPack, ScopeNode, StorageType,
+    TlsService, UnsupportedPolicyBehavior,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -115,13 +119,14 @@ pub enum GcpFindingKind {
     /// Constraint, resource type, method, field, or CEL missing from / invalid against the
     /// live `SchemaPack` and `poly_ir::cel`.
     SchemaDrift,
-    /// A conditional rule (`condition.expression`) that no Poly construct can carry; dropped.
+    /// A conditional rule (`condition.expression`) that could not be preserved verbatim (invalid
+    /// CEL, or a conditional binding of a custom constraint); dropped.
     ConditionalRule,
     /// A rule shape (`denyAll` on an unrecognized constraint, `parameters`, several
     /// unconditional rules, `inheritFromParent: true`) that Poly cannot reproduce exactly.
     UnrepresentableRule,
-    /// A custom constraint without any binding policy in the inputs; Poly enforces it at its
-    /// organization.
+    /// A custom constraint without any binding policy in the inputs; it is never enforced in
+    /// the source estate, so it is skipped (not generated) instead of being enforced org-wide.
     UnboundCustomConstraint,
     /// A valid constraint preserved verbatim behind an escape hatch (no portable control).
     UnsupportedPattern,
@@ -362,6 +367,33 @@ impl Rule {
     fn has_values(&self) -> bool {
         !self.allowed.is_empty() || !self.denied.is_empty()
     }
+
+    /// `true` when the rule sets exactly one effect that `GcpOrgPolicyRule` can carry.
+    fn is_verbatim_representable(&self) -> bool {
+        let effects = [
+            self.enforce.is_some(),
+            self.allow_all,
+            self.deny_all,
+            self.has_values(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count();
+        effects == 1
+            && !self.has_parameters
+            && !(!self.allowed.is_empty() && !self.denied.is_empty())
+    }
+
+    fn to_ir(&self) -> GcpOrgPolicyRule {
+        GcpOrgPolicyRule {
+            enforce: self.enforce,
+            allow_all: self.allow_all.then_some(true),
+            deny_all: self.deny_all.then_some(true),
+            allowed_values: self.allowed.clone(),
+            denied_values: self.denied.clone(),
+            condition_cel: self.condition.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -444,6 +476,9 @@ struct Plan {
     used_scope_names: BTreeSet<String>,
     /// Custom templates already produced by a lift (each template may be lifted once).
     lifted_templates: BTreeSet<&'static str>,
+    /// `(document, custom constraint name)` of custom constraints skipped because nothing binds
+    /// them; rendered as a NOTE comment in `generated_ts`.
+    unbound_customs: Vec<(String, String)>,
 }
 
 impl Plan {
@@ -965,10 +1000,13 @@ fn primary_target(items: &[Item], opts: &GcpImportOptions) -> Parent {
     }
 }
 
-/// Effective shape of one policy `spec` after dropping conditional rules.
+/// Effective shape of one policy `spec`.
 enum Reduced {
     /// The single unconditional rule (plus conditional rules that were dropped).
     Rule { rule: Rule, dropped: Vec<String> },
+    /// Every rule (one unconditional default plus conditional rules), in source order, preserved
+    /// verbatim for `escapeHatch.gcpOrgPolicy({ rules })`.
+    Verbatim { rules: Vec<GcpOrgPolicyRule> },
     /// Nothing preventive / representable to generate.
     Skip,
 }
@@ -1041,10 +1079,17 @@ fn plan_items(
     }
 }
 
-/// Audit one policy and reduce its `spec` to a single unconditional rule.
-fn reduce_policy(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) -> Reduced {
+/// Audit one policy and reduce its `spec` to a single unconditional rule, or (when
+/// `preserve_conditions`) to its full verbatim rule list when it carries valid conditional rules.
+fn reduce_policy(
+    ctx: &Ctx<'_>,
+    p: &ParsedPolicy,
+    plan: &mut Plan,
+    preserve_conditions: bool,
+) -> Reduced {
     let doc = ctx.doc(p.doc_idx);
     let item = Some(p.name.as_str());
+    let mut spec_cel_ok = true;
     for (field, body) in [("spec", &p.spec), ("dryRunSpec", &p.dry_run)] {
         let Some(body) = body else { continue };
         for (i, rule) in body.rules.iter().enumerate() {
@@ -1052,6 +1097,9 @@ fn reduce_policy(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) -> Reduced {
                 continue;
             };
             if let Err(errors) = validate_cel_expression(expr, GCP_ORG_POLICY_CONDITION_ROOTS) {
+                if field == "spec" {
+                    spec_cel_ok = false;
+                }
                 let detail: Vec<String> = errors.iter().map(ToString::to_string).collect();
                 plan.finding(
                     doc,
@@ -1128,6 +1176,9 @@ fn reduce_policy(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) -> Reduced {
             Some(expr) => dropped.push(expr.clone()),
             None => unconditional.push(rule.clone()),
         }
+    }
+    if preserve_conditions && spec_cel_ok && !dropped.is_empty() && unconditional.len() == 1 {
+        return reduce_verbatim(doc, p, spec, plan);
     }
     for expr in &dropped {
         plan.finding(
@@ -1227,6 +1278,49 @@ fn reduce_policy(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) -> Reduced {
     Reduced::Rule { rule, dropped }
 }
 
+/// Preserve a conditional policy's ordered rules verbatim, when every rule fits `GcpOrgPolicyRule`.
+fn reduce_verbatim(doc: &str, p: &ParsedPolicy, spec: &PolicyBody, plan: &mut Plan) -> Reduced {
+    let item = Some(p.name.as_str());
+    if let Some((i, rule)) = spec
+        .rules
+        .iter()
+        .enumerate()
+        .find(|(_, r)| !r.is_verbatim_representable())
+    {
+        let shape = if rule.has_parameters {
+            "sets managed-constraint `parameters`".to_owned()
+        } else {
+            format!("has shape ({})", describe_rule(rule))
+        };
+        plan.finding(
+            doc,
+            item,
+            GcpFindingKind::UnrepresentableRule,
+            format!(
+                "`{}` `spec.rules[{i}]` {shape}, which `escapeHatch.gcpOrgPolicy` rules cannot carry (exactly one of `enforce`, `allowAll`, `denyAll`, `allowedValues` or `deniedValues`); nothing is generated",
+                p.name
+            ),
+            Some("Migrate this policy manually."),
+        );
+        return Reduced::Skip;
+    }
+    if spec.inherit_from_parent {
+        plan.finding(
+            doc,
+            item,
+            GcpFindingKind::UnrepresentableRule,
+            format!(
+                "`{}` sets `inheritFromParent: true`; Poly emits `inheritFromParent: false`, so values inherited from ancestors are no longer merged at this target",
+                p.name
+            ),
+            Some("Import the ancestor policies too, or fold the inherited values into this policy."),
+        );
+    }
+    Reduced::Verbatim {
+        rules: spec.rules.iter().map(Rule::to_ir).collect(),
+    }
+}
+
 fn audit_managed_schema(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) {
     let doc = ctx.doc(p.doc_idx);
     if p.constraint.starts_with("custom.") {
@@ -1257,8 +1351,13 @@ fn audit_managed_schema(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) {
 
 fn plan_managed(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) {
     audit_managed_schema(ctx, p, plan);
-    let Reduced::Rule { rule, dropped } = reduce_policy(ctx, p, plan) else {
-        return;
+    let (rule, dropped) = match reduce_policy(ctx, p, plan, true) {
+        Reduced::Skip => return,
+        Reduced::Verbatim { rules } => {
+            plan_managed_verbatim(ctx, p, rules, plan);
+            return;
+        }
+        Reduced::Rule { rule, dropped } => (rule, dropped),
     };
     let doc = ctx.doc(p.doc_idx).to_owned();
     let parent = p.parent.clone().unwrap_or_else(|| ctx.primary.clone());
@@ -1317,6 +1416,7 @@ fn plan_managed(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) {
         },
         allowed_values: rule.allowed.clone(),
         denied_values: rule.denied.clone(),
+        rules: Vec::new(),
     };
     plan.finding(
         &doc,
@@ -1348,6 +1448,57 @@ fn plan_managed(ctx: &Ctx<'_>, p: &ParsedPolicy, plan: &mut Plan) {
         scopes: vec![scope],
         notes,
         mapping: Mapping::Hatch(hatch),
+    });
+}
+
+/// Emit a conditional managed-constraint policy as `escapeHatch.gcpOrgPolicy({ rules })`.
+fn plan_managed_verbatim(
+    ctx: &Ctx<'_>,
+    p: &ParsedPolicy,
+    rules: Vec<GcpOrgPolicyRule>,
+    plan: &mut Plan,
+) {
+    let doc = ctx.doc(p.doc_idx).to_owned();
+    let parent = p.parent.clone().unwrap_or_else(|| ctx.primary.clone());
+    let scope = plan.scope_for(&parent, &ctx.primary, &ctx.primary_name);
+    let scope_suffix = (scope != ctx.primary_name).then(|| kebab_case(&scope));
+    let conditional = rules.iter().filter(|r| r.condition_cel.is_some()).count();
+    plan.finding(
+        &doc,
+        Some(&p.name),
+        GcpFindingKind::UnsupportedPattern,
+        format!(
+            "`{}` (`{}`) has {conditional} conditional rule(s); its {} ordered rules are preserved verbatim via `escapeHatch.gcpOrgPolicy({{ rules }})`",
+            p.name,
+            p.constraint,
+            rules.len()
+        ),
+        None,
+    );
+    let short = p.constraint.trim_start_matches("constraints/");
+    let base = with_suffix(&kebab_case(short), scope_suffix.as_deref());
+    let id = plan.unique_id(&base);
+    plan.policies.push(PlannedPolicy {
+        id,
+        description: format!(
+            "Preserved verbatim (including conditional rules) from GCP Org Policy `{}`.",
+            p.name
+        ),
+        doc_idx: p.doc_idx,
+        source_document: doc,
+        source_names: vec![p.name.clone()],
+        constraint: p.constraint.clone(),
+        scopes: vec![scope],
+        notes: vec![format!(
+            "{conditional} conditional rule(s) preserved verbatim; review tag / time conditions before applying"
+        )],
+        mapping: Mapping::Hatch(EscapeHatch::GcpOrgPolicy {
+            constraint: p.constraint.clone(),
+            enforce: None,
+            allowed_values: Vec::new(),
+            denied_values: Vec::new(),
+            rules,
+        }),
     });
 }
 
@@ -1752,8 +1903,8 @@ fn plan_custom(ctx: &Ctx<'_>, c: &ParsedCustom, binds: &[&ParsedPolicy], plan: &
     let mut enforcing: Vec<(&ParsedPolicy, Vec<String>)> = Vec::new();
     let mut exemptions: Vec<&ParsedPolicy> = Vec::new();
     for p in binds {
-        match reduce_policy(ctx, p, plan) {
-            Reduced::Skip => {}
+        match reduce_policy(ctx, p, plan, false) {
+            Reduced::Skip | Reduced::Verbatim { .. } => {}
             Reduced::Rule { rule, dropped } => {
                 if is_enforce_true(&rule) {
                     enforcing.push((p, dropped));
@@ -1779,17 +1930,19 @@ fn plan_custom(ctx: &Ctx<'_>, c: &ParsedCustom, binds: &[&ParsedPolicy], plan: &
 
     let mut scope_parents: Vec<Parent> = Vec::new();
     if binds.is_empty() {
+        // Never enforced in the source estate: emitting it would enforce it org-wide on compile.
         plan.finding(
             &doc,
             Some(&c.name),
             GcpFindingKind::UnboundCustomConstraint,
             format!(
-                "custom constraint `{}` has no binding Org Policy in the imported inputs; Poly enforces it at `{}`",
+                "custom constraint `{}` has no binding Org Policy in the imported inputs, so it is not enforced anywhere in the source estate; it was not imported (binding it implicitly could enforce it across `{}`)",
                 c.short, org.id
             ),
-            Some("Import the binding policies too (`gcloud org-policies list --format=json`) or narrow the generated policy's scopes."),
+            Some("Import the binding policies too (`gcloud org-policies list --format=json`), or bind the constraint to a scope manually in the generated policy set if it should be enforced."),
         );
-        scope_parents.push(org.clone());
+        plan.unbound_customs.push((doc, c.name.clone()));
+        return;
     } else if enforcing.is_empty() {
         plan.finding(
             &doc,
@@ -1938,6 +2091,7 @@ fn plan_custom(ctx: &Ctx<'_>, c: &ParsedCustom, binds: &[&ParsedPolicy], plan: &
                 enforce: Some(false),
                 allowed_values: Vec::new(),
                 denied_values: Vec::new(),
+                rules: Vec::new(),
             }),
         });
     }
@@ -2231,8 +2385,23 @@ fn render_ts(inputs: &[GcpImportInput], plan: &Plan, opts: &GcpImportOptions) ->
     }
     out.push_str(
         "// Review before applying: lifted portable controls lower to Poly's canonical constraints\n\
-         // (custom constraints are renamed to Poly templates) and rule conditions are not imported.\n",
+         // (custom constraints are renamed to Poly templates); conditional managed-constraint rules\n\
+         // are kept verbatim, but conditions on custom-constraint bindings are not imported.\n",
     );
+    if !plan.unbound_customs.is_empty() {
+        out.push_str(
+            "//\n// NOTE: unbound custom constraints were skipped (no imported Org Policy binds them, so\n\
+             // the source never enforced them); bind each to a scope manually if needed:\n",
+        );
+        for (doc, name) in &plan.unbound_customs {
+            let _ = writeln!(
+                out,
+                "//   - custom constraint {} ({})",
+                sanitize_comment(name),
+                sanitize_comment(doc)
+            );
+        }
+    }
 
     let mut imports: Vec<&str> = Vec::new();
     if has_controls {

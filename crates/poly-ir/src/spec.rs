@@ -351,6 +351,10 @@ pub enum EscapeHatch {
         allowed_values: Vec<String>,
         #[serde(default)]
         denied_values: Vec<String>,
+        /// Optional ordered GCP org policy rules (including conditional rules via `conditionCel`).
+        /// When non-empty, supersedes the shorthand `enforce`/`allowedValues`/`deniedValues` fields.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<crate::GcpOrgPolicyRule>,
     },
     #[serde(rename_all = "camelCase")]
     GcpCel {

@@ -651,6 +651,13 @@
               "enum": [
                 "gcp_org_policy"
               ]
+            },
+            "rules": {
+              "description": "Optional ordered GCP org policy rules (including conditional rules via `conditionCel`). When non-empty, supersedes the shorthand `enforce`/`allowedValues`/`deniedValues` fields.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/GcpOrgPolicyRule"
+              }
             }
           },
           "additionalProperties": false
@@ -701,6 +708,51 @@
         "ALLOW",
         "DENY"
       ]
+    },
+    "GcpOrgPolicyRule": {
+      "description": "One rule inside a GCP Org Policy spec.",
+      "type": "object",
+      "properties": {
+        "allowAll": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allowedValues": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conditionCel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deniedValues": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "denyAll": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enforce": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "GcpTarget": {
       "description": "Concrete GCP target binding.",
