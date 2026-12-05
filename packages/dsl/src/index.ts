@@ -1,5 +1,6 @@
 /**
- * @poly/dsl — TypeScript fluent DSL compiling to `policy-spec.v1.json`.
+ * @poly/dsl — TypeScript fluent DSL compiling to `policy-spec.v1.json`, plus policy unit-test
+ * builders emitting `conformance.v1` suites.
  */
 
 export type * from "./generated/policy-spec.ts";
@@ -71,6 +72,32 @@ export {
   type PolicySetInput,
 } from "./policy.ts";
 export { captureSourceSpan, parseStackLine } from "./source-span.ts";
+export {
+  assertAllowed,
+  assertDenied,
+  awsCall,
+  azureDeploy,
+  CONFORMANCE_SUITE_VERSION,
+  DEFAULT_TEST_CONTROL,
+  definePolicyTests,
+  gcpOperation,
+  isConformanceSuite,
+  serializeConformanceSuite,
+  type AssertionOptions,
+  type AwsApiCallInput,
+  type AwsCallOptions,
+  type AzureArmResourceInput,
+  type AzureDeployOptions,
+  type ConformanceSuite,
+  type ConformanceVector,
+  type ExpectedDecision,
+  type GcpOperationOptions,
+  type GcpResourceOpInput,
+  type JsonValue,
+  type PolicyTestsInput,
+  type SimInput,
+  type SimInputByCloud,
+} from "./testing.ts";
 export {
   defaultWaiverId,
   waiver,

@@ -5,7 +5,8 @@
 //!
 //! Exit codes: `0` success, `1` compile errors / failed vectors / diff regressions
 //! (`--fail-on-regression`) / check or import audit errors (or warnings with `--strict`) /
-//! detected drift (`poly drift --fail-on-drift`) / operating errors,
+//! detected drift (`poly drift --fail-on-drift`) / failed policy tests (`poly test`) /
+//! non-SARIF reports of specs that fail to compile (`poly report`) / operating errors,
 //! `2` usage errors.
 
 mod cli;
@@ -14,7 +15,7 @@ mod format;
 
 use std::process::ExitCode;
 
-use cli::{Command, OutputFormat};
+use cli::{Command, OutputFormat, ReportFormat};
 use commands::{CliError, Outcome};
 
 fn version_line() -> String {
@@ -37,6 +38,15 @@ fn json_requested(cmd: &Command) -> bool {
         Command::Check(a) => a.format,
         Command::Import(a) => a.format,
         Command::Drift(a) => a.format,
+        Command::Test(a) => a.format,
+        Command::Explain(a) => a.format,
+        Command::Report(a) => {
+            if a.format == ReportFormat::Json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            }
+        }
         Command::Help(_) | Command::Version | Command::SchemasFetch(_) => OutputFormat::Text,
     };
     format == OutputFormat::Json
@@ -83,6 +93,9 @@ fn main() -> ExitCode {
         Command::Check(a) => commands::check(a),
         Command::Import(a) => commands::import(a),
         Command::Drift(a) => commands::drift(a),
+        Command::Test(a) => commands::test(a),
+        Command::Report(a) => commands::report(a),
+        Command::Explain(a) => commands::explain(a),
     };
 
     match result {

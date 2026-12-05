@@ -16,6 +16,7 @@ pub mod import_gcp;
 pub mod lowering;
 pub mod packing;
 pub mod regions;
+pub mod report;
 pub mod schema_gate;
 pub mod services;
 pub mod time;

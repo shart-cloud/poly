@@ -13,20 +13,24 @@ use poly_core::drift::{DriftOptions, DriftSeverity, LIVE_SNAPSHOT_VERSION, LiveO
 use poly_core::import::{AwsImportInput, FindingSeverity, ImportOptions, ImportReport};
 use poly_core::import_azure::{AzureImportInput, AzureImportOptions, AzureImportReport};
 use poly_core::import_gcp::{GcpImportInput, GcpImportOptions, GcpImportReport};
+use poly_core::report::{ComplianceEvidenceReport, SuiteOutcome};
 use poly_ir::{
-    AzureTargetKind, COVERAGE_REPORT_VERSION, ConformanceSuite, CoverageReport, GcpTargetKind,
-    Lockfile, POLICY_BUNDLE_VERSION, PolicyBundle, PolicySpec, SchemaPack,
+    AzureTargetKind, CONFORMANCE_SUITE_VERSION, COVERAGE_REPORT_VERSION, CompileOutput,
+    ConformanceSuite, ConformanceVector, CoverageReport, GcpTargetKind, Lockfile,
+    POLICY_BUNDLE_VERSION, PolicyBundle, PolicySpec, SchemaPack,
 };
 use poly_schemas::{
     SchemaSourcesConfig, fetch_live_schema_pack, load_schema_snapshot, parse_schema_snapshot,
     write_schema_snapshot,
 };
+use poly_sim::SuiteReport;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::cli::{
-    CheckArgs, Cloud, CompileArgs, CoverageArgs, DiffArgs, DriftArgs, DriftThreshold, ImportArgs,
-    OutputFormat, SchemasFetchArgs, SimulateArgs, TargetKind,
+    CheckArgs, Cloud, CompileArgs, CoverageArgs, DiffArgs, DriftArgs, DriftThreshold, ExplainArgs,
+    ImportArgs, OutputFormat, ReportArgs, ReportFormat, SchemasFetchArgs, SimulateArgs, TargetKind,
+    TestArgs,
 };
 use crate::format;
 
@@ -69,6 +73,35 @@ try {
   process.stdout.write(JSON.stringify(canon(spec), null, 2) + "\n");
 } catch (error) {
   process.stderr.write(`Error evaluating policy file "${target}": ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+}
+"#;
+
+/// Self-contained `bun -e` evaluator for policy test modules (`eval.ts --suite` fallback):
+/// resolve the default export (or zero-arg factory), require `conformance.v1`, print canonical JSON.
+const INLINE_SUITE_EVAL_SCRIPT: &str = r#"
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const target = process.argv.slice(1).at(-1);
+const canon = (v) => {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(canon);
+  const out = {};
+  for (const k of Object.keys(v).sort()) if (v[k] !== undefined) out[k] = canon(v[k]);
+  return out;
+};
+const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+try {
+  if (!target) throw new Error("missing policy test module path");
+  const mod = await import(pathToFileURL(path.resolve(process.cwd(), target)).href);
+  if (mod.default === undefined) throw new Error("policy test module must have a default export");
+  const suite = typeof mod.default === "function" ? await mod.default() : await mod.default;
+  if (!isObj(suite) || suite.schemaVersion !== "conformance.v1" || typeof suite.control !== "string" || !Array.isArray(suite.vectors)) {
+    throw new Error('default export is not a valid ConformanceSuite (expected schemaVersion "conformance.v1", control, and vectors[])');
+  }
+  process.stdout.write(JSON.stringify(canon(suite), null, 2) + "\n");
+} catch (error) {
+  process.stderr.write(`Error evaluating policy test file "${target}": ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 }
 "#;
@@ -201,16 +234,42 @@ fn locate_dsl_eval() -> Result<Option<PathBuf>, CliError> {
     Ok(find_repo_file(DSL_EVAL_REL))
 }
 
-fn evaluate_ts(input: &Path) -> Result<PolicySpec, CliError> {
+/// What a Bun-evaluated TypeScript module must default-export.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TsModule {
+    /// A `definePolicySet(...)` `PolicySpec` (`eval.ts <file>`).
+    PolicySpec,
+    /// A `definePolicyTests(...)` `ConformanceSuite` (`eval.ts --suite <file>`).
+    ConformanceSuite,
+}
+
+impl TsModule {
+    const fn what(self) -> &'static str {
+        match self {
+            Self::PolicySpec => "PolicySpec",
+            Self::ConformanceSuite => "ConformanceSuite",
+        }
+    }
+}
+
+/// Evaluate a TypeScript module with Bun and parse its canonical JSON output.
+fn evaluate_ts<T: DeserializeOwned>(input: &Path, module: TsModule) -> Result<T, CliError> {
     let bun = std::env::var_os("POLY_BUN").unwrap_or_else(|| OsString::from("bun"));
     let mut process = Process::new(&bun);
     let evaluator = match locate_dsl_eval()? {
         Some(eval_ts) => {
             process.arg(&eval_ts);
+            if module == TsModule::ConformanceSuite {
+                process.arg("--suite");
+            }
             eval_ts.display().to_string()
         }
         None => {
-            process.args(["-e", INLINE_EVAL_SCRIPT, "--"]);
+            let script = match module {
+                TsModule::PolicySpec => INLINE_EVAL_SCRIPT,
+                TsModule::ConformanceSuite => INLINE_SUITE_EVAL_SCRIPT,
+            };
+            process.args(["-e", script, "--"]);
             "-e <embedded evaluator>".to_owned()
         }
     };
@@ -235,22 +294,36 @@ fn evaluate_ts(input: &Path) -> Result<PolicySpec, CliError> {
         CliError::new(
             "parse",
             format!(
-                "DSL output for {} is not a valid PolicySpec: {e}",
-                input.display()
+                "DSL output for {} is not a valid {}: {e}",
+                input.display(),
+                module.what()
             ),
         )
     })
 }
 
-fn load_spec(input: &Path) -> Result<PolicySpec, CliError> {
-    let ext = input
-        .extension()
+/// Lowercased file extension (`""` when absent).
+fn extension(path: &Path) -> String {
+    path.extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
+        .to_ascii_lowercase()
+}
+
+/// Whether `path` is a module Bun evaluates (`.ts`, `.mts`, `.js`, ...).
+fn is_ts_module(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "ts" | "mts" | "cts" | "tsx" | "js" | "mjs"
+    )
+}
+
+fn load_spec(input: &Path) -> Result<PolicySpec, CliError> {
+    if is_ts_module(input) {
+        return evaluate_ts(input, TsModule::PolicySpec);
+    }
+    match extension(input).as_str() {
         "json" => read_json(input, "PolicySpec"),
-        "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" => evaluate_ts(input),
         _ => Err(CliError::new(
             "usage",
             format!(
@@ -1003,6 +1076,645 @@ fn drift_severity(threshold: DriftThreshold) -> DriftSeverity {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared by test / report / explain
+// ---------------------------------------------------------------------------
+
+/// Compiler inputs shared by `poly test` and `poly report` (in-memory compiles, no writes).
+struct CompileSettings<'a> {
+    now: Option<&'a str>,
+    schemas: Option<&'a Path>,
+    lock: Option<&'a Path>,
+    balance: bool,
+}
+
+/// A `PolicySpec` compiled in memory: `(output, schema pack, normalized now)`.
+fn compile_in_memory(
+    spec: &PolicySpec,
+    settings: &CompileSettings<'_>,
+) -> Result<(CompileOutput, SchemaPack, String), CliError> {
+    let now_utc = resolve_now(settings.now)?;
+    let pack = load_cached_schema_pack(settings.schemas)?;
+    let lockfile = match settings.lock {
+        Some(path) => read_json(path, "Lockfile")?,
+        None => Lockfile::default(),
+    };
+    let output = poly_core::compile(
+        spec,
+        &pack,
+        &lockfile,
+        &now_utc,
+        &CompileOptions {
+            repack: false,
+            max_scps_per_target: None,
+            balance_aws_scps: settings.balance,
+        },
+    );
+    Ok((output, pack, now_utc))
+}
+
+/// The bundle of a compile with zero error diagnostics.
+fn compiled_bundle(output: &CompileOutput) -> Option<&PolicyBundle> {
+    let (errors, _) = format::severity_counts(&output.diagnostics);
+    output.bundle.as_ref().filter(|_| errors == 0)
+}
+
+/// Print every compile diagnostic plus a one-line failure summary on stderr.
+fn report_compile_failure(input: &Path, diagnostics: &[poly_ir::Diagnostic]) {
+    for diag in diagnostics {
+        eprint!("{}", format::diagnostic_text(diag));
+    }
+    let (errors, warnings) = format::severity_counts(diagnostics);
+    eprintln!(
+        "compile failed: {} has {errors} error(s), {warnings} warning(s)",
+        input.display()
+    );
+}
+
+/// Test suite files under `path`: the file itself, or every `*.json` / TypeScript module directly
+/// inside a directory (sorted by path; `.d.ts` declarations skipped). Errors when there are none.
+fn test_suite_files(path: &Path) -> Result<Vec<PathBuf>, CliError> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let entries = fs::read_dir(path)
+        .map_err(|e| CliError::new("io", format!("failed to list {}: {e}", path.display())))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let declaration = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".d.ts"));
+            extension(p) == "json" || (is_ts_module(p) && !declaration)
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(CliError::new(
+            "io",
+            format!(
+                "no *.json or *.ts policy test suites found in {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(files)
+}
+
+/// One `ConformanceSuite` from a `definePolicyTests(...)` module or a `conformance.v1` JSON file.
+fn load_test_suite(path: &Path) -> Result<ConformanceSuite, CliError> {
+    if is_ts_module(path) {
+        evaluate_ts(path, TsModule::ConformanceSuite)
+    } else {
+        read_json(path, "ConformanceSuite")
+    }
+}
+
+/// Simulate every suite under `path` against `bundle`, keeping each report's source file.
+fn run_test_suites(
+    bundle: &PolicyBundle,
+    path: &Path,
+) -> Result<Vec<(PathBuf, SuiteReport)>, CliError> {
+    let mut reports = Vec::new();
+    for file in test_suite_files(path)? {
+        let suite = load_test_suite(&file)?;
+        reports.push((file, poly_sim::evaluate_suite(bundle, &suite)));
+    }
+    Ok(reports)
+}
+
+/// `poly_sim::SuiteReport` without per-vector traces, as consumed by `poly_core::report`.
+fn suite_outcome(report: &SuiteReport) -> SuiteOutcome {
+    SuiteOutcome {
+        control: report.control.clone(),
+        total: report.total,
+        passed: report.passed,
+        failed: report.failed,
+        errors: report.errors.clone(),
+    }
+}
+
+fn decision_str(decision: poly_ir::ExpectedDecision) -> String {
+    format::wire_name(&decision)
+}
+
+/// Escape a GitHub-flavored Markdown table cell.
+fn md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+// ---------------------------------------------------------------------------
+// test
+// ---------------------------------------------------------------------------
+
+/// The policy under test: a compiled bundle, or a spec compiled in memory.
+enum TestPolicy {
+    Bundle(PolicyBundle),
+    Spec {
+        output: CompileOutput,
+        now_utc: String,
+    },
+}
+
+/// Load `poly test`'s first positional: `policy-bundle.v1` JSON, `PolicySpec` JSON, or a `.ts`
+/// policy module.
+fn load_test_policy(args: &TestArgs) -> Result<TestPolicy, CliError> {
+    let spec = if is_ts_module(&args.policy) {
+        evaluate_ts(&args.policy, TsModule::PolicySpec)?
+    } else if extension(&args.policy) == "json" {
+        let value: serde_json::Value = read_json(&args.policy, "JSON document")?;
+        let is_bundle = value
+            .get("schemaVersion")
+            .and_then(serde_json::Value::as_str)
+            == Some(POLICY_BUNDLE_VERSION);
+        let what = if is_bundle {
+            "PolicyBundle"
+        } else {
+            "PolicySpec"
+        };
+        let invalid = |e: serde_json::Error| {
+            CliError::new(
+                "parse",
+                format!("{} is not a valid {what}: {e}", args.policy.display()),
+            )
+        };
+        if is_bundle {
+            return serde_json::from_value(value)
+                .map(TestPolicy::Bundle)
+                .map_err(invalid);
+        }
+        serde_json::from_value(value).map_err(invalid)?
+    } else {
+        return Err(CliError::new(
+            "usage",
+            format!(
+                "unsupported policy {}: expected a .ts policy module, a .json PolicySpec, or a \
+                 compiled {POLICY_BUNDLE_VERSION} JSON bundle",
+                args.policy.display()
+            ),
+        ));
+    };
+    let (output, _, now_utc) = compile_in_memory(
+        &spec,
+        &CompileSettings {
+            now: args.now.as_deref(),
+            schemas: args.schemas.as_deref(),
+            lock: args.lock.as_deref(),
+            balance: args.balance,
+        },
+    )?;
+    Ok(TestPolicy::Spec { output, now_utc })
+}
+
+/// Totals across every suite of a `poly test` run.
+struct TestTotals {
+    total: usize,
+    passed: usize,
+    failed: usize,
+    ok: bool,
+}
+
+impl TestTotals {
+    fn of(reports: &[(PathBuf, SuiteReport)]) -> Self {
+        let total: usize = reports.iter().map(|(_, r)| r.total).sum();
+        let passed: usize = reports.iter().map(|(_, r)| r.passed).sum();
+        assert!(passed <= total, "passed vectors never exceed total vectors");
+        // A run that exercises no vector proves nothing: fail instead of passing vacuously.
+        let ok = total > 0 && reports.iter().all(|(_, r)| r.all_passed());
+        Self {
+            total,
+            passed,
+            failed: total - passed,
+            ok,
+        }
+    }
+
+    const fn verdict(&self) -> &'static str {
+        if self.ok { "PASS" } else { "FAIL" }
+    }
+}
+
+fn test_text(
+    policy_label: &str,
+    reports: &[(PathBuf, SuiteReport)],
+    totals: &TestTotals,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (file, report) in reports {
+        let verdict = if report.all_passed() { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "{verdict} {} ({}): {}/{} vectors passed",
+            report.control,
+            file.display(),
+            report.passed,
+            report.total
+        );
+        for error in &report.errors {
+            let _ = writeln!(out, "  ERROR suite: {error}");
+        }
+        for result in &report.results {
+            let mark = if result.passed { "ok  " } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "  {mark} {} [{}] expected {}, got {}",
+                result.vector_id,
+                result.cloud.as_str(),
+                decision_str(result.expected),
+                decision_str(result.decision)
+            );
+            if result.passed {
+                continue;
+            }
+            for item in &result.unsimulated {
+                let _ = writeln!(out, "         unsimulated: {item}");
+            }
+            for artifact in &result.matched_artifacts {
+                let _ = writeln!(out, "         matched: {artifact}");
+            }
+            for line in &result.trace {
+                let _ = writeln!(out, "         | {line}");
+            }
+        }
+    }
+    if totals.total == 0 {
+        let _ = writeln!(out, "no test vectors found");
+    }
+    let _ = writeln!(
+        out,
+        "{}: {}/{} vectors passed across {} suite(s) against {policy_label}",
+        if totals.ok { "ok" } else { "FAILED" },
+        totals.passed,
+        totals.total,
+        reports.len()
+    );
+    out
+}
+
+fn test_markdown(
+    policy_label: &str,
+    reports: &[(PathBuf, SuiteReport)],
+    totals: &TestTotals,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("## Poly policy tests\n\n");
+    let _ = writeln!(
+        out,
+        "**{}** {}/{} vectors passed across {} suite(s) against {}\n",
+        totals.verdict(),
+        totals.passed,
+        totals.total,
+        reports.len(),
+        md_cell(policy_label)
+    );
+    if totals.total == 0 {
+        out.push_str("No test vectors found.\n\n");
+    }
+    out.push_str(
+        "| Suite | Control | Passed | Failed | Result |\n| --- | --- | --- | --- | --- |\n",
+    );
+    for (file, report) in reports {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} | {} | {} |",
+            md_cell(&file.display().to_string()),
+            md_cell(&report.control),
+            report.passed,
+            report.failed,
+            if report.all_passed() {
+                "PASS"
+            } else {
+                "**FAIL**"
+            }
+        );
+    }
+    for (file, report) in reports {
+        let _ = writeln!(
+            out,
+            "\n### `{}` ({})\n",
+            md_cell(&report.control),
+            md_cell(&file.display().to_string())
+        );
+        for error in &report.errors {
+            let _ = writeln!(out, "- **Suite error:** {}", md_cell(error));
+        }
+        if !report.errors.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(
+            "| Vector | Cloud | Expected | Decision | Result |\n| --- | --- | --- | --- | --- |\n",
+        );
+        for result in &report.results {
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} | {} |",
+                md_cell(&result.vector_id),
+                result.cloud.as_str(),
+                decision_str(result.expected),
+                decision_str(result.decision),
+                if result.passed { "PASS" } else { "**FAIL**" }
+            );
+        }
+        let failures: Vec<_> = report.failures().collect();
+        if failures.is_empty() {
+            continue;
+        }
+        out.push_str("\n<details><summary>Failure traces</summary>\n\n```text\n");
+        for failure in failures {
+            out.push_str(&failure.failure_report());
+        }
+        out.push_str("```\n\n</details>\n");
+    }
+    out
+}
+
+pub fn test(args: &TestArgs) -> Result<Outcome, CliError> {
+    let policy = load_test_policy(args)?;
+    let source = args.policy.display().to_string();
+    let (bundle, kind, now_utc) = match &policy {
+        TestPolicy::Bundle(bundle) => (bundle, POLICY_BUNDLE_VERSION, None),
+        TestPolicy::Spec { output, now_utc } => match compiled_bundle(output) {
+            Some(bundle) => (bundle, poly_ir::POLICY_SPEC_VERSION, Some(now_utc.as_str())),
+            None => {
+                let (errors, warnings) = format::severity_counts(&output.diagnostics);
+                if args.format == OutputFormat::Json {
+                    print_json(&json!({
+                        "ok": false,
+                        "stage": "compile",
+                        "policy": { "source": source, "kind": poly_ir::POLICY_SPEC_VERSION, "nowUtc": now_utc },
+                        "errors": errors,
+                        "warnings": warnings,
+                        "diagnostics": output.diagnostics,
+                    }))?;
+                }
+                report_compile_failure(&args.policy, &output.diagnostics);
+                return Ok(Outcome::Failure);
+            }
+        },
+    };
+
+    let reports = run_test_suites(bundle, &args.tests)?;
+    let totals = TestTotals::of(&reports);
+    let policy_label = match now_utc {
+        Some(now) => format!("{source} (PolicySpec compiled at {now})"),
+        None => format!("{source} (PolicyBundle)"),
+    };
+    match args.format {
+        OutputFormat::Json => print_json(&json!({
+            "ok": totals.ok,
+            "policy": { "source": source, "kind": kind, "nowUtc": now_utc },
+            "total": totals.total,
+            "passed": totals.passed,
+            "failed": totals.failed,
+            "suites": reports
+                .iter()
+                .map(|(file, report)| json!({ "source": file.display().to_string(), "report": report }))
+                .collect::<Vec<_>>(),
+        }))?,
+        OutputFormat::Markdown => print!("{}", test_markdown(&policy_label, &reports, &totals)),
+        OutputFormat::Text => print!("{}", test_text(&policy_label, &reports, &totals)),
+    }
+    Ok(if totals.ok {
+        Outcome::Success
+    } else {
+        Outcome::Failure
+    })
+}
+
+// ---------------------------------------------------------------------------
+// report
+// ---------------------------------------------------------------------------
+
+/// Evidence matrix for a compiled spec, with `--suite` proof counts when the bundle compiled.
+fn evidence_report(
+    spec: &PolicySpec,
+    compiled: &CompileOutput,
+    suite: Option<&Path>,
+) -> Result<ComplianceEvidenceReport, CliError> {
+    let outcomes = match (suite, compiled_bundle(compiled)) {
+        (Some(path), Some(bundle)) => run_test_suites(bundle, path)?
+            .iter()
+            .map(|(_, report)| suite_outcome(report))
+            .collect(),
+        (Some(path), None) => {
+            eprintln!(
+                "poly report: not simulating {}: the spec did not compile to a PolicyBundle",
+                path.display()
+            );
+            Vec::new()
+        }
+        (None, _) => Vec::new(),
+    };
+    Ok(poly_core::report::build_evidence_report(
+        spec, compiled, &outcomes,
+    ))
+}
+
+/// SARIF 2.1.0 log of compile diagnostics plus optional `--check` and `--drift` findings.
+fn sarif_report(
+    args: &ReportArgs,
+    spec: &PolicySpec,
+    compiled: &CompileOutput,
+    pack: &SchemaPack,
+    now_utc: &str,
+) -> Result<String, CliError> {
+    let bundle = compiled_bundle(compiled);
+    let check = args.check.then(|| {
+        poly_core::check::check_spec_and_bundle(
+            spec,
+            bundle,
+            pack,
+            now_utc,
+            &CheckOptions {
+                warn_expiring_days: args.warn_expiring_days,
+                warn_budget_pct: args.warn_budget_pct,
+            },
+        )
+    });
+    let drift = match (&args.drift, bundle) {
+        (Some(path), Some(bundle)) => Some(poly_core::drift::detect_drift(
+            bundle,
+            &load_snapshot(path)?,
+            &DriftOptions {
+                include_unmanaged: true,
+            },
+        )),
+        (Some(path), None) => {
+            // Validate the snapshot even though there is no desired state to compare it with.
+            load_snapshot(path)?;
+            eprintln!(
+                "poly report: skipping --drift {}: the spec did not compile to a PolicyBundle",
+                path.display()
+            );
+            None
+        }
+        (None, _) => None,
+    };
+    Ok(poly_core::report::format_sarif_json(
+        spec,
+        compiled,
+        check.as_ref(),
+        drift.as_ref(),
+    ))
+}
+
+pub fn report(args: &ReportArgs) -> Result<Outcome, CliError> {
+    use poly_core::report::{
+        format_evidence_csv, format_evidence_markdown, format_evidence_oscal_json,
+    };
+    let spec = load_spec(&args.input)?;
+    let (compiled, pack, now_utc) = compile_in_memory(
+        &spec,
+        &CompileSettings {
+            now: args.now.as_deref(),
+            schemas: args.schemas.as_deref(),
+            lock: args.lock.as_deref(),
+            balance: args.balance,
+        },
+    )?;
+    let suite = args.suite.as_deref();
+    let mut rendered = match args.format {
+        ReportFormat::Sarif => sarif_report(args, &spec, &compiled, &pack, &now_utc)?,
+        ReportFormat::Markdown => {
+            format_evidence_markdown(&evidence_report(&spec, &compiled, suite)?)
+        }
+        ReportFormat::Csv => format_evidence_csv(&evidence_report(&spec, &compiled, suite)?),
+        ReportFormat::Oscal => {
+            format_evidence_oscal_json(&evidence_report(&spec, &compiled, suite)?)
+        }
+        ReportFormat::Json => format::to_pretty_json(&evidence_report(&spec, &compiled, suite)?)
+            .map_err(|m| CliError::new("encode", m))?,
+    };
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    match &args.out {
+        Some(out) => {
+            write_text(out, &rendered)?;
+            eprintln!("poly report: wrote {}", out.display());
+        }
+        None => print!("{rendered}"),
+    }
+
+    if compiled_bundle(&compiled).is_some() {
+        return Ok(Outcome::Success);
+    }
+    if args.format == ReportFormat::Sarif {
+        // The compile errors are SARIF `error` results; code scanning gates on them.
+        let (errors, _) = format::severity_counts(&compiled.diagnostics);
+        eprintln!(
+            "poly report: {} failed to compile; {errors} error(s) reported as SARIF results",
+            args.input.display()
+        );
+        return Ok(Outcome::Success);
+    }
+    report_compile_failure(&args.input, &compiled.diagnostics);
+    Ok(Outcome::Failure)
+}
+
+// ---------------------------------------------------------------------------
+// explain
+// ---------------------------------------------------------------------------
+
+/// Vectors from a single `ConformanceVector` JSON, a `conformance.v1` suite JSON, or a
+/// `definePolicyTests(...)` module.
+fn load_explain_vectors(path: &Path) -> Result<Vec<ConformanceVector>, CliError> {
+    if is_ts_module(path) {
+        return Ok(load_test_suite(path)?.vectors);
+    }
+    let value: serde_json::Value = read_json(path, "JSON document")?;
+    let is_suite = value.get("vectors").is_some() || value.get("schemaVersion").is_some();
+    if !is_suite {
+        let vector: ConformanceVector = serde_json::from_value(value).map_err(|e| {
+            CliError::new(
+                "parse",
+                format!(
+                    "{} is not a valid ConformanceVector or ConformanceSuite: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        return Ok(vec![vector]);
+    }
+    let suite: ConformanceSuite = serde_json::from_value(value).map_err(|e| {
+        CliError::new(
+            "parse",
+            format!("{} is not a valid ConformanceSuite: {e}", path.display()),
+        )
+    })?;
+    if suite.schema_version != CONFORMANCE_SUITE_VERSION {
+        return Err(CliError::new(
+            "parse",
+            format!(
+                "{} has schemaVersion `{}`; expected `{CONFORMANCE_SUITE_VERSION}`",
+                path.display(),
+                suite.schema_version
+            ),
+        ));
+    }
+    Ok(suite.vectors)
+}
+
+/// The `--vector <id>` vector, or the only vector when no id was given.
+fn select_vector(
+    vectors: Vec<ConformanceVector>,
+    id: Option<&str>,
+    path: &Path,
+) -> Result<ConformanceVector, CliError> {
+    let ids = || {
+        vectors
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match id {
+        Some(id) => vectors.iter().find(|v| v.id == id).cloned().ok_or_else(|| {
+            CliError::new(
+                "not_found",
+                format!(
+                    "no vector `{id}` in {} (available: {})",
+                    path.display(),
+                    ids()
+                ),
+            )
+        }),
+        None if vectors.len() > 1 => Err(CliError::new(
+            "usage",
+            format!(
+                "{} holds {} vectors; choose one with --vector <id> (available: {})",
+                path.display(),
+                vectors.len(),
+                ids()
+            ),
+        )),
+        None => vectors.into_iter().next().ok_or_else(|| {
+            CliError::new("parse", format!("{} contains no vectors", path.display()))
+        }),
+    }
+}
+
+pub fn explain(args: &ExplainArgs) -> Result<Outcome, CliError> {
+    let bundle = load_bundle(&args.bundle)?;
+    let vectors = load_explain_vectors(&args.vectors)?;
+    let vector = select_vector(vectors, args.vector.as_deref(), &args.vectors)?;
+    let explanation = poly_sim::explain_vector(&bundle, &vector);
+    assert_eq!(
+        explanation.vector_id, vector.id,
+        "explanation is for the selected vector"
+    );
+    print_rendered(
+        args.format,
+        &explanation,
+        poly_sim::format_explanation_text,
+        poly_sim::format_explanation_markdown,
+    )?;
+    Ok(Outcome::Success)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1759,41 @@ mod tests {
             panic!("yaml input must be rejected");
         };
         assert_eq!(err.kind, "usage");
+    }
+
+    #[test]
+    fn test_suite_directories_are_sorted_and_skip_declarations() {
+        let dir = std::env::temp_dir().join(format!("poly-suite-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let Ok(()) = fs::create_dir_all(&dir) else {
+            panic!("create {}", dir.display());
+        };
+        for name in ["b.json", "a.test.ts", "types.d.ts", "notes.md", "c.json"] {
+            let Ok(()) = fs::write(dir.join(name), "{}") else {
+                panic!("write {name}");
+            };
+        }
+        let Ok(files) = test_suite_files(&dir) else {
+            panic!("suite files must list");
+        };
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, ["a.test.ts", "b.json", "c.json"]);
+        let _ = fs::remove_dir_all(&dir);
+
+        let empty = std::env::temp_dir().join(format!("poly-suite-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty);
+        let Ok(()) = fs::create_dir_all(&empty) else {
+            panic!("create {}", empty.display());
+        };
+        assert!(test_suite_files(&empty).is_err());
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn markdown_cells_escape_pipes_and_newlines() {
+        assert_eq!(md_cell("a|b\nc"), "a\\|b c");
     }
 }

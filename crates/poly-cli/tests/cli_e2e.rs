@@ -4,8 +4,9 @@
 //! semantic bundle diffs with behavior flips (`poly diff`), Day-2 health checks (`poly check`),
 //! legacy AWS SCP/RCP, Azure Policy, and GCP Org Policy import -> generated `@poly/dsl` ->
 //! compile round trips (`poly import --cloud aws|azure|gcp`), desired-vs-observed drift
-//! detection (`poly drift`), and a standalone copy of the binary run outside the repo
-//! (embedded SchemaPack + evaluator).
+//! detection (`poly drift`), policy unit tests (`poly test`), compliance evidence / SARIF /
+//! OSCAL reports (`poly report`), step-by-step evaluation traces (`poly explain`), and a
+//! standalone copy of the binary run outside the repo (embedded SchemaPack + evaluator).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2384,4 +2385,633 @@ fn drift_fail_on_severity_threshold_and_captured_clouds() {
         "{}",
         text(&out.stdout)
     );
+}
+
+// ---------------------------------------------------------------------------
+// poly test / poly report / poly explain
+// ---------------------------------------------------------------------------
+
+const GOLDEN_01_SPEC: &str = "tests/golden/01-restrict-regions/spec.json";
+const V07_SPEC: &str = "tests/v07-controls/spec-soc2-and-v07.json";
+const FAIL_CLOSED_SPEC: &str = "tests/golden/03-require-tags-on-create/spec-fail-closed.json";
+
+/// A `definePolicyTests` module for Golden 01; `apac_expectation` is the assertion builder
+/// applied to the ap-southeast-1 call (`assertDenied` passes, `assertAllowed` fails).
+fn regions_policy_tests(apac_expectation: &str) -> String {
+    format!(
+        r#"import {{ assertAllowed, assertDenied, awsCall, definePolicyTests }} from "@poly/dsl";
+
+const deployer = "arn:aws:iam::111122223333:role/AppDeployer";
+const prod = ["r-ab12", "ou-ab12-prod0001"];
+const nowUtc = "{NOW}";
+
+export default definePolicyTests({{
+  control: "restrict_regions",
+  vectors: [
+    {apac_expectation}({{
+      id: "ts-apac-run-instances",
+      description: "RunInstances in ap-southeast-1 from prod",
+      cloud: "aws",
+      targetPath: prod,
+      nowUtc,
+      input: awsCall({{
+        principalArn: deployer,
+        action: "ec2:RunInstances",
+        context: {{ "aws:RequestedRegion": "ap-southeast-1" }},
+      }}),
+    }}),
+    assertAllowed({{
+      id: "ts-allow-us-east-1",
+      description: "RunInstances in approved us-east-1",
+      cloud: "aws",
+      targetPath: prod,
+      nowUtc,
+      input: awsCall({{
+        principalArn: deployer,
+        action: "ec2:RunInstances",
+        context: {{ "aws:RequestedRegion": "us-east-1" }},
+      }}),
+    }}),
+    assertAllowed({{
+      id: "ts-allow-break-glass",
+      description: "Break-glass role may act in any region",
+      cloud: "aws",
+      targetPath: prod,
+      nowUtc,
+      input: awsCall({{
+        principalArn: "arn:aws:iam::111122223333:role/OrgBreakGlassAdmin",
+        action: "ec2:RunInstances",
+        context: {{ "aws:RequestedRegion": "ap-southeast-1" }},
+      }}),
+    }}),
+  ],
+}});
+"#
+    )
+}
+
+fn stdout_json(out: &Output, context: &str) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{context}: stdout is not JSON: {e}\n{}", text(&out.stdout)))
+}
+
+#[test]
+fn test_runs_typescript_policy_tests_against_spec_and_bundle() {
+    let project = fresh_dir("policy-tests");
+    link_dsl_package(&project);
+    let spec = path_str(&repo_root().join(GOLDEN_01_SPEC));
+    let bundle = path_str(&repo_root().join(GOLDEN_01_BUNDLE));
+    let tests_ts = project.join("regions.test.ts");
+    fs::write(&tests_ts, regions_policy_tests("assertDenied"))
+        .unwrap_or_else(|e| panic!("write regions.test.ts: {e}"));
+
+    // A PolicySpec compiled on the fly against the injected clock.
+    let out = run(&["test", &spec, "regions.test.ts", "--now", NOW], &project);
+    assert_exit(&out, 0, "poly test <spec> regions.test.ts");
+    let txt = text(&out.stdout);
+    assert!(
+        txt.starts_with("PASS restrict_regions (regions.test.ts): 3/3 vectors passed"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("ok   ts-apac-run-instances [aws] expected deny, got deny"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("ok   ts-allow-break-glass [aws] expected allow, got allow"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains(&format!(
+            "ok: 3/3 vectors passed across 1 suite(s) against {spec} (PolicySpec compiled at {NOW})"
+        )),
+        "{txt}"
+    );
+
+    // The same tests against the precompiled Golden 01 bundle, as JSON.
+    let out = run(
+        &["test", &bundle, "regions.test.ts", "--format", "json"],
+        &project,
+    );
+    assert_exit(&out, 0, "poly test <bundle> regions.test.ts --format json");
+    let report = stdout_json(&out, "poly test json");
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["policy"]["kind"], "policy-bundle.v1", "{report:#}");
+    assert_eq!(report["policy"]["nowUtc"], serde_json::Value::Null);
+    assert_eq!(
+        (report["total"].as_u64(), report["failed"].as_u64()),
+        (Some(3), Some(0))
+    );
+    assert_eq!(report["suites"][0]["report"]["control"], "restrict_regions");
+
+    // A directory mixing a .ts suite and a conformance.v1 JSON suite, in sorted order.
+    let suites = project.join("suites");
+    fs::create_dir_all(&suites).unwrap_or_else(|e| panic!("create suites: {e}"));
+    fs::copy(&tests_ts, suites.join("a-regions.test.ts"))
+        .unwrap_or_else(|e| panic!("copy .ts suite: {e}"));
+    fs::copy(
+        repo_root().join("conformance/restrict_regions.json"),
+        suites.join("b-restrict-regions.json"),
+    )
+    .unwrap_or_else(|e| panic!("copy JSON suite: {e}"));
+    let out = run(
+        &[
+            "test", &spec, "suites", "--now", NOW, "--format", "markdown",
+        ],
+        &project,
+    );
+    assert_exit(&out, 0, "poly test <spec> <dir> --format markdown");
+    let md = text(&out.stdout);
+    assert!(
+        md.starts_with("## Poly policy tests\n\n**PASS** 14/14 vectors passed across 2 suite(s)"),
+        "{md}"
+    );
+    let ts_row = md.find("| `suites/a-regions.test.ts` | `restrict_regions` | 3 | 0 | PASS |");
+    let json_row =
+        md.find("| `suites/b-restrict-regions.json` | `restrict_regions` | 11 | 0 | PASS |");
+    assert!(
+        matches!((ts_row, json_row), (Some(a), Some(b)) if a < b),
+        "suites are listed in sorted order:\n{md}"
+    );
+    assert!(
+        md.contains("| `ts-apac-run-instances` | aws | deny | deny | PASS |"),
+        "{md}"
+    );
+
+    // Flip the ap-southeast-1 assertion: the policy denies it, so the test must fail.
+    fs::write(&tests_ts, regions_policy_tests("assertAllowed"))
+        .unwrap_or_else(|e| panic!("rewrite regions.test.ts: {e}"));
+    for policy in [&spec, &bundle] {
+        let out = run(&["test", policy, "regions.test.ts", "--now", NOW], &project);
+        assert_exit(&out, 1, "poly test with a failing assertion");
+        let txt = text(&out.stdout);
+        assert!(
+            txt.starts_with("FAIL restrict_regions (regions.test.ts): 2/3 vectors passed"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("FAIL ts-apac-run-instances [aws] expected allow, got deny"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("matched: aws:"),
+            "failure shows the denying artifact:\n{txt}"
+        );
+        assert!(txt.contains("FAILED: 2/3 vectors passed"), "{txt}");
+    }
+    let out = run(
+        &["test", &bundle, "regions.test.ts", "--format", "json"],
+        &project,
+    );
+    assert_exit(&out, 1, "poly test failing --format json");
+    let report = stdout_json(&out, "poly test failing json");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["failed"].as_u64(), Some(1));
+
+    // A PolicySpec that fails to compile fails the run before any vector is simulated.
+    let fail_closed = path_str(&repo_root().join(FAIL_CLOSED_SPEC));
+    let out = run(
+        &["test", &fail_closed, "regions.test.ts", "--now", NOW],
+        &project,
+    );
+    assert_exit(&out, 1, "poly test <spec that fails to compile>");
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("error[E_UNSUPPORTED_CONTROL]"), "{err}");
+    assert!(err.contains("compile failed:"), "{err}");
+    let out = run(
+        &[
+            "test",
+            &fail_closed,
+            "regions.test.ts",
+            "--now",
+            NOW,
+            "--format",
+            "json",
+        ],
+        &project,
+    );
+    assert_exit(
+        &out,
+        1,
+        "poly test <spec that fails to compile> --format json",
+    );
+    let report = stdout_json(&out, "poly test compile failure json");
+    assert_eq!(
+        (report["ok"].as_bool(), report["stage"].as_str()),
+        (Some(false), Some("compile"))
+    );
+
+    // Malformed test modules and missing paths are operating errors; bad flags are usage errors.
+    fs::write(
+        project.join("bad.test.ts"),
+        "export default { schemaVersion: \"nope\" };\n",
+    )
+    .unwrap_or_else(|e| panic!("write bad.test.ts: {e}"));
+    let out = run(&["test", &bundle, "bad.test.ts"], &project);
+    assert_exit(&out, 1, "poly test bad.test.ts");
+    assert!(
+        text(&out.stderr).contains("not a valid ConformanceSuite"),
+        "{}",
+        text(&out.stderr)
+    );
+    let empty = project.join("empty");
+    fs::create_dir_all(&empty).unwrap_or_else(|e| panic!("create empty: {e}"));
+    let out = run(&["test", &bundle, "empty"], &project);
+    assert_exit(&out, 1, "poly test <empty dir>");
+    let out = run(&["test", &bundle, "missing.test.ts"], &project);
+    assert_exit(&out, 1, "poly test <missing tests>");
+    let out = run(
+        &["test", &bundle, "regions.test.ts", "--format", "csv"],
+        &project,
+    );
+    assert_exit(&out, 2, "poly test --format csv");
+    let out = run(&["test", &bundle], &project);
+    assert_exit(&out, 2, "poly test <policy> only");
+}
+
+#[test]
+fn report_emits_markdown_csv_oscal_and_sarif() {
+    use poly_core::drift::LiveOrgSnapshot;
+
+    let root = repo_root();
+    let dir = fresh_dir("report");
+    let golden = path_str(&root.join(GOLDEN_01_SPEC));
+    let suite = path_str(&root.join("conformance/restrict_regions.json"));
+
+    // Markdown (default) with conformance proof counts attached from --suite.
+    let out = run(&["report", &golden, "--now", NOW, "--suite", &suite], &dir);
+    assert_exit(&out, 0, "report markdown");
+    let md = text(&out.stdout);
+    assert!(md.starts_with("# Compliance Evidence Report\n"), "{md}");
+    assert!(md.contains("## Traceability Matrix"), "{md}");
+    assert!(
+        md.contains("| Framework ID | Policy | Cloud | Scope | Status / Fidelity | Deployed Artifacts | Waivers | Conformance Proof |"),
+        "{md}"
+    );
+    assert!(md.contains("### FINOS-CCC-GEO-01"), "{md}");
+    assert!(md.contains("| Conformance passed | 11 |"), "{md}");
+    assert!(
+        md.contains("PASS restrict\\_regions: 11/11 passed, 0 failed"),
+        "{md}"
+    );
+    assert!(md.contains("wv-sandbox-regions (active"), "{md}");
+
+    // CSV (RFC 4180) on the multi-framework v0.7 spec.
+    let v07 = path_str(&root.join(V07_SPEC));
+    let out = run(&["report", &v07, "--now", NOW, "--format", "csv"], &dir);
+    assert_exit(&out, 0, "report csv");
+    let csv = text(&out.stdout);
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some(poly_core::report::EVIDENCE_CSV_HEADER),
+        "{csv}"
+    );
+    let rows: Vec<&str> = lines.collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("SOC2-CC6.1,v07-protect-kms-keys,")),
+        "{csv}"
+    );
+    assert!(rows.iter().any(|r| r.starts_with("CIS-v3,")), "{csv}");
+
+    // OSCAL 1.1.2 assessment-results, written with --out.
+    let oscal_path = dir.join("evidence/oscal.json");
+    let out = run(
+        &[
+            "report",
+            &v07,
+            "--now",
+            NOW,
+            "--format",
+            "oscal",
+            "--out",
+            &path_str(&oscal_path),
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "report oscal --out");
+    assert!(text(&out.stdout).is_empty(), "--out keeps stdout clean");
+    assert!(
+        text(&out.stderr).contains("poly report: wrote"),
+        "{}",
+        text(&out.stderr)
+    );
+    let oscal: serde_json::Value = read_json(&oscal_path);
+    let results = &oscal["assessment-results"];
+    assert_eq!(results["metadata"]["oscal-version"], "1.1.2", "{oscal:#}");
+    assert!(
+        results["uuid"].as_str().is_some_and(|u| u.len() == 36),
+        "{oscal:#}"
+    );
+    assert!(
+        results["results"].as_array().is_some_and(|r| !r.is_empty()),
+        "{oscal:#}"
+    );
+    // Deterministic: identical inputs produce byte-identical OSCAL.
+    let again = run(&["report", &v07, "--now", NOW, "--format", "oscal"], &dir);
+    assert_exit(&again, 0, "report oscal stdout");
+    let on_disk = fs::read_to_string(&oscal_path).unwrap_or_else(|e| panic!("read oscal: {e}"));
+    assert_eq!(text(&again.stdout), on_disk);
+
+    // JSON evidence model.
+    let out = run(&["report", &v07, "--now", NOW, "--format", "json"], &dir);
+    assert_exit(&out, 0, "report json");
+    let evidence = stdout_json(&out, "report json");
+    assert_eq!(evidence["schemaVersion"], "evidence-report.v1");
+    let frameworks: Vec<&str> = evidence["frameworks"]
+        .as_array()
+        .map(|f| f.iter().filter_map(|x| x["frameworkId"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        frameworks,
+        ["CIS-v3", "SOC2-CC6.1", "SOC2-CC6.6", "SOC2-CC8.1"]
+    );
+
+    // SARIF 2.1.0 with --suite, --check, and --drift against a tampered live snapshot.
+    let bundle: PolicyBundle = read_json(&root.join(GOLDEN_01_BUNDLE));
+    let mut snapshot = LiveOrgSnapshot::from_bundle(&bundle);
+    let dropped = snapshot
+        .aws
+        .policies
+        .pop()
+        .unwrap_or_else(|| panic!("golden 01 has AWS SCPs"))
+        .name;
+    let snapshot_path = path_str(&write_json_file(
+        &dir,
+        "snapshot.json",
+        &serde_json::to_value(&snapshot).unwrap_or_default(),
+    ));
+    let out = run(
+        &[
+            "report",
+            &golden,
+            "--now",
+            NOW,
+            "--format",
+            "sarif",
+            "--suite",
+            &suite,
+            "--check",
+            "--warn-expiring-days",
+            "365",
+            "--drift",
+            &snapshot_path,
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "report sarif --check --drift");
+    let sarif = stdout_json(&out, "report sarif");
+    assert_eq!(sarif["version"], "2.1.0", "{sarif:#}");
+    assert!(
+        sarif["$schema"]
+            .as_str()
+            .is_some_and(|s| s.contains("sarif-2.1.0")),
+        "{sarif:#}"
+    );
+    let run0 = &sarif["runs"][0];
+    assert_eq!(run0["tool"]["driver"]["name"], "poly", "{sarif:#}");
+    let rule_ids: Vec<&str> = run0["results"]
+        .as_array()
+        .map(|r| r.iter().filter_map(|x| x["ruleId"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(rule_ids.contains(&"DRIFT_MISSING_IN_CLOUD"), "{rule_ids:?}");
+    assert!(
+        text(&out.stdout).contains(&dropped),
+        "drift result names the missing SCP {dropped}"
+    );
+    assert!(
+        rule_ids.contains(&"W_WAIVER_EXPIRING_SOON"),
+        "--check surfaces the expiring waiver: {rule_ids:?}"
+    );
+
+    // A spec that fails to compile: SARIF still emits the compile errors and exits 0 ...
+    let fail_closed = path_str(&root.join(FAIL_CLOSED_SPEC));
+    let out = run(
+        &["report", &fail_closed, "--now", NOW, "--format", "sarif"],
+        &dir,
+    );
+    assert_exit(&out, 0, "report sarif on a failing spec");
+    let sarif = stdout_json(&out, "report sarif failing spec");
+    let errors: Vec<&serde_json::Value> = sarif["runs"][0]["results"]
+        .as_array()
+        .map(|r| r.iter().filter(|x| x["level"] == "error").collect())
+        .unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{sarif:#}");
+    assert_eq!(errors[0]["ruleId"], "E_UNSUPPORTED_CONTROL", "{sarif:#}");
+    assert!(
+        errors[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("03-require-tags-on-create.ts")),
+        "{sarif:#}"
+    );
+    // ... while evidence formats still render but exit 1.
+    let out = run(
+        &["report", &fail_closed, "--now", NOW, "--suite", &suite],
+        &dir,
+    );
+    assert_exit(&out, 1, "report markdown on a failing spec");
+    assert!(text(&out.stdout).starts_with("# Compliance Evidence Report"));
+    let err = text(&out.stderr);
+    assert!(err.contains("not simulating"), "{err}");
+    assert!(err.contains("compile failed:"), "{err}");
+
+    // Usage errors.
+    let out = run(&["report", &golden, "--check"], &dir);
+    assert_exit(&out, 2, "--check without --format sarif");
+    assert!(
+        text(&out.stderr).contains("requires --format sarif"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = run(&["report", &golden, "--format", "pdf"], &dir);
+    assert_exit(&out, 2, "--format pdf");
+    let out = run(
+        &[
+            "report",
+            &golden,
+            "--format",
+            "sarif",
+            "--drift",
+            "missing.json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 1, "--drift <missing file>");
+}
+
+#[test]
+fn explain_traces_allow_and_deny_decisions() {
+    let root = repo_root();
+    let dir = fresh_dir("explain");
+    let bundle = path_str(&root.join(GOLDEN_02_BUNDLE));
+    let suite = path_str(&root.join("conformance/block_public_storage.json"));
+
+    // AWS deny: the denying SCP statement is the last step, after every non-matching one.
+    let out = run(
+        &[
+            "explain",
+            &bundle,
+            &suite,
+            "--vector",
+            "aws-deny-public-read-acl",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "explain aws deny text");
+    let txt = text(&out.stdout);
+    assert!(
+        txt.starts_with("Vector: aws-deny-public-read-acl\n"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("Target path: r-ab12 > ou-ab12-prod0001"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("Decision: deny (expected deny) => PASS"),
+        "{txt}"
+    );
+    assert!(txt.contains("Steps:\n  1. [not_matched] aws_scp "), "{txt}");
+    assert!(
+        txt.contains("[deny] aws_scp aws_scp_r_ab12_slot_1:DenyS3PublicCannedAcl"),
+        "{txt}"
+    );
+    assert!(txt.contains("Matched artifacts:\n  - aws:"), "{txt}");
+
+    // AWS allow: no step denies.
+    let out = run(
+        &[
+            "explain",
+            &bundle,
+            &suite,
+            "--vector=aws-allow-private-s3-acl",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "explain aws allow text");
+    let txt = text(&out.stdout);
+    assert!(
+        txt.contains("Decision: allow (expected allow) => PASS"),
+        "{txt}"
+    );
+    assert!(!txt.contains("[deny]"), "{txt}");
+    assert!(!txt.contains("Matched artifacts:"), "{txt}");
+
+    // Azure deny in Markdown.
+    let out = run(
+        &[
+            "explain",
+            &bundle,
+            &suite,
+            "--vector",
+            "azure-deny-public-storage-account",
+            "--format",
+            "markdown",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 0, "explain azure markdown");
+    let md = text(&out.stdout);
+    assert!(
+        md.starts_with("### `azure-deny-public-storage-account`"),
+        "{md}"
+    );
+    assert!(
+        md.contains("**PASS** DENIED by az_assign_mg_root_block_public_storage"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| # | Outcome | Kind | Artifact | Detail |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| Target path | `mg-root` &gt; `mg-prod` |"),
+        "{md}"
+    );
+
+    // GCP deny and allow as JSON.
+    for (id, decision) in [
+        ("gcp-deny-public-bucket-in-prod", "deny"),
+        ("gcp-allow-enforced-pap-bucket", "allow"),
+    ] {
+        let out = run(
+            &[
+                "explain", &bundle, &suite, "--vector", id, "--format", "json",
+            ],
+            &dir,
+        );
+        assert_exit(&out, 0, id);
+        let exp = stdout_json(&out, id);
+        assert_eq!(exp["vectorId"], id, "{exp:#}");
+        assert_eq!(exp["cloud"], "gcp", "{exp:#}");
+        assert_eq!(
+            (exp["decision"].as_str(), exp["passed"].as_bool()),
+            (Some(decision), Some(true)),
+            "{exp:#}"
+        );
+        let steps = exp["steps"].as_array().cloned().unwrap_or_default();
+        assert!(!steps.is_empty(), "{exp:#}");
+        assert!(
+            steps.iter().all(|s| s["artifactKind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("gcp_"))),
+            "{exp:#}"
+        );
+        let denies = steps.iter().filter(|s| s["outcome"] == "deny").count();
+        assert_eq!(denies > 0, decision == "deny", "{exp:#}");
+    }
+
+    // A single ConformanceVector file needs no --vector; a wrong expectation prints FAIL, exit 0.
+    let suite_json: serde_json::Value =
+        read_json(&root.join("conformance/block_public_storage.json"));
+    let mut vector = suite_json["vectors"]
+        .as_array()
+        .and_then(|v| v.iter().find(|x| x["id"] == "aws-deny-public-read-acl"))
+        .cloned()
+        .unwrap_or_else(|| panic!("vector aws-deny-public-read-acl exists"));
+    vector["expected"] = serde_json::json!("allow");
+    let vector_path = path_str(&write_json_file(&dir, "vector.json", &vector));
+    let out = run(&["explain", &bundle, &vector_path], &dir);
+    assert_exit(&out, 0, "explain single vector with wrong expectation");
+    assert!(
+        text(&out.stdout).contains("Decision: deny (expected allow) => FAIL"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // A 1-vector suite also needs no --vector.
+    let one = serde_json::json!({
+        "schemaVersion": "conformance.v1",
+        "control": "block_public_storage",
+        "vectors": [suite_json["vectors"][0].clone()],
+    });
+    let one_path = path_str(&write_json_file(&dir, "one.json", &one));
+    let out = run(&["explain", &bundle, &one_path], &dir);
+    assert_exit(&out, 0, "explain 1-vector suite");
+    assert!(text(&out.stdout).starts_with("Vector: aws-allow-private-s3-acl\n"));
+
+    // Multi-vector suite without --vector is a usage error naming the ids; unknown ids exit 1.
+    let out = run(&["explain", &bundle, &suite], &dir);
+    assert_exit(&out, 2, "explain multi-vector suite without --vector");
+    assert!(
+        text(&out.stderr).contains("choose one with --vector <id>"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stderr).contains("gcp-deny-public-bucket-in-prod"));
+    let out = run(
+        &[
+            "explain", &bundle, &suite, "--vector", "nope", "--format", "json",
+        ],
+        &dir,
+    );
+    assert_exit(&out, 1, "explain unknown --vector");
+    let envelope = stdout_json(&out, "explain unknown vector json");
+    assert_eq!(envelope["error"]["kind"], "not_found", "{envelope:#}");
+    let out = run(&["explain", "missing.json", &suite], &dir);
+    assert_exit(&out, 1, "explain missing bundle");
+    let out = run(&["explain", &suite, &suite, "--vector", "x"], &dir);
+    assert_exit(&out, 1, "explain with a suite as the bundle");
 }

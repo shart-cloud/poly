@@ -15,6 +15,18 @@ import {
   policy,
   serializePolicySet,
   waiver,
+  assertAllowed,
+  assertDenied,
+  awsCall,
+  azureDeploy,
+  CONFORMANCE_SUITE_VERSION,
+  definePolicyTests,
+  gcpOperation,
+  isConformanceSuite,
+  serializeConformanceSuite,
+  type ConformanceSuite,
+  type ConformanceVector,
+  type JsonValue,
   type PolicySpec,
 } from "./index.ts";
 
@@ -207,6 +219,13 @@ const SCHEMA_PATH = path.resolve(
   "../../../schemas/generated/policy-spec.v1.schema.json",
 );
 const POLICY_SPEC_SCHEMA = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8")) as JsonSchema;
+const CONFORMANCE_SCHEMA = JSON.parse(
+  fs.readFileSync(
+    path.resolve(import.meta.dir, "../../../schemas/generated/conformance.v1.schema.json"),
+    "utf8",
+  ),
+) as JsonSchema;
+const CONFORMANCE_DIR = path.resolve(import.meta.dir, "../../../conformance");
 
 // ---------------------------------------------------------------------------
 // Test suite
@@ -1107,5 +1126,268 @@ describe("@poly/dsl", () => {
     expect(cleaned as unknown).toEqual({ b: 1, c: { x: "ok" } });
     expect("a" in cleaned).toBe(false);
     expect("y" in cleaned.c).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Policy unit-test DSL (conformance.v1)
+// ---------------------------------------------------------------------------
+
+const PATH_AWS = ["r-ab12", "ou-ab12-prod0001"];
+const NOW = "2026-12-02T00:00:00Z";
+
+function sampleSuite(): ConformanceSuite {
+  return definePolicyTests({
+    control: "restrict_regions",
+    vectors: [
+      assertAllowed({
+        id: "aws-allow-approved-region",
+        description: "Allow EC2 RunInstances in approved region us-east-1",
+        cloud: "aws",
+        targetPath: PATH_AWS,
+        nowUtc: NOW,
+        input: awsCall({
+          principalArn: "arn:aws:iam::111122223333:role/AppDeployer",
+          action: "ec2:RunInstances",
+          context: { "aws:RequestedRegion": "us-east-1" },
+        }),
+      }),
+      assertDenied({
+        id: "aws-deny-disallowed-region",
+        description: "Deny EC2 RunInstances in unapproved region ap-southeast-1",
+        cloud: "aws",
+        targetPath: PATH_AWS,
+        nowUtc: NOW,
+        input: awsCall({
+          principalArn: "arn:aws:iam::111122223333:role/AppDeployer",
+          action: "ec2:RunInstances",
+          context: { "aws:RequestedRegion": "ap-southeast-1" },
+        }),
+      }),
+      assertAllowed({
+        id: "azure-allow-approved-location",
+        description: "Allow Azure Storage Account creation in approved location eastus",
+        cloud: "azure",
+        targetPath: ["mg-root", "mg-prod"],
+        nowUtc: NOW,
+        input: azureDeploy({ resourceType: "Microsoft.Storage/storageAccounts" }),
+      }),
+      assertAllowed({
+        id: "gcp-allow-intersected-prod-location",
+        description: "Allow GCP bucket in europe-west1 which survives prod folder intersection",
+        cloud: "gcp",
+        targetPath: ["organizations/123456789", "folders/987654321"],
+        nowUtc: NOW,
+        input: gcpOperation({
+          resourceType: "storage.googleapis.com/Bucket",
+          location: "europe-west1",
+          resource: { name: "prod-eu-bucket", location: "europe-west1" },
+        }),
+      }),
+    ],
+  });
+}
+
+/** Applies the `poly-ir` serde defaults (`context`, `isRcpCheck`, `tags`) to a raw vector. */
+function withSerdeDefaults(vector: Record<string, unknown>): Record<string, unknown> {
+  const input = { ...(vector.input as Record<string, unknown>) };
+  if (input.kind === "aws_api_call") {
+    input.context ??= {};
+    input.isRcpCheck ??= false;
+  } else if (input.kind === "azure_arm_resource") {
+    input.tags ??= {};
+  } else if (input.location === null) {
+    delete input.location;
+  }
+  return { ...vector, input };
+}
+
+/** Rebuilds a raw `conformance/*.json` vector purely through the DSL builders. */
+function rebuild(raw: Record<string, unknown>): ConformanceVector {
+  const input = raw.input as Record<string, unknown>;
+  const common = {
+    id: raw.id as string,
+    description: raw.description as string,
+    targetPath: raw.targetPath as string[],
+    nowUtc: raw.nowUtc as string,
+  };
+  const assert = raw.expected === "deny" ? assertDenied : assertAllowed;
+  switch (input.kind) {
+    case "aws_api_call":
+      return assert({
+        ...common,
+        cloud: "aws",
+        input: awsCall({
+          principalArn: input.principalArn as string,
+          action: input.action as string,
+          resource: input.resource as string,
+          context: input.context as Record<string, JsonValue>,
+          isRcpCheck: input.isRcpCheck as boolean,
+        }),
+      });
+    case "azure_arm_resource":
+      return assert({
+        ...common,
+        cloud: "azure",
+        input: azureDeploy({
+          resourceType: input.resourceType as string,
+          location: input.location as string,
+          properties: input.properties as JsonValue,
+          tags: input.tags as Record<string, string>,
+        }),
+      });
+    default:
+      return assert({
+        ...common,
+        cloud: "gcp",
+        input: gcpOperation({
+          resourceType: input.resourceType as string,
+          method: input.method as string,
+          location: (input.location as string | null | undefined) ?? undefined,
+          resource: input.resource as JsonValue,
+        }),
+      });
+  }
+}
+
+describe("@poly/dsl policy unit-test builders", () => {
+  it("applies documented input defaults", () => {
+    expect(
+      awsCall({ principalArn: "arn:aws:iam::1:role/R", action: "s3:GetObject" }),
+    ).toEqual({
+      action: "s3:GetObject",
+      context: {},
+      isRcpCheck: false,
+      kind: "aws_api_call",
+      principalArn: "arn:aws:iam::1:role/R",
+      resource: "*",
+    });
+    expect(azureDeploy({ resourceType: "Microsoft.Storage/storageAccounts" })).toEqual({
+      kind: "azure_arm_resource",
+      location: "eastus",
+      properties: {},
+      resourceType: "Microsoft.Storage/storageAccounts",
+      tags: {},
+    });
+    const gcp = gcpOperation({ resourceType: "storage.googleapis.com/Bucket" });
+    expect(gcp).toEqual({
+      kind: "gcp_resource_op",
+      method: "CREATE",
+      resource: {},
+      resourceType: "storage.googleapis.com/Bucket",
+    });
+    expect("location" in gcp).toBe(false);
+    expect(
+      gcpOperation({ resourceType: "t", method: "DELETE", location: "us", resource: { a: 1 } }),
+    ).toEqual({ kind: "gcp_resource_op", location: "us", method: "DELETE", resource: { a: 1 }, resourceType: "t" });
+  });
+
+  it("builds a canonical conformance.v1 suite that validates against the JSON schema", () => {
+    const suite = sampleSuite();
+    expect(CONFORMANCE_SUITE_VERSION).toBe("conformance.v1");
+    expect(suite.schemaVersion).toBe("conformance.v1");
+    expect(suite.control).toBe("restrict_regions");
+    expect(suite.vectors.map((v) => v.expected)).toEqual(["allow", "deny", "allow", "allow"]);
+    expect(isConformanceSuite(suite)).toBe(true);
+
+    const parsed = JSON.parse(serializeConformanceSuite(suite)) as unknown;
+    expect(parsed).toEqual(suite);
+    expect(validateAgainstSchema(CONFORMANCE_SCHEMA, CONFORMANCE_SCHEMA, parsed)).toEqual([]);
+    assertNoUndefinedDeep(parsed);
+    assertKeysSortedDeep(parsed);
+    expect(serializeConformanceSuite(suite, { pretty: false })).toBe(JSON.stringify(parsed));
+    expect(serializeConformanceSuite(sampleSuite())).toBe(serializeConformanceSuite(suite));
+
+    // The validator really enforces the schema.
+    const broken = JSON.parse(JSON.stringify(parsed)) as { vectors: Array<Record<string, unknown>> };
+    (broken.vectors[0] as Record<string, unknown>).input = { kind: "aws_api_call", action: "x" };
+    expect(validateAgainstSchema(CONFORMANCE_SCHEMA, CONFORMANCE_SCHEMA, broken)).not.toEqual([]);
+  });
+
+  it("defaults control to custom", () => {
+    const suite = definePolicyTests({ vectors: [] });
+    expect(suite).toEqual({ control: "custom", schemaVersion: "conformance.v1", vectors: [] });
+    expect(validateAgainstSchema(CONFORMANCE_SCHEMA, CONFORMANCE_SCHEMA, suite)).toEqual([]);
+  });
+
+  it("emits vectors byte-identical to the checked-in poly-ir conformance suites", () => {
+    const files = fs
+      .readdirSync(CONFORMANCE_DIR)
+      .filter((f) => f.endsWith(".json"))
+      .sort();
+    expect(files.length).toBeGreaterThanOrEqual(13);
+    let vectors = 0;
+    for (const file of files) {
+      const raw = JSON.parse(fs.readFileSync(path.join(CONFORMANCE_DIR, file), "utf8")) as {
+        schemaVersion: string;
+        control: string;
+        vectors: Array<Record<string, unknown>>;
+      };
+      const rebuilt = definePolicyTests({ control: raw.control, vectors: raw.vectors.map(rebuild) });
+      const expected = canonicalizeJson({ ...raw, vectors: raw.vectors.map(withSerdeDefaults) });
+      expect(rebuilt).toEqual(expected as unknown as ConformanceSuite);
+      expect(validateAgainstSchema(CONFORMANCE_SCHEMA, CONFORMANCE_SCHEMA, rebuilt)).toEqual([]);
+      vectors += rebuilt.vectors.length;
+    }
+    expect(vectors).toBeGreaterThan(69);
+  });
+
+  it("rejects mismatched clouds, bad timestamps, empty paths and duplicate ids", () => {
+    const input = awsCall({ principalArn: "arn:aws:iam::1:role/R", action: "s3:GetObject" });
+    const base = { id: "v", description: "d", cloud: "aws" as const, targetPath: ["r-1"], nowUtc: NOW, input };
+    expect(() =>
+      assertDenied({
+        ...base,
+        cloud: "azure",
+        // @ts-expect-error an azure vector requires an azure_arm_resource input
+        input,
+      }),
+    ).toThrow(/requires input kind "azure_arm_resource", got "aws_api_call"/);
+    expect(() => assertDenied({ ...base, nowUtc: "2026-12-02" })).toThrow(/RFC 3339/);
+    expect(() => assertDenied({ ...base, nowUtc: "2026-13-45T00:00:00Z" })).toThrow(/RFC 3339/);
+    expect(() => assertAllowed({ ...base, targetPath: [] })).toThrow(/targetPath/);
+    expect(() => assertAllowed({ ...base, id: "" })).toThrow(/id must be a non-empty string/);
+    expect(() => awsCall({ principalArn: "", action: "s3:GetObject" })).toThrow(/principalArn/);
+    expect(() =>
+      // @ts-expect-error tags must be strings
+      azureDeploy({ resourceType: "t", tags: { env: 1 } }),
+    ).toThrow(/tags\["env"\] must be a string/);
+    expect(() =>
+      definePolicyTests({ vectors: [assertDenied(base), assertAllowed(base)] }),
+    ).toThrow(/duplicate vector id "v"/);
+    expect(() =>
+      // @ts-expect-error vectors must come from assertDenied/assertAllowed
+      definePolicyTests({ vectors: [{ id: "raw" }] }),
+    ).toThrow(/assertDenied/);
+    expect(() => definePolicyTests({ control: "", vectors: [] })).toThrow(/control/);
+    expect(assertDenied({ ...base, nowUtc: "2026-12-02T00:00:00.5+01:00" }).nowUtc).toBe(
+      "2026-12-02T00:00:00.5+01:00",
+    );
+  });
+
+  it("does not alias caller-owned arrays or objects", () => {
+    const targetPath = ["r-ab12"];
+    const context: Record<string, string> = { "aws:RequestedRegion": "us-east-1" };
+    const vector = assertDenied({
+      id: "alias",
+      description: "",
+      cloud: "aws",
+      targetPath,
+      nowUtc: NOW,
+      input: awsCall({ principalArn: "arn:aws:iam::1:role/R", action: "ec2:RunInstances", context }),
+    });
+    targetPath.push("mutated");
+    context["aws:RequestedRegion"] = "mutated";
+    expect(vector.targetPath).toEqual(["r-ab12"]);
+    expect(vector.input.context).toEqual({ "aws:RequestedRegion": "us-east-1" });
+  });
+
+  it("rejects non-suites in isConformanceSuite", () => {
+    expect(isConformanceSuite(null)).toBe(false);
+    expect(isConformanceSuite({ schemaVersion: "conformance.v2", control: "c", vectors: [] })).toBe(false);
+    expect(isConformanceSuite({ schemaVersion: "conformance.v1", control: "c" })).toBe(false);
+    expect(
+      isConformanceSuite({ schemaVersion: "conformance.v1", control: "c", vectors: [{ id: 1 }] }),
+    ).toBe(false);
   });
 });

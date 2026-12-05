@@ -30,6 +30,11 @@ Commands:
   drift <bundle.json> <snapshot.json>
                                  Detect drift between a compiled PolicyBundle and a live cloud
                                  snapshot (live-snapshot.v1)
+  test <policy.ts|spec.json|bundle.json> <tests.ts|suite.json|dir>
+                                 Run policy unit tests (definePolicyTests / conformance.v1)
+  report <spec.ts|spec.json>     Compliance evidence report (Markdown, CSV, OSCAL, SARIF, JSON)
+  explain <bundle.json> <vector.json|suite.json>
+                                 Step-by-step trace of how a bundle decides one test vector
 
 Global options:
   -h, --help       Print help (also `<command> --help`)
@@ -158,6 +163,79 @@ Options:
                                  --fail-on-drift.
   --no-unmanaged                 Omit unmanaged (shadow / click-ops) cloud policies
   --include-unmanaged            Report unmanaged cloud policies (default)
+";
+
+pub const TEST_USAGE: &str = "\
+Usage: poly test <policy.ts|spec.json|bundle.json> <tests.ts|suite.json|dir> [options]
+
+Run policy unit tests against a policy. The policy is a compiled PolicyBundle JSON
+(schemaVersion `policy-bundle.v1`) or a PolicySpec (.ts module or .json) that is compiled
+in memory first. Tests are a `definePolicyTests(...)` module (.ts, e.g. policies.test.ts),
+a conformance.v1 suite JSON file, or a directory whose *.json and *.ts suite files are all
+run in sorted filename order.
+
+Options:
+  --now <rfc3339>          Compiler clock for PolicySpec inputs (default: current UTC time)
+  --schemas <file>         Cached SchemaPack (default: schemas/snapshots/schema-pack.v1.json)
+  --lock <file>            Existing lockfile to honour when compiling a PolicySpec
+  --balance                Spread AWS SCP/RCP statements evenly across slots when compiling
+  --format <text|markdown|json>
+                           Output format (default: text)
+
+Exit status: 0 when every vector passes; 1 when any vector fails, a suite is malformed,
+no vectors were found, or the PolicySpec fails to compile; 2 on usage errors.
+
+Environment:
+  POLY_DSL_EVAL      Path to @poly/dsl `eval.ts` (for .ts inputs)
+  POLY_BUN           Bun executable (default: bun)
+";
+
+pub const REPORT_USAGE: &str = "\
+Usage: poly report <spec.ts|spec.json> [options]
+
+Compile a PolicySpec in memory and render auditor-facing compliance evidence: every
+metadata.frameworks control mapped to its policies, per-cloud coverage, emitted artifact
+IDs, waivers, and (with --suite) conformance vector proof counts.
+
+Options:
+  --format <markdown|csv|oscal|sarif|json>
+                               Report format (default: markdown). `oscal` is an OSCAL 1.1.2
+                               assessment-results document; `sarif` is a SARIF 2.1.0 log of
+                               compile diagnostics (plus --check / --drift findings)
+  --out <file>                 Write the report to <file> instead of stdout
+  --suite <file|dir|tests.ts>  Simulate these conformance suites against the compiled bundle
+                               and attach their proof counts to the evidence
+  --check                      sarif only: include `poly check` waiver / byte-budget findings
+  --drift <snapshot.json>      sarif only: include drift findings against a live-snapshot.v1
+  --now <rfc3339>              Compiler clock (default: current UTC time)
+  --schemas <file>             Cached SchemaPack (default: schemas/snapshots/schema-pack.v1.json)
+  --lock <file>                Existing lockfile to honour when compiling
+  --balance                    Spread AWS SCP/RCP statements evenly across slots
+  --warn-expiring-days <n>     --check: warn on waivers expiring within <n> days (default: 30)
+  --warn-budget-pct <0-100>    --check: warn on AWS SCPs/RCPs at or above this byte
+                               utilization (default: 85)
+
+Exit status: 0 when the report was generated. When the spec fails to compile, markdown /
+csv / oscal / json still render the (failed) evidence but exit 1; `--format sarif` exits 0
+because the compile errors are reported as SARIF `error` results (gate on them in code
+scanning). Failed conformance vectors are recorded in the proof counts and do not change
+the exit status; use `poly test` to gate on them. 2 on usage errors.
+";
+
+pub const EXPLAIN_USAGE: &str = "\
+Usage: poly explain <bundle.json> <vector.json|suite.json|tests.ts> [options]
+
+Print a step-by-step trace of how a compiled PolicyBundle decides one conformance vector:
+every SCP/RCP, Azure assignment / exemption, and GCP org policy / custom constraint on the
+vector's target path, in evaluation order, and whether the decision matches `expected`.
+
+Options:
+  --vector <id>            Vector to explain (required when the suite has more than one)
+  --format <text|markdown|json>
+                           Output format (default: text)
+
+Exit status: 0 when an explanation was printed (PASS or FAIL is shown in the output);
+1 on missing or malformed files or an unknown --vector id; 2 on usage errors.
 ";
 
 /// Malformed command-line invocation.
@@ -342,6 +420,51 @@ pub enum DriftThreshold {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestArgs {
+    pub policy: PathBuf,
+    pub tests: PathBuf,
+    pub now: Option<String>,
+    pub schemas: Option<PathBuf>,
+    pub lock: Option<PathBuf>,
+    pub balance: bool,
+    pub format: OutputFormat,
+}
+
+/// `poly report --format` value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    Markdown,
+    Csv,
+    Oscal,
+    Sarif,
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportArgs {
+    pub input: PathBuf,
+    pub format: ReportFormat,
+    pub out: Option<PathBuf>,
+    pub suite: Option<PathBuf>,
+    pub check: bool,
+    pub drift: Option<PathBuf>,
+    pub now: Option<String>,
+    pub schemas: Option<PathBuf>,
+    pub lock: Option<PathBuf>,
+    pub balance: bool,
+    pub warn_expiring_days: u32,
+    pub warn_budget_pct: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplainArgs {
+    pub bundle: PathBuf,
+    pub vectors: PathBuf,
+    pub vector: Option<String>,
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help(&'static str),
     Version,
@@ -353,6 +476,9 @@ pub enum Command {
     Check(CheckArgs),
     Import(ImportArgs),
     Drift(DriftArgs),
+    Test(TestArgs),
+    Report(ReportArgs),
+    Explain(ExplainArgs),
 }
 
 /// Parse `argv` (excluding the program name).
@@ -371,6 +497,9 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         "check" => parse_check(rest),
         "import" => parse_import(rest),
         "drift" => parse_drift(rest),
+        "test" => parse_test(rest),
+        "report" => parse_report(rest),
+        "explain" => parse_explain(rest),
         other => Err(usage(format!("unknown command `{other}`"), USAGE)),
     }
 }
@@ -668,6 +797,20 @@ fn parse_number<T: std::str::FromStr>(
     }
 }
 
+/// `--warn-budget-pct`: an integer percentage in `0..=100` (default 85).
+fn parse_budget_pct(raw: Option<&str>, help_text: &'static str) -> Result<u8, UsageError> {
+    let raw_budget_pct = parse_number(raw, "--warn-budget-pct", 85u64, help_text)?;
+    u8::try_from(raw_budget_pct)
+        .ok()
+        .filter(|pct| *pct <= 100)
+        .ok_or_else(|| {
+            usage(
+                format!("--warn-budget-pct `{raw_budget_pct}` must be between 0 and 100"),
+                help_text,
+            )
+        })
+}
+
 fn parse_check(args: &[String]) -> Result<Command, UsageError> {
     let parsed = split_args(
         args,
@@ -692,21 +835,7 @@ fn parse_check(args: &[String]) -> Result<Command, UsageError> {
         30u32,
         CHECK_USAGE,
     )?;
-    let raw_budget_pct = parse_number(
-        parsed.value("--warn-budget-pct"),
-        "--warn-budget-pct",
-        85u64,
-        CHECK_USAGE,
-    )?;
-    let warn_budget_pct = u8::try_from(raw_budget_pct)
-        .ok()
-        .filter(|pct| *pct <= 100)
-        .ok_or_else(|| {
-            usage(
-                format!("--warn-budget-pct `{raw_budget_pct}` must be between 0 and 100"),
-                CHECK_USAGE,
-            )
-        })?;
+    let warn_budget_pct = parse_budget_pct(parsed.value("--warn-budget-pct"), CHECK_USAGE)?;
     let format = parse_format(parsed.value("--format"), &ALL_FORMATS, CHECK_USAGE)?;
     Ok(Command::Check(CheckArgs {
         input: positionals.remove(0),
@@ -1016,6 +1145,135 @@ fn parse_drift(args: &[String]) -> Result<Command, UsageError> {
         fail_on_drift,
         fail_on,
         no_unmanaged,
+    }))
+}
+
+fn parse_test(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &["--now", "--schemas", "--lock", "--format"],
+        &["--balance"],
+        TEST_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(TEST_USAGE));
+    }
+    let mut positionals = expect_positionals(&parsed, &["policy", "tests"], TEST_USAGE)?;
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, TEST_USAGE)?;
+    let tests = positionals.remove(1);
+    let policy = positionals.remove(0);
+    Ok(Command::Test(TestArgs {
+        policy,
+        tests,
+        now: parsed.value("--now").map(str::to_owned),
+        schemas: parsed.value("--schemas").map(PathBuf::from),
+        lock: parsed.value("--lock").map(PathBuf::from),
+        balance: parsed.switch("--balance"),
+        format,
+    }))
+}
+
+fn parse_report_format(raw: Option<&str>) -> Result<ReportFormat, UsageError> {
+    match raw.unwrap_or("markdown") {
+        "markdown" | "md" => Ok(ReportFormat::Markdown),
+        "csv" => Ok(ReportFormat::Csv),
+        "oscal" => Ok(ReportFormat::Oscal),
+        "sarif" => Ok(ReportFormat::Sarif),
+        "json" => Ok(ReportFormat::Json),
+        other => Err(usage(
+            format!("unknown --format `{other}` (expected markdown, csv, oscal, sarif, or json)"),
+            REPORT_USAGE,
+        )),
+    }
+}
+
+fn parse_report(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(
+        args,
+        &[
+            "--format",
+            "--out",
+            "--suite",
+            "--drift",
+            "--now",
+            "--schemas",
+            "--lock",
+            "--warn-expiring-days",
+            "--warn-budget-pct",
+        ],
+        &["--check", "--balance"],
+        REPORT_USAGE,
+    )?;
+    if parsed.help {
+        return Ok(Command::Help(REPORT_USAGE));
+    }
+    let mut positionals = expect_positionals(&parsed, &["spec"], REPORT_USAGE)?;
+    let format = parse_report_format(parsed.value("--format"))?;
+    let check = parsed.switch("--check");
+    let drift = parsed.value("--drift").map(PathBuf::from);
+    if format != ReportFormat::Sarif {
+        // Check and drift findings only have a home in the SARIF log; refuse instead of
+        // silently dropping them from an evidence report.
+        if let Some(flag) = [("--check", check), ("--drift", drift.is_some())]
+            .iter()
+            .find_map(|(flag, used)| used.then_some(*flag))
+        {
+            return Err(usage(
+                format!("option `{flag}` requires --format sarif"),
+                REPORT_USAGE,
+            ));
+        }
+    }
+    for flag in ["--out", "--suite", "--drift"] {
+        if parsed.all_values(flag).iter().any(|v| v.trim().is_empty()) {
+            return Err(usage(
+                format!("option `{flag}` must not be empty"),
+                REPORT_USAGE,
+            ));
+        }
+    }
+    let warn_expiring_days = parse_number(
+        parsed.value("--warn-expiring-days"),
+        "--warn-expiring-days",
+        30u32,
+        REPORT_USAGE,
+    )?;
+    let warn_budget_pct = parse_budget_pct(parsed.value("--warn-budget-pct"), REPORT_USAGE)?;
+    Ok(Command::Report(ReportArgs {
+        input: positionals.remove(0),
+        format,
+        out: parsed.value("--out").map(PathBuf::from),
+        suite: parsed.value("--suite").map(PathBuf::from),
+        check,
+        drift,
+        now: parsed.value("--now").map(str::to_owned),
+        schemas: parsed.value("--schemas").map(PathBuf::from),
+        lock: parsed.value("--lock").map(PathBuf::from),
+        balance: parsed.switch("--balance"),
+        warn_expiring_days,
+        warn_budget_pct,
+    }))
+}
+
+fn parse_explain(args: &[String]) -> Result<Command, UsageError> {
+    let parsed = split_args(args, &["--vector", "--format"], &[], EXPLAIN_USAGE)?;
+    if parsed.help {
+        return Ok(Command::Help(EXPLAIN_USAGE));
+    }
+    let mut positionals =
+        expect_positionals(&parsed, &["bundle.json", "vector-or-suite"], EXPLAIN_USAGE)?;
+    let format = parse_format(parsed.value("--format"), &ALL_FORMATS, EXPLAIN_USAGE)?;
+    let vector = parsed.value("--vector").map(str::to_owned);
+    if vector.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        return Err(usage("option `--vector` must not be empty", EXPLAIN_USAGE));
+    }
+    let vectors = positionals.remove(1);
+    let bundle = positionals.remove(0);
+    Ok(Command::Explain(ExplainArgs {
+        bundle,
+        vectors,
+        vector,
+        format,
     }))
 }
 
@@ -1679,5 +1937,234 @@ mod tests {
         assert!(DRIFT_USAGE.contains("--fail-on <critical|warning|info>"));
         assert!(USAGE.contains("Usage: poly <command>"));
         assert_eq!(BIN, "poly");
+    }
+
+    #[test]
+    fn parses_test_defaults_and_all_options() {
+        let cmd = parse(&argv(&["test", "policy.ts", "policy.test.ts"]));
+        let Ok(Command::Test(t)) = cmd else {
+            panic!("expected test command, got {cmd:?}");
+        };
+        assert_eq!(t.policy, PathBuf::from("policy.ts"));
+        assert_eq!(t.tests, PathBuf::from("policy.test.ts"));
+        assert_eq!((t.now, t.schemas, t.lock), (None, None, None));
+        assert!(!t.balance);
+        assert_eq!(t.format, OutputFormat::Text);
+
+        let cmd = parse(&argv(&[
+            "test",
+            "bundle.json",
+            "conformance",
+            "--now=2026-12-02T00:00:00Z",
+            "--schemas",
+            "pack.json",
+            "--lock",
+            "l.json",
+            "--balance",
+            "--format",
+            "markdown",
+        ]));
+        let Ok(Command::Test(t)) = cmd else {
+            panic!("expected test command, got {cmd:?}");
+        };
+        assert_eq!(t.policy, PathBuf::from("bundle.json"));
+        assert_eq!(t.tests, PathBuf::from("conformance"));
+        assert_eq!(t.now.as_deref(), Some("2026-12-02T00:00:00Z"));
+        assert_eq!(t.schemas, Some(PathBuf::from("pack.json")));
+        assert_eq!(t.lock, Some(PathBuf::from("l.json")));
+        assert!(t.balance);
+        assert_eq!(t.format, OutputFormat::Markdown);
+        let Ok(Command::Test(t)) = parse(&argv(&["test", "p", "t", "--format", "json"])) else {
+            panic!("--format json must parse");
+        };
+        assert_eq!(t.format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn rejects_bad_test_invocations() {
+        let bad: &[&[&str]] = &[
+            &["test"],
+            &["test", "policy.ts"],
+            &["test", "a", "b", "c"],
+            &["test", "a", "b", "--format", "csv"],
+            &["test", "a", "b", "--format"],
+            &["test", "a", "b", "--balance=yes"],
+            &["test", "a", "b", "--strict"],
+            &["test", "a", "b", "--vector", "x"],
+        ];
+        for args in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, TEST_USAGE, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_report_defaults_and_all_options() {
+        let cmd = parse(&argv(&["report", "spec.json"]));
+        let Ok(Command::Report(r)) = cmd else {
+            panic!("expected report command, got {cmd:?}");
+        };
+        assert_eq!(r.input, PathBuf::from("spec.json"));
+        assert_eq!(r.format, ReportFormat::Markdown);
+        assert_eq!((r.out, r.suite, r.drift), (None, None, None));
+        assert_eq!((r.now, r.schemas, r.lock), (None, None, None));
+        assert!(!r.check && !r.balance);
+        assert_eq!((r.warn_expiring_days, r.warn_budget_pct), (30, 85));
+
+        let cmd = parse(&argv(&[
+            "report",
+            "policy.ts",
+            "--format",
+            "sarif",
+            "--out=report.sarif",
+            "--suite",
+            "conformance",
+            "--check",
+            "--drift",
+            "snapshot.json",
+            "--now",
+            "2026-12-02T00:00:00Z",
+            "--schemas",
+            "pack.json",
+            "--lock",
+            "l.json",
+            "--balance",
+            "--warn-expiring-days",
+            "7",
+            "--warn-budget-pct=90",
+        ]));
+        let Ok(Command::Report(r)) = cmd else {
+            panic!("expected report command, got {cmd:?}");
+        };
+        assert_eq!(r.format, ReportFormat::Sarif);
+        assert_eq!(r.out, Some(PathBuf::from("report.sarif")));
+        assert_eq!(r.suite, Some(PathBuf::from("conformance")));
+        assert_eq!(r.drift, Some(PathBuf::from("snapshot.json")));
+        assert_eq!(r.now.as_deref(), Some("2026-12-02T00:00:00Z"));
+        assert_eq!(r.schemas, Some(PathBuf::from("pack.json")));
+        assert_eq!(r.lock, Some(PathBuf::from("l.json")));
+        assert!(r.check && r.balance);
+        assert_eq!((r.warn_expiring_days, r.warn_budget_pct), (7, 90));
+
+        for (raw, expected) in [
+            ("markdown", ReportFormat::Markdown),
+            ("md", ReportFormat::Markdown),
+            ("csv", ReportFormat::Csv),
+            ("oscal", ReportFormat::Oscal),
+            ("sarif", ReportFormat::Sarif),
+            ("json", ReportFormat::Json),
+        ] {
+            let Ok(Command::Report(r)) = parse(&argv(&["report", "s.json", "--format", raw]))
+            else {
+                panic!("--format {raw} must parse");
+            };
+            assert_eq!(r.format, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_report_invocations() {
+        let bad: &[&[&str]] = &[
+            &["report"],
+            &["report", "a.json", "b.json"],
+            &["report", "s.json", "--format", "text"],
+            &["report", "s.json", "--format", "yaml"],
+            &["report", "s.json", "--check"],
+            &["report", "s.json", "--format", "csv", "--check"],
+            &[
+                "report",
+                "s.json",
+                "--format",
+                "oscal",
+                "--drift",
+                "snap.json",
+            ],
+            &["report", "s.json", "--format", "sarif", "--check=yes"],
+            &["report", "s.json", "--suite"],
+            &["report", "s.json", "--out", ""],
+            &["report", "s.json", "--warn-budget-pct", "101"],
+            &["report", "s.json", "--warn-expiring-days", "-1"],
+            &["report", "s.json", "--strict"],
+        ];
+        for args in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, REPORT_USAGE, "{args:?}");
+        }
+        let Err(err) = parse(&argv(&["report", "s.json", "--check"])) else {
+            panic!("--check without sarif must be rejected");
+        };
+        assert_eq!(err.message, "option `--check` requires --format sarif");
+    }
+
+    #[test]
+    fn parses_explain_defaults_and_all_options() {
+        let cmd = parse(&argv(&["explain", "bundle.json", "vector.json"]));
+        let Ok(Command::Explain(e)) = cmd else {
+            panic!("expected explain command, got {cmd:?}");
+        };
+        assert_eq!(e.bundle, PathBuf::from("bundle.json"));
+        assert_eq!(e.vectors, PathBuf::from("vector.json"));
+        assert_eq!(e.vector, None);
+        assert_eq!(e.format, OutputFormat::Text);
+
+        let cmd = parse(&argv(&[
+            "explain",
+            "bundle.json",
+            "suite.json",
+            "--vector=aws-deny-public-read-acl",
+            "--format",
+            "json",
+        ]));
+        let Ok(Command::Explain(e)) = cmd else {
+            panic!("expected explain command, got {cmd:?}");
+        };
+        assert_eq!(e.vector.as_deref(), Some("aws-deny-public-read-acl"));
+        assert_eq!(e.format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn rejects_bad_explain_invocations() {
+        let bad: &[&[&str]] = &[
+            &["explain"],
+            &["explain", "bundle.json"],
+            &["explain", "a", "b", "c"],
+            &["explain", "a", "b", "--vector"],
+            &["explain", "a", "b", "--vector", " "],
+            &["explain", "a", "b", "--format", "csv"],
+            &["explain", "a", "b", "--strict"],
+        ];
+        for args in bad {
+            let Err(err) = parse(&argv(args)) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(err.usage, EXPLAIN_USAGE, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_report_and_explain_help() {
+        assert_eq!(
+            parse(&argv(&["test", "--help"])),
+            Ok(Command::Help(TEST_USAGE))
+        );
+        assert_eq!(
+            parse(&argv(&["report", "-h"])),
+            Ok(Command::Help(REPORT_USAGE))
+        );
+        assert_eq!(
+            parse(&argv(&["explain", "b.json", "--help"])),
+            Ok(Command::Help(EXPLAIN_USAGE))
+        );
+        assert!(USAGE.contains("test <policy.ts|spec.json|bundle.json>"));
+        assert!(USAGE.contains("report <spec.ts|spec.json>"));
+        assert!(USAGE.contains("explain <bundle.json>"));
+        assert!(TEST_USAGE.contains("--format <text|markdown|json>"));
+        assert!(REPORT_USAGE.contains("--format <markdown|csv|oscal|sarif|json>"));
+        assert!(REPORT_USAGE.contains("`--format sarif` exits 0"));
+        assert!(EXPLAIN_USAGE.contains("--vector <id>"));
     }
 }

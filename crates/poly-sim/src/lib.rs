@@ -16,6 +16,7 @@
 pub mod aws;
 pub mod azure;
 pub mod cel;
+pub mod explain;
 pub mod gcp;
 mod glob;
 pub mod time;
@@ -27,6 +28,10 @@ use poly_ir::{
     PolicyBundle, SimInput,
 };
 
+pub use explain::{
+    EvaluationExplanation, ExplanationStep, explain_vector, format_explanation_markdown,
+    format_explanation_text,
+};
 pub use poly_ir::POLICY_BUNDLE_VERSION;
 
 /// Outcome of simulating one `ConformanceVector` against a `PolicyBundle`.
