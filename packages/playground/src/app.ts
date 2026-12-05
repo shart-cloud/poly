@@ -5,20 +5,34 @@
  */
 
 import { evaluateDslInBrowser, type DslLocation } from "./dsl-runner.ts";
-import { loadWasmInBrowser, PolyEngine, type BridgeResult } from "./engine.ts";
+import {
+  DEFAULT_WARN_BUDGET_PCT,
+  DEFAULT_WARN_EXPIRING_DAYS,
+  loadWasmInBrowser,
+  PolyEngine,
+  type BridgeResult,
+} from "./engine.ts";
 import { CONFORMANCE_SUITES, DEFAULT_PRESET_ID, findPreset, PRESETS, type Preset } from "./presets.ts";
 import {
+  checkStatus,
   escapeHtml,
+  IMPORT_SAMPLES,
+  IMPORT_SOURCES,
   renderAws,
   renderAzureGcp,
+  renderCheck,
+  renderDiff,
+  renderImport,
   renderOverview,
   renderSimulation,
   renderTerraform,
+  summarizeImport,
   terraformText,
+  type ImportSource,
   type TerraformCloud,
 } from "./render.ts";
 import { runSimulation, type SimulationView } from "./simulator.ts";
-import type { CompileOutput, ConformanceSuite, PolicyBundle, TerraformOutput } from "./types.ts";
+import type { CompileOutput, ConformanceSuite, ImportBridgeOutput, PolicyBundle, TerraformOutput } from "./types.ts";
 
 const SUITE_FILES = CONFORMANCE_SUITES;
 
@@ -68,11 +82,32 @@ const els = {
   badgeAws: $("badge-aws"),
   badgeAzureGcp: $("badge-azure-gcp"),
   badgeSimulator: $("badge-simulator"),
+  check: $("panel-check"),
+  diff: $("panel-diff"),
+  importPanel: $("panel-import"),
+  badgeCheck: $("badge-check"),
+  badgeDiff: $("badge-diff"),
+  badgeImport: $("badge-import"),
+  setBaseline: $("set-baseline") as HTMLButtonElement,
+  resetBaseline: $("reset-baseline") as HTMLButtonElement,
+  importSource: select("import-source"),
+  importName: input("import-name"),
+  importDoc: $("import-doc") as HTMLTextAreaElement,
+  importSamples: $("import-samples"),
+  importRun: $("import-run") as HTMLButtonElement,
 };
+
+/** Bundle the Diff tab compares live edits against. */
+interface Baseline {
+  readonly bundle: PolicyBundle;
+  readonly label: string;
+}
 
 interface State {
   engine: PolyEngine | null;
   suites: Map<string, ConformanceSuite>;
+  /** Raw suite JSON as fetched, passed verbatim to `diff_json` for behavioral flips. */
+  suiteJson: Map<string, string>;
   preset: Preset;
   /** Per-preset edits survive switching presets back and forth. */
   drafts: Map<string, string>;
@@ -80,17 +115,30 @@ interface State {
   terraform: TerraformOutput | null;
   errorLine: number | null;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Bundle from the most recent successful compile (`null` when it failed closed). */
+  lastBundle: PolicyBundle | null;
+  baseline: Baseline | null;
+  /** Why there is no baseline (shown on the Diff tab). */
+  baselineNote: string;
+  importOutput: ImportBridgeOutput | null;
+  importLoaded: boolean;
 }
 
 const state: State = {
   engine: null,
   suites: new Map(),
+  suiteJson: new Map(),
   preset: findPreset(DEFAULT_PRESET_ID) ?? (PRESETS[0] as Preset),
   drafts: new Map(),
   terraformCloud: "aws",
   terraform: null,
   errorLine: null,
   timer: null,
+  lastBundle: null,
+  baseline: null,
+  baselineNote: "Load a preset to snapshot a baseline bundle.",
+  importOutput: null,
+  importLoaded: false,
 };
 
 // ---------------------------------------------------------------------------------- editor
@@ -300,6 +348,202 @@ function simulate(specJson: string, compiled: BridgeResult<CompileOutput>, nowUt
   renderSimulatorPanel(view);
 }
 
+// ------------------------------------------------------------------------------- workbench
+
+function renderCheckPanel(specJson: string, bundle: PolicyBundle | null, nowUtc: string): void {
+  const engine = state.engine;
+  if (!engine) {
+    return;
+  }
+  const result = engine.check(specJson, bundle, nowUtc, DEFAULT_WARN_EXPIRING_DAYS, DEFAULT_WARN_BUDGET_PCT);
+  els.check.innerHTML = renderCheck({
+    output: result.ok ? result.value : null,
+    balance: els.balance.checked,
+    bundleAvailable: bundle !== null,
+    bridgeError: result.ok ? undefined : `${result.error.argument}: ${result.error.message}`,
+  });
+  if (result.ok) {
+    const status = checkStatus(result.value);
+    setBadge(els.badgeCheck, status, status === "PASS" ? "ok" : status === "WARN" ? "warn" : "bad");
+  } else {
+    setBadge(els.badgeCheck, "—", "bad");
+  }
+}
+
+function renderDiffPanel(current: PolicyBundle | null): void {
+  const engine = state.engine;
+  if (!engine) {
+    return;
+  }
+  const suiteName = els.suite.value;
+  const suiteJson = state.suiteJson.get(suiteName) ?? "";
+  const base = {
+    baselineLabel: state.baseline?.label ?? null,
+    suiteLabel: suiteJson ? suiteName : null,
+  };
+  if (!state.baseline) {
+    els.diff.innerHTML = renderDiff({ ...base, output: null, note: state.baselineNote });
+    setBadge(els.badgeDiff, "", "");
+    return;
+  }
+  if (!current) {
+    els.diff.innerHTML = renderDiff({
+      ...base,
+      output: null,
+      note: "The current edit fails closed — there is no PolicyBundle to diff. Fix the error diagnostics on the Overview tab.",
+    });
+    setBadge(els.badgeDiff, "—", "bad");
+    return;
+  }
+  const result = engine.diff(state.baseline.bundle, current, suiteJson);
+  if (!result.ok) {
+    els.diff.innerHTML = renderDiff({ ...base, output: null, bridgeError: `${result.error.argument}: ${result.error.message}` });
+    setBadge(els.badgeDiff, "—", "bad");
+    return;
+  }
+  els.diff.innerHTML = renderDiff({ ...base, output: result.value });
+  const { diff } = result.value;
+  const regressions = diff.behaviorFlips.filter((f) => f.regression).length;
+  const changed = diff.summary.added + diff.summary.removed + diff.summary.modified + diff.summary.coverageChanged;
+  if (regressions > 0) {
+    setBadge(els.badgeDiff, `${regressions} regress`, "bad");
+  } else if (diff.hasChanges || diff.behaviorFlips.length > 0) {
+    setBadge(els.badgeDiff, `Δ ${changed}`, "warn");
+  } else {
+    setBadge(els.badgeDiff, "", "");
+  }
+}
+
+/** Compile the pristine preset source with the current toolbar options and keep its bundle. */
+function snapshotPresetBaseline(): void {
+  const engine = state.engine;
+  if (!engine) {
+    return;
+  }
+  const preset = state.preset;
+  const nowUtc = currentClock();
+  state.baseline = null;
+  const evaluated = evaluateDslInBrowser(preset.source, { fileName: preset.fileName });
+  if (!evaluated.ok) {
+    state.baselineNote = `Preset ${preset.id} does not evaluate, so there is no baseline. Click Set Baseline once your edit compiles.`;
+    return;
+  }
+  const compiled = engine.compile({
+    specJson: evaluated.specJson,
+    nowUtc,
+    repack: els.repack.checked,
+    balance: els.balance.checked,
+  });
+  const bundle = compiled.ok ? (compiled.value.bundle ?? null) : null;
+  if (!bundle) {
+    state.baselineNote = `Preset ${preset.id} fails closed at ${nowUtc}, so there is no baseline bundle. Fix the errors, then click Set Baseline.`;
+    return;
+  }
+  const flags = [els.repack.checked ? "--repack" : "", els.balance.checked ? "--balance" : ""].filter(Boolean).join(" ");
+  state.baseline = { bundle, label: `preset ${preset.id} @ ${nowUtc}${flags ? ` ${flags}` : ""}` };
+}
+
+function setManualBaseline(): void {
+  if (!state.lastBundle) {
+    state.baseline = null;
+    state.baselineNote = "The current edit fails closed — there is no PolicyBundle to snapshot. Fix the errors, then click Set Baseline.";
+  } else {
+    const time = new Date().toISOString().slice(11, 19);
+    state.baseline = { bundle: state.lastBundle, label: `snapshot of your edit at ${time} UTC (clock ${currentClock()})` };
+  }
+  renderDiffPanel(state.lastBundle);
+}
+
+function populateImportSamples(): void {
+  els.importSamples.innerHTML = IMPORT_SAMPLES.map(
+    (sample) =>
+      `<button type="button" class="btn btn--seg" data-import-sample="${escapeHtml(sample.id)}" title="${escapeHtml(
+        `${IMPORT_SOURCES[sample.source].label} · ${sample.name}`,
+      )}">${escapeHtml(sample.label)}</button>`,
+  ).join("");
+}
+
+function renderImportPanel(bridgeError?: string): void {
+  els.importPanel.innerHTML = renderImport({
+    output: state.importOutput,
+    bridgeError,
+    loaded: state.importLoaded,
+  });
+  if (bridgeError) {
+    setBadge(els.badgeImport, "—", "bad");
+  } else if (state.importOutput) {
+    const view = summarizeImport(state.importOutput);
+    if (view.errors > 0) {
+      setBadge(els.badgeImport, `${view.errors} err`, "bad");
+    } else if (view.warnings > 0) {
+      setBadge(els.badgeImport, `${view.warnings} warn`, "warn");
+    } else {
+      setBadge(els.badgeImport, "ok", "ok");
+    }
+  } else {
+    setBadge(els.badgeImport, "", "");
+  }
+}
+
+function currentImportSource(): ImportSource {
+  const value = els.importSource.value;
+  return value in IMPORT_SOURCES ? (value as ImportSource) : "aws-scp";
+}
+
+function importDocumentName(): string {
+  return els.importName.value.trim() || "legacy-policy.json";
+}
+
+function runImport(): void {
+  const engine = state.engine;
+  if (!engine) {
+    return;
+  }
+  state.importLoaded = false;
+  const documentJson = els.importDoc.value;
+  if (!documentJson.trim()) {
+    state.importOutput = null;
+    renderImportPanel();
+    return;
+  }
+  const target = IMPORT_SOURCES[currentImportSource()];
+  const result = engine.importCloud(target.cloud, importDocumentName(), documentJson, target.isRcp);
+  state.importOutput = result.ok ? result.value : null;
+  renderImportPanel(result.ok ? undefined : `${result.error.argument}: ${result.error.message}`);
+}
+
+function loadImportSample(id: string): void {
+  const sample = IMPORT_SAMPLES.find((s) => s.id === id);
+  if (!sample) {
+    return;
+  }
+  els.importSource.value = sample.source;
+  els.importName.value = sample.name;
+  els.importDoc.value = sample.documentJson;
+  runImport();
+}
+
+/** Replace the editor with the generated `@poly/dsl`, compile it, and re-baseline the Diff tab on it. */
+function loadImportIntoEditor(): void {
+  const output = state.importOutput;
+  const source = output?.report.generatedTs ?? "";
+  if (!output || !source.trim()) {
+    return;
+  }
+  els.source.value = source;
+  els.source.scrollTop = 0;
+  els.summary.textContent = `Imported from ${importDocumentName()} via poly import ${output.cloud} — Reset restores the preset.`;
+  renderGutter();
+  updateCursor();
+  state.importLoaded = true;
+  renderImportPanel();
+  compileNow();
+  if (state.lastBundle) {
+    state.baseline = { bundle: state.lastBundle, label: `imported ${output.cloud} policy (${importDocumentName()})` };
+    renderDiffPanel(state.lastBundle);
+  }
+}
+
 function compileNow(): void {
   if (state.timer !== null) {
     clearTimeout(state.timer);
@@ -341,9 +585,12 @@ function compileNow(): void {
   }
 
   const output = compiled.value;
+  state.lastBundle = output.bundle ?? null;
   els.overview.innerHTML = renderOverview({ output, specJson: evaluated.specJson, nowUtc, elapsedMs: compileMs });
   renderBundleTabs(output);
   simulate(evaluated.specJson, compiled, nowUtc);
+  renderCheckPanel(evaluated.specJson, state.lastBundle, nowUtc);
+  renderDiffPanel(state.lastBundle);
 
   const total = performance.now() - started;
   els.status.textContent = output.bundle
@@ -370,6 +617,7 @@ function loadPreset(preset: Preset, { keepDraft }: { keepDraft: boolean }): void
   }
   renderGutter();
   updateCursor();
+  snapshotPresetBaseline();
   compileNow();
 }
 
@@ -387,7 +635,9 @@ function populateSelects(): void {
 
 function activateTab(name: string): void {
   for (const tab of document.querySelectorAll<HTMLElement>("[data-tab]")) {
-    tab.classList.toggle("is-active", tab.dataset.tab === name);
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", String(active));
   }
   for (const panel of document.querySelectorAll<HTMLElement>("[data-panel]")) {
     panel.classList.toggle("is-active", panel.dataset.panel === name);
@@ -437,6 +687,26 @@ function wireEvents(): void {
   els.balance.addEventListener("change", compileNow);
   els.override.addEventListener("change", compileNow);
   els.suite.addEventListener("change", compileNow);
+  els.setBaseline.addEventListener("click", setManualBaseline);
+  els.resetBaseline.addEventListener("click", () => {
+    snapshotPresetBaseline();
+    renderDiffPanel(state.lastBundle);
+  });
+  els.importRun.addEventListener("click", runImport);
+  els.importDoc.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      // Keep the global Ctrl/Cmd+Enter (compile) handler from also firing.
+      event.preventDefault();
+      event.stopPropagation();
+      runImport();
+    }
+  });
+  els.importSamples.addEventListener("click", (event) => {
+    const btn = (event.target as HTMLElement).closest<HTMLElement>("[data-import-sample]");
+    if (btn?.dataset.importSample) {
+      loadImportSample(btn.dataset.importSample);
+    }
+  });
 
   document.querySelector(".tabs")?.addEventListener("click", (event) => {
     const tab = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
@@ -467,6 +737,15 @@ function wireEvents(): void {
           },
         );
       }
+      return;
+    }
+    if (target.closest("[data-enable-balance]")) {
+      els.balance.checked = true;
+      compileNow();
+      return;
+    }
+    if (target.closest("[data-import-load]")) {
+      loadImportIntoEditor();
       return;
     }
     const goto = target.closest<HTMLElement>("[data-goto-line]");
@@ -508,6 +787,7 @@ function applyUrlParams(params: URLSearchParams): void {
 
 async function boot(): Promise<void> {
   populateSelects();
+  populateImportSamples();
   wireEvents();
   els.shortcut.textContent = /Mac|iP(hone|ad)/.test(navigator.platform) ? "⌘ ↵" : "Ctrl ↵";
   const initial = findPreset(location.hash.slice(1)) ?? state.preset;
@@ -531,6 +811,7 @@ async function boot(): Promise<void> {
       const raw = suites[i];
       if (raw !== undefined) {
         state.suites.set(file, JSON.parse(raw) as ConformanceSuite);
+        state.suiteJson.set(file, raw);
       }
     });
     state.engine = new PolyEngine(wasm, schemaPack);

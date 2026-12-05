@@ -4,11 +4,11 @@ import path from "node:path";
 
 import type { PolicySpec } from "../../dsl/src/index.ts";
 import { DSL_MODULE_ID, evaluateDslInBrowser, PACKS_MODULE_ID, type DslResult, type DslSuccess } from "./dsl-runner.ts";
-import { PolyEngine, type PolyWasmModule } from "./engine.ts";
+import { PolyEngine, WASM_EXPORT_MISSING, type PolyWasmModule } from "./engine.ts";
 import { CONFORMANCE_SUITES, findPreset, PRESETS, type Preset } from "./presets.ts";
-import { AWS_POLICY_BYTE_LIMIT } from "./render.ts";
+import { AWS_POLICY_BYTE_LIMIT, IMPORT_SAMPLES, IMPORT_SOURCES, summarizeImport } from "./render.ts";
 import { runSimulation } from "./simulator.ts";
-import type { ConformanceSuite } from "./types.ts";
+import type { ConformanceSuite, PolicyBundle } from "./types.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const REFERENCE_CLOCK = "2026-12-02T00:00:00Z";
@@ -757,5 +757,263 @@ describe.skipIf(!HAS_WASM)("presets through poly_wasm (requires `make wasm-build
     const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
     const request = { specJson, nowUtc: REFERENCE_CLOCK, repack: false };
     expect(engine.compile({ ...request, balance: true })).toEqual(real.compile(request));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// v0.11 workbench: check / diff / import / explain / report through the real WASM bridge.
+// ---------------------------------------------------------------------------------------------
+
+function compilePreset(engine: PolyEngine, id: string, balance = false): { specJson: string; bundle: PolicyBundle } {
+  const p = preset(id);
+  const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+  const compiled = engine.compile({ specJson, nowUtc: REFERENCE_CLOCK, repack: false, balance });
+  if (!compiled.ok) {
+    throw new Error(compiled.error.message);
+  }
+  const bundle = compiled.value.bundle;
+  if (!bundle) {
+    throw new Error(`${id} failed closed`);
+  }
+  return { specJson, bundle };
+}
+
+const BUDGET_CODES = ["W_SCP_BUDGET_HIGH", "E_AWS_SCP_BUDGET_EXCEEDED"];
+
+describe.skipIf(!HAS_WASM)("workbench through poly_wasm (requires `make wasm-build`)", () => {
+  it("check: 12-finos-ccc-baseline reports W_SCP_BUDGET_HIGH first-fit, and no budget warnings with balance: true", async () => {
+    const engine = await loadEngine();
+
+    const unbalanced = compilePreset(engine, "12-finos-ccc-baseline", false);
+    const before = engine.check(unbalanced.specJson, unbalanced.bundle, REFERENCE_CLOCK, 30, 85);
+    if (!before.ok) {
+      throw new Error(before.error.message);
+    }
+    expect(before.value.report.diagnostics.map((d) => d.code)).toContain("W_SCP_BUDGET_HIGH");
+    expect(before.value.report.hasWarnings).toBe(true);
+    expect(before.value.report.awsBudgets.some((b) => b.status === "high")).toBe(true);
+    expect(before.value.report.awsBudgets.length).toBe((unbalanced.bundle.aws.scps?.length ?? 0) + (unbalanced.bundle.aws.rcps?.length ?? 0));
+    expect(before.value.text.length).toBeGreaterThan(0);
+
+    const balanced = compilePreset(engine, "12-finos-ccc-baseline", true);
+    const after = engine.check(balanced.specJson, balanced.bundle, REFERENCE_CLOCK, 30, 85);
+    if (!after.ok) {
+      throw new Error(after.error.message);
+    }
+    expect(after.value.report.diagnostics.filter((d) => BUDGET_CODES.includes(d.code))).toEqual([]);
+    expect(after.value.report.awsBudgets.every((b) => b.status === "healthy")).toBe(true);
+    expect(after.value.report.hasErrors).toBe(false);
+  });
+
+  it("check: a null bundle skips the byte budget and still forecasts waivers", async () => {
+    const engine = await loadEngine();
+    const { specJson } = compilePreset(engine, "02-block-public-storage");
+    const result = engine.check(specJson, null, AFTER_WAIVER_CLOCK);
+    if (!result.ok) {
+      throw new Error(result.error.message);
+    }
+    expect(result.value.report.awsBudgets).toEqual([]);
+    expect(result.value.report.waivers.length).toBeGreaterThan(0);
+    expect(result.value.report.waivers.every((w) => w.status === "expired")).toBe(true);
+    expect(result.value.report.hasErrors).toBe(true);
+  });
+
+  it("diff: Golden 01 -> Golden 02 has semantic changes and DENY -> ALLOW regression flips", async () => {
+    const engine = await loadEngine();
+    const golden01 = compilePreset(engine, "01-restrict-regions").bundle;
+    const golden02 = compilePreset(engine, "02-block-public-storage").bundle;
+    const suites = JSON.stringify([
+      repoJson<ConformanceSuite>("conformance/restrict_regions.json"),
+      repoJson<ConformanceSuite>("conformance/block_public_storage.json"),
+    ]);
+    const result = engine.diff(golden01, golden02, suites);
+    if (!result.ok) {
+      throw new Error(result.error.message);
+    }
+    const { diff, text } = result.value;
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.summary.added + diff.summary.removed + diff.summary.modified).toBeGreaterThan(0);
+    expect(diff.coverage.length).toBe(diff.summary.coverageChanged);
+    expect(diff.behaviorFlips.length).toBeGreaterThan(0);
+    // Golden 02 drops the region guardrail, so deny-expected region vectors now ALLOW (regressions).
+    const opened = diff.behaviorFlips.filter((f) => f.oldDecision === "deny" && f.newDecision === "allow" && f.expected === "deny");
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((f) => f.regression)).toBe(true);
+    expect(opened.some((f) => f.suite === "restrict_regions")).toBe(true);
+    // A flip that lands on the expected decision is a fix, never a regression.
+    expect(diff.behaviorFlips.filter((f) => f.newDecision === f.expected).every((f) => !f.regression)).toBe(true);
+    for (const flip of diff.behaviorFlips) {
+      expect(flip.oldDecision).not.toBe(flip.newDecision);
+    }
+    expect(text.length).toBeGreaterThan(0);
+
+    // Without suites there is no behavioral comparison.
+    const plain = engine.diff(golden01, golden02);
+    expect(plain.ok && plain.value.diff.behaviorFlips).toEqual([]);
+  });
+
+  it("diff: identical bundles report hasChanges === false with zeroed summary and no flips", async () => {
+    const engine = await loadEngine();
+    const bundle = compilePreset(engine, "01-restrict-regions").bundle;
+    const result = engine.diff(bundle, bundle, repoText("conformance/restrict_regions.json"));
+    if (!result.ok) {
+      throw new Error(result.error.message);
+    }
+    expect(result.value.diff.hasChanges).toBe(false);
+    expect(result.value.diff.behaviorFlips).toEqual([]);
+    expect(result.value.diff.summary).toEqual({ added: 0, removed: 0, modified: 0, coverageChanged: 0, awsByteDelta: 0 });
+  });
+
+  it("diff: --balance changes slot bytes but no behavior on 12-finos-ccc-baseline", async () => {
+    const engine = await loadEngine();
+    const firstFit = compilePreset(engine, "12-finos-ccc-baseline", false).bundle;
+    const balanced = compilePreset(engine, "12-finos-ccc-baseline", true).bundle;
+    const result = engine.diff(firstFit, balanced);
+    if (!result.ok) {
+      throw new Error(result.error.message);
+    }
+    expect(result.value.diff.hasChanges).toBe(true);
+    expect(result.value.diff.aws.scps.length).toBeGreaterThan(0);
+  });
+
+  for (const sample of IMPORT_SAMPLES) {
+    it(`importCloud: sample ${sample.id} lifts into @poly/dsl that evaluates and compiles with 0 errors`, async () => {
+      const engine = await loadEngine();
+      const target = IMPORT_SOURCES[sample.source];
+      const result = engine.importCloud(target.cloud, sample.name, sample.documentJson, target.isRcp);
+      if (!result.ok) {
+        throw new Error(result.error.message);
+      }
+      expect(result.value.cloud).toBe(target.cloud);
+      const view = summarizeImport(result.value);
+      expect(view.lifted).toBeGreaterThan(0);
+      expect(view.generatedTs).toContain("@poly/dsl");
+
+      const evaluated = expectOk(evaluateDslInBrowser(view.generatedTs, { fileName: "imported.ts" }));
+      const compiled = engine.compile({ specJson: evaluated.specJson, nowUtc: REFERENCE_CLOCK, repack: false });
+      if (!compiled.ok) {
+        throw new Error(compiled.error.message);
+      }
+      expect(compiled.value.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+      expect(compiled.value.bundle).toBeTruthy();
+    });
+  }
+
+  it("importCloud: the legacy AWS SCP sample flags missing break-glass and keeps an escape hatch", async () => {
+    const engine = await loadEngine();
+    const sample = IMPORT_SAMPLES.find((s) => s.source === "aws-scp");
+    if (!sample) {
+      throw new Error("missing AWS sample");
+    }
+    const result = engine.importCloud("aws", sample.name, sample.documentJson, false);
+    if (!result.ok || result.value.cloud !== "aws") {
+      throw new Error("expected an AWS import report");
+    }
+    const kinds = result.value.report.findings.map((f) => f.kind);
+    expect(kinds).toContain("missing_break_glass");
+    expect(kinds).toContain("lockout_risk");
+    const view = summarizeImport(result.value);
+    expect(view.escapeHatches).toBe(1);
+    expect(view.lifted).toBe(2);
+    expect(view.errors).toBeGreaterThan(0);
+    expect(view.warnings).toBeGreaterThan(0);
+
+    // RCP mode is accepted for the same document.
+    expect(engine.importCloud("aws", "rcp.json", sample.documentJson, true).ok).toBe(true);
+  });
+
+  it("importCloud: malformed JSON returns a structured invalid_json error, never a throw", async () => {
+    const engine = await loadEngine();
+    for (const cloud of ["aws", "azure", "gcp"] as const) {
+      const result = engine.importCloud(cloud, "broken.json", "{ not json");
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.kind).toBe("invalid_json");
+        expect(result.error.argument).toBe("document_json");
+      }
+    }
+  });
+
+  it("explain + report round-trip a compiled preset through the bridge", async () => {
+    const engine = await loadEngine();
+    const p = preset("01-restrict-regions");
+    const { specJson } = expectOk(evaluateDslInBrowser(p.source, { fileName: p.fileName }));
+    const compiled = engine.compile({ specJson, nowUtc: REFERENCE_CLOCK, repack: false });
+    if (!compiled.ok || !compiled.value.bundle) {
+      throw new Error("expected a bundle");
+    }
+    const suite = repoJson<ConformanceSuite>("conformance/restrict_regions.json");
+    const vector = suite.vectors[0];
+    if (!vector) {
+      throw new Error("empty suite");
+    }
+    const explained = engine.explain(compiled.value.bundle, vector);
+    if (!explained.ok) {
+      throw new Error(explained.error.message);
+    }
+    expect(explained.value.explanation.vectorId).toBe(vector.id);
+    expect(explained.value.explanation.decision).toBe(vector.expected);
+    expect(explained.value.explanation.passed).toBe(true);
+
+    const simulated = engine.simulate(compiled.value.bundle, JSON.stringify(suite));
+    if (!simulated.ok) {
+      throw new Error(simulated.error.message);
+    }
+    const report = engine.report(specJson, compiled.value, JSON.stringify(simulated.value));
+    if (!report.ok) {
+      throw new Error(report.error.message);
+    }
+    expect(report.value.evidence.summary.conformanceTotal).toBe(suite.vectors.length);
+    expect(report.value.evidence.summary.conformanceFailed).toBe(0);
+    expect(report.value.markdown.length).toBeGreaterThan(0);
+    expect(() => JSON.parse(report.value.sarifJson)).not.toThrow();
+  });
+
+  it("workbench methods degrade to WASM_EXPORT_MISSING on builds that predate them", async () => {
+    const glue = path.join(WASM_DIR, "poly_wasm.js");
+    const wasm = (await import(glue)) as PolyWasmModule;
+    const legacy: PolyWasmModule = {
+      default: wasm.default,
+      initSync: wasm.initSync,
+      compile_json: wasm.compile_json,
+      emit_terraform_json: wasm.emit_terraform_json,
+      simulate_json: wasm.simulate_json,
+      validate_bundle_json: wasm.validate_bundle_json,
+      versions_json: wasm.versions_json,
+    };
+    const engine = new PolyEngine(legacy, repoText("schemas/snapshots/schema-pack.v1.json"));
+    const real = await loadEngine();
+    const { specJson, bundle } = compilePreset(real, "01-restrict-regions");
+    const results = [
+      engine.diff(bundle, bundle),
+      engine.check(specJson, bundle, REFERENCE_CLOCK),
+      engine.importCloud("gcp", "x.json", "[]"),
+      engine.explain(bundle, "{}"),
+    ];
+    for (const result of results) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.kind).toBe(WASM_EXPORT_MISSING);
+      }
+    }
+  });
+
+  it("guarded workbench calls convert a trapping export into a structured WASM_RUNTIME_ERROR", async () => {
+    const glue = path.join(WASM_DIR, "poly_wasm.js");
+    const wasm = (await import(glue)) as PolyWasmModule;
+    const trapping: PolyWasmModule = {
+      ...wasm,
+      diff_json: () => {
+        throw new Error("unreachable executed");
+      },
+    };
+    const engine = new PolyEngine(trapping, repoText("schemas/snapshots/schema-pack.v1.json"));
+    const bundle = compilePreset(await loadEngine(), "01-restrict-regions").bundle;
+    const result = engine.diff(bundle, bundle);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.kind).toBe("WASM_RUNTIME_ERROR");
+      expect(result.error.message).toContain("unreachable executed");
+    }
   });
 });

@@ -72,6 +72,10 @@ code {
   color: var(--warn);
 }
 
+.t-ok {
+  color: var(--ok);
+}
+
 .nowrap {
   white-space: nowrap;
 }
@@ -621,6 +625,11 @@ button {
   background: var(--warn-bg);
 }
 
+.diag--info {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+}
+
 .diag--clean {
   display: flex;
   align-items: center;
@@ -990,6 +999,229 @@ button {
 
 .empty--bad {
   border-color: var(--bad-border);
+}
+
+.empty--ok {
+  border-color: var(--ok-border);
+}
+
+/* ------------------------------------------------------- workbench · shared */
+
+/* Visual separator between compiler output tabs and the Check / Diff / Import workbench. */
+.tab[data-tab="check"] {
+  border-left: 1px solid var(--border-strong);
+}
+
+.callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  font-size: 12.5px;
+}
+
+.callout > span:not(.pill) {
+  flex: 1;
+  min-width: 220px;
+}
+
+.callout--ok {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.callout--warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.callout--bad {
+  border-color: var(--bad-border);
+  background: var(--bad-bg);
+}
+
+.callout .btn {
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+/* ---------------------------------------------------------- workbench · check */
+
+.check-status {
+  font: 700 13px/1 var(--mono);
+  letter-spacing: 0.08em;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+}
+
+.check-status--ok {
+  color: var(--ok);
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.check-status--warn {
+  color: var(--warn);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.check-status--bad {
+  color: var(--bad);
+  border-color: var(--bad-border);
+  background: var(--bad-bg);
+}
+
+/* ----------------------------------------------------------- workbench · diff */
+
+.flips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flip {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+
+.flip--open {
+  border-color: var(--bad-border);
+  border-left-color: var(--bad);
+  background: var(--bad-bg);
+}
+
+.flip--regression {
+  border-color: var(--warn-border);
+  border-left-color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.flip--fixed {
+  border-left-color: var(--ok);
+}
+
+.flip__decision {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.flip__arrow {
+  color: var(--text-faint);
+}
+
+.flip__body {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.table--diff td:first-child {
+  white-space: nowrap;
+}
+
+.row--removed td:first-child {
+  box-shadow: inset 2px 0 0 var(--bad);
+}
+
+.row--added td:first-child {
+  box-shadow: inset 2px 0 0 var(--ok);
+}
+
+.row--modified td:first-child {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+
+.changes {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font: 11.5px/1.55 var(--mono);
+  color: var(--text-dim);
+}
+
+.delta-line {
+  font: 11.5px/1.55 var(--mono);
+  word-break: break-word;
+}
+
+.delta-line--old {
+  color: #fda4af;
+  text-decoration: line-through;
+  text-decoration-color: rgba(251, 113, 133, 0.4);
+}
+
+.delta-line--new {
+  color: #86efac;
+}
+
+/* --------------------------------------------------------- workbench · import */
+
+.import-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 0 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.import-controls__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.field--grow .input {
+  width: 220px;
+}
+
+.import-samples {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.import-samples__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.import-doc {
+  width: 100%;
+  min-height: 180px;
+  max-height: 360px;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-sunken);
+  color: #d4d4d8;
+  font: 12px/1.55 var(--mono);
+  tab-size: 2;
+}
+
+.import-doc:focus {
+  outline: 1px solid var(--info-border);
+  outline-offset: 0;
 }
 
 @media (max-width: 1560px) {

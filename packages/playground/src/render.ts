@@ -5,14 +5,28 @@
 
 import type { SimulationView, VectorRow } from "./simulator.ts";
 import type {
+  AwsBudgetStatus,
+  AwsPolicyDiff,
   AwsPolicyDoc,
+  AzureInitiativeDiff,
   AzurePolicyRef,
+  BehaviorFlip,
+  ChangeEntry,
+  ChangeKind,
+  CheckBridgeOutput,
   CompileOutput,
   CoverageEntry,
   Diagnostic,
+  DiffBridgeOutput,
+  FindingSeverity,
+  GcpOrgPolicyDiff,
   GcpOrgPolicyRule,
+  ImportBridgeOutput,
+  ImportCloud,
+  ImportMapping,
   PolicyBundle,
   TerraformOutput,
+  WaiverStatus,
 } from "./types.ts";
 
 /** AWS Organizations hard limit for a single SCP / RCP document (minified, whitespace excluded). */
@@ -597,4 +611,587 @@ export function renderSimulation(view: SimulationView | null, note?: string): st
 
 export function renderNoBundle(): string {
   return `<div class="empty empty--bad">${pill("failed closed", "bad")} No <code>PolicyBundle</code> was emitted — resolve the <b>error</b> diagnostics on the Overview tab.</div>`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workbench · shared
+// ---------------------------------------------------------------------------------------------
+
+function bridgeErrorCard(message: string): string {
+  return `<div class="diag diag--error"><div class="diag__title"><span class="diag__sev">bridge error</span></div><p class="diag__msg">${escapeHtml(message)}</p></div>`;
+}
+
+/** `+12`, `-3`, `0` with thousands separators. */
+export function formatSigned(n: number): string {
+  if (n > 0) {
+    return `+${formatBytes(n)}`;
+  }
+  if (n < 0) {
+    return `-${formatBytes(-n)}`;
+  }
+  return "0";
+}
+
+function stat(value: string, label: string, tone: "" | "t-bad" | "t-warn" | "t-ok" = ""): string {
+  return `<div class="stat"><span class="stat__n ${tone}">${escapeHtml(value)}</span><span class="stat__l">${escapeHtml(label)}</span></div>`;
+}
+
+function awsKind(policyType: AwsPolicyDoc["policyType"]): string {
+  return policyType === "RESOURCE_CONTROL_POLICY" ? "RCP" : "SCP";
+}
+
+function textReport(summary: string, text: string): string {
+  return `<details class="details"><summary>${summary}</summary><pre class="code"><code>${escapeHtml(text)}</code></pre></details>`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workbench · Check (Day-2 health: waiver expiry + AWS byte budgets)
+// ---------------------------------------------------------------------------------------------
+
+export type CheckStatus = "PASS" | "WARN" | "FAIL";
+
+export function checkStatus(output: CheckBridgeOutput): CheckStatus {
+  if (output.report.hasErrors) {
+    return "FAIL";
+  }
+  return output.report.hasWarnings ? "WARN" : "PASS";
+}
+
+const CHECK_TONE: Readonly<Record<CheckStatus, Tone>> = { PASS: "ok", WARN: "warn", FAIL: "bad" };
+
+function waiverPill(waiver: WaiverStatus): string {
+  switch (waiver.status) {
+    case "expired":
+      return pill("expired", "bad");
+    case "expiring_soon":
+      return pill("expiring soon", "warn");
+    default:
+      return pill("healthy", "ok");
+  }
+}
+
+function budgetTone(status: AwsBudgetStatus["status"]): Tone {
+  switch (status) {
+    case "exceeded":
+      return "bad";
+    case "high":
+      return "warn";
+    default:
+      return "ok";
+  }
+}
+
+export function renderBudgetStatus(budget: AwsBudgetStatus): string {
+  const pct = Math.min(100, (budget.byteLen / budget.maxBytes) * 100);
+  const tone = budgetTone(budget.status);
+  return `<div class="meter">
+  <div class="meter__label"><span>${pill(awsKind(budget.policyType), "info")} <code>${escapeHtml(budget.logicalId)}</code> ${pill(
+    budget.status,
+    tone,
+  )}</span><span class="meter__value">${formatBytes(budget.byteLen)} / ${formatBytes(budget.maxBytes)} bytes · ${escapeHtml(
+    budget.utilizationPct,
+  )}% · ${formatBytes(budget.remainingBytes)} bytes headroom</span></div>
+  <div class="meter__track" role="meter" aria-valuemin="0" aria-valuemax="${escapeHtml(budget.maxBytes)}" aria-valuenow="${escapeHtml(budget.byteLen)}">
+    <div class="meter__fill meter__fill--${tone}" style="width:${pct.toFixed(2)}%"></div>
+  </div>
+</div>`;
+}
+
+function balanceCallout(budgets: readonly AwsBudgetStatus[], balance: boolean, warnPct: number): string {
+  if (budgets.length === 0) {
+    return "";
+  }
+  const hot = budgets.filter((b) => b.status !== "healthy");
+  if (hot.length === 0) {
+    return balance
+      ? `<div class="callout callout--ok">${pill("--balance on", "ok")} Every AWS SCP/RCP slot is below ${escapeHtml(warnPct)}% of its byte budget.</div>`
+      : "";
+  }
+  const slots = `${hot.length} AWS SCP/RCP slot${hot.length === 1 ? "" : "s"}`;
+  if (balance) {
+    return `<div class="callout callout--bad">${pill("--balance on", "bad")} ${escapeHtml(slots)} still at or above ${escapeHtml(
+      warnPct,
+    )}% even when balanced — split the policy set or attach it to more targets.</div>`;
+  }
+  return `<div class="callout callout--warn">${pill("budget", "warn")} <span>${escapeHtml(slots)} at or above ${escapeHtml(
+    warnPct,
+  )}% of the 5,120-byte limit. <code>--balance</code> spreads statements evenly across slots instead of filling slot 0 first.</span><button type="button" class="btn btn--seg" data-enable-balance>Enable <code>--balance</code></button></div>`;
+}
+
+export interface CheckViewInput {
+  readonly output: CheckBridgeOutput | null;
+  /** Whether `--balance` is currently on (drives the callout). */
+  readonly balance: boolean;
+  /** False when the spec failed closed, so the byte-budget check was skipped. */
+  readonly bundleAvailable: boolean;
+  readonly bridgeError?: string | undefined;
+}
+
+export function renderCheck(input: CheckViewInput): string {
+  if (input.bridgeError) {
+    return bridgeErrorCard(input.bridgeError);
+  }
+  if (!input.output) {
+    return empty("Compile a policy to run the Day-2 health check.");
+  }
+  const { report } = input.output;
+  const status = checkStatus(input.output);
+  const expired = report.waivers.filter((w) => w.status === "expired").length;
+  const expiring = report.waivers.filter((w) => w.status === "expiring_soon").length;
+  const peak = report.awsBudgets.reduce((max, b) => Math.max(max, b.utilizationPct), 0);
+  const summary = `<div class="summary">
+  <div class="summary__verdict"><span class="check-status check-status--${CHECK_TONE[status]}">${status}</span><span class="dim">Day-2 health at <code>${escapeHtml(
+    report.nowUtc,
+  )}</code> · warn ≤ ${escapeHtml(report.warnExpiringDays)} days to expiry · warn ≥ ${escapeHtml(report.warnBudgetPct)}% byte budget</span></div>
+  <div class="stats">
+    ${stat(String(report.waivers.length), "waivers")}
+    ${stat(String(expiring), "expiring soon", expiring ? "t-warn" : "")}
+    ${stat(String(expired), "expired", expired ? "t-bad" : "")}
+    ${stat(input.bundleAvailable ? String(report.awsBudgets.length) : "—", "AWS SCP/RCP")}
+    ${stat(input.bundleAvailable && report.awsBudgets.length ? `${peak}%` : "—", "peak budget", peak >= report.warnBudgetPct ? "t-warn" : "")}
+  </div>
+</div>`;
+
+  const waivers = report.waivers.length
+    ? `<div class="table-wrap"><table class="table"><thead><tr><th>Waiver</th><th>Policy</th><th>Scope</th><th>Owner</th><th>Expires</th><th>Days left</th><th>Status</th></tr></thead><tbody>${report.waivers
+        .map(
+          (w) =>
+            `<tr class="${w.status === "expired" ? "row--bad" : w.status === "expiring_soon" ? "row--warn" : ""}"><td><code>${escapeHtml(
+              w.waiverId,
+            )}</code></td><td><code>${escapeHtml(w.policyId)}</code></td><td>${w.scope ? escapeHtml(w.scope) : '<span class="dim">—</span>'}</td><td>${escapeHtml(
+              w.owner,
+            )}</td><td><code class="nowrap">${escapeHtml(w.expiresAt)}</code></td><td class="mono">${escapeHtml(w.daysRemaining)}</td><td>${waiverPill(w)}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+    : empty("No waivers declared in this policy set.");
+
+  const budgets = !input.bundleAvailable
+    ? `<div class="empty empty--bad">${pill("failed closed", "bad")} No <code>PolicyBundle</code> — the byte-budget check was skipped.</div>`
+    : report.awsBudgets.length
+      ? `${balanceCallout(report.awsBudgets, input.balance, report.warnBudgetPct)}<div class="meters">${report.awsBudgets
+          .map(renderBudgetStatus)
+          .join("")}</div>`
+      : empty("No AWS SCPs or RCPs in this bundle.");
+
+  const findings = report.diagnostics.length
+    ? renderDiagnostics(report.diagnostics)
+    : `<div class="diag diag--clean">${pill("clean", "ok")} No Day-2 findings — waivers and byte budgets are healthy.</div>`;
+
+  return `${summary}
+${section("Findings", findings, `${report.diagnostics.length} total`)}
+${section("Waiver expiry forecast", waivers, `${report.waivers.length} declared`)}
+${section("AWS SCP / RCP byte-budget headroom", budgets, `${input.balance ? "--balance on" : "first-fit packing"} · limit ${formatBytes(AWS_POLICY_BYTE_LIMIT)} bytes`)}
+${textReport("<code>poly check</code> text report", input.output.text)}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workbench · Diff (semantic diff + behavioral ALLOW <-> DENY flips vs a baseline bundle)
+// ---------------------------------------------------------------------------------------------
+
+export const DIFF_EMPTY_MESSAGE =
+  "No changes from preset baseline — edit the TypeScript policy on the left to see live semantic diffs and behavioral flips.";
+
+function kindPill(kind: ChangeKind): string {
+  switch (kind) {
+    case "added":
+      return pill("+ added", "ok");
+    case "removed":
+      return pill("- removed", "bad");
+    default:
+      return pill("~ modified", "warn");
+  }
+}
+
+function changeList(changes: readonly string[]): string {
+  return changes.length ? `<ul class="changes">${changes.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>` : "";
+}
+
+function oldNew(oldSummary: string | null, newSummary: string | null): string {
+  const parts: string[] = [];
+  if (oldSummary !== null && oldSummary !== newSummary) {
+    parts.push(`<div class="delta-line delta-line--old"><span class="dim">old</span> ${escapeHtml(oldSummary)}</div>`);
+  }
+  if (newSummary !== null) {
+    parts.push(`<div class="delta-line delta-line--new"><span class="dim">new</span> ${escapeHtml(newSummary)}</div>`);
+  }
+  return parts.join("");
+}
+
+function sidChips(prefix: string, sids: readonly string[]): string {
+  return sids.length ? `<div class="kv"><span>${escapeHtml(prefix)}</span><div>${chips(sids)}</div></div>` : "";
+}
+
+type DiffRow = { readonly kind: ChangeKind; readonly label: string; readonly detail: string };
+
+function changeEntryRow(entry: ChangeEntry): DiffRow {
+  return {
+    kind: entry.kind,
+    label: `<code>${escapeHtml(entry.logicalId)}</code>`,
+    detail: `${oldNew(entry.oldSummary, entry.newSummary)}${changeList(entry.changes)}`,
+  };
+}
+
+function awsPolicyRow(kind: "SCP" | "RCP", d: AwsPolicyDiff): DiffRow {
+  const bytes = `<div class="mono small">${d.oldBytes === null ? "—" : formatBytes(d.oldBytes)} → ${
+    d.newBytes === null ? "—" : formatBytes(d.newBytes)
+  } bytes <span class="${d.byteDelta > 0 ? "t-warn" : d.byteDelta < 0 ? "t-ok" : "dim"}">(${formatSigned(d.byteDelta)})</span></div>`;
+  return {
+    kind: d.kind,
+    label: `${pill(kind, "info")} <strong>${escapeHtml(d.name)}</strong><div class="dim"><code>${escapeHtml(d.logicalId)}</code></div>`,
+    detail: `${bytes}${sidChips("+ Sids", d.addedSids)}${sidChips("- Sids", d.removedSids)}${sidChips("~ Sids", d.modifiedSids)}${changeList(d.changes)}`,
+  };
+}
+
+function initiativeRow(d: AzureInitiativeDiff): DiffRow {
+  return {
+    kind: d.kind,
+    label: `<strong>${escapeHtml(d.name)}</strong><div class="dim"><code>${escapeHtml(d.logicalId)}</code></div>`,
+    detail: `${sidChips("+ members", d.addedMembers)}${sidChips("- members", d.removedMembers)}${sidChips("~ members", d.modifiedMembers)}${changeList(d.changes)}`,
+  };
+}
+
+function orgPolicyRow(d: GcpOrgPolicyDiff): DiffRow {
+  return {
+    kind: d.kind,
+    label: `<code>${escapeHtml(d.constraintName)}</code><div class="dim">@ <code>${escapeHtml(d.parentTarget)}</code></div>`,
+    detail: `${oldNew(d.oldSummary, d.newSummary)}${changeList(d.changes)}`,
+  };
+}
+
+function diffTable(rows: readonly DiffRow[]): string {
+  return `<div class="table-wrap"><table class="table table--diff"><thead><tr><th>Change</th><th>Artifact</th><th>Details</th></tr></thead><tbody>${rows
+    .map(
+      (r) =>
+        `<tr class="row--${r.kind}"><td>${kindPill(r.kind)}</td><td>${r.label}</td><td>${r.detail}</td></tr>`,
+    )
+    .join("")}</tbody></table></div>`;
+}
+
+function flipLabel(flip: BehaviorFlip): string {
+  if (flip.oldDecision === "deny" && flip.newDecision === "allow") {
+    return flip.regression ? "REGRESSION · DENY → ALLOW" : "DENY → ALLOW";
+  }
+  if (flip.regression) {
+    return "REGRESSION · ALLOW → DENY";
+  }
+  return flip.newDecision === flip.expected ? "now passes" : "changed";
+}
+
+function renderFlip(flip: BehaviorFlip): string {
+  const opened = flip.oldDecision === "deny" && flip.newDecision === "allow";
+  const cls = flip.regression ? (opened ? "flip--open" : "flip--regression") : "flip--fixed";
+  const tone: Tone = flip.regression ? "bad" : flip.newDecision === flip.expected ? "ok" : "warn";
+  return `<li class="flip ${cls}">
+  <div class="flip__decision">${decisionPill(flip.oldDecision)}<span class="flip__arrow" aria-hidden="true">→</span>${decisionPill(flip.newDecision)}</div>
+  <div class="flip__body"><strong>${escapeHtml(flip.vectorId)}</strong> ${pill(flip.cloud, "info")}<div class="dim small">suite <code>${escapeHtml(
+    flip.suite,
+  )}</code> · expected ${escapeHtml(flip.expected.toUpperCase())}</div></div>
+  <div class="flip__tag">${pill(flipLabel(flip), tone)}</div>
+</li>`;
+}
+
+export function renderBehaviorFlips(flips: readonly BehaviorFlip[]): string {
+  const rank = (f: BehaviorFlip): number =>
+    f.regression ? (f.oldDecision === "deny" && f.newDecision === "allow" ? 0 : 1) : 2;
+  const sorted = [...flips].sort((a, b) => rank(a) - rank(b) || a.vectorId.localeCompare(b.vectorId));
+  return `<ul class="flips">${sorted.map(renderFlip).join("")}</ul>`;
+}
+
+export interface DiffViewInput {
+  readonly output: DiffBridgeOutput | null;
+  /** Describes the baseline bundle, e.g. `preset 01-restrict-regions @ 2026-12-02T00:00:00Z`. */
+  readonly baselineLabel: string | null;
+  /** Conformance suite simulated for behavioral flips (`null` when none is selected). */
+  readonly suiteLabel: string | null;
+  /** Shown instead of a diff when there is nothing to compare (no baseline, failed closed…). */
+  readonly note?: string | undefined;
+  readonly bridgeError?: string | undefined;
+}
+
+export function renderDiff(input: DiffViewInput): string {
+  const context = `<div class="dim sim-context">Baseline ${
+    input.baselineLabel ? `<code>${escapeHtml(input.baselineLabel)}</code>` : "<b>not set</b>"
+  } · behavioral flips via ${
+    input.suiteLabel ? `<code>${escapeHtml(input.suiteLabel)}</code>` : "<b>no suite</b> (pick one on the Simulator tab)"
+  } · runs <code>diff_json</code> in WASM</div>`;
+  if (input.bridgeError) {
+    return `${context}${bridgeErrorCard(input.bridgeError)}`;
+  }
+  if (!input.output) {
+    return `${context}${empty(input.note ?? "Load a preset to snapshot a baseline bundle.")}`;
+  }
+  const { diff } = input.output;
+  if (!diff.hasChanges && diff.behaviorFlips.length === 0) {
+    return `${context}<div class="empty empty--ok">${pill("unchanged", "ok")} ${escapeHtml(DIFF_EMPTY_MESSAGE)}</div>`;
+  }
+  const s = diff.summary;
+  const regressions = diff.behaviorFlips.filter((f) => f.regression).length;
+  const opened = diff.behaviorFlips.filter((f) => f.oldDecision === "deny" && f.newDecision === "allow").length;
+  const verdict =
+    regressions > 0
+      ? pill(`${regressions} behavioral regression${regressions === 1 ? "" : "s"}`, "bad")
+      : diff.behaviorFlips.length > 0
+        ? pill(`${diff.behaviorFlips.length} behavioral flip${diff.behaviorFlips.length === 1 ? "" : "s"}`, "warn")
+        : pill("semantic changes · no behavioral flips", "info");
+  const summary = `<div class="summary">
+  <div class="summary__verdict">${verdict}${opened ? `<span class="t-bad">${opened} DENY → ALLOW</span>` : ""}</div>
+  <div class="stats">
+    ${stat(`+${s.added}`, "added", s.added ? "t-ok" : "")}
+    ${stat(`-${s.removed}`, "removed", s.removed ? "t-bad" : "")}
+    ${stat(`~${s.modified}`, "modified", s.modified ? "t-warn" : "")}
+    ${stat(formatSigned(s.coverageChanged), "coverage Δ")}
+    ${stat(formatSigned(s.awsByteDelta), "AWS bytes Δ", s.awsByteDelta > 0 ? "t-warn" : s.awsByteDelta < 0 ? "t-ok" : "")}
+  </div>
+</div>`;
+
+  const flips = diff.behaviorFlips.length
+    ? section("Behavioral flips (ALLOW ↔ DENY)", renderBehaviorFlips(diff.behaviorFlips), `${regressions} regression${regressions === 1 ? "" : "s"}`)
+    : "";
+
+  const groups: { title: string; rows: DiffRow[] }[] = [
+    {
+      title: "AWS · SCPs & RCPs",
+      rows: [...diff.aws.scps.map((d) => awsPolicyRow("SCP", d)), ...diff.aws.rcps.map((d) => awsPolicyRow("RCP", d))],
+    },
+    { title: "AWS · attachments", rows: diff.aws.attachments.map(changeEntryRow) },
+    { title: "Azure · custom definitions", rows: diff.azure.customDefinitions.map(changeEntryRow) },
+    { title: "Azure · initiatives", rows: diff.azure.initiatives.map(initiativeRow) },
+    { title: "Azure · assignments", rows: diff.azure.assignments.map(changeEntryRow) },
+    { title: "Azure · exemptions", rows: diff.azure.exemptions.map(changeEntryRow) },
+    { title: "GCP · custom constraints", rows: diff.gcp.customConstraints.map(changeEntryRow) },
+    { title: "GCP · org policies", rows: diff.gcp.orgPolicies.map(orgPolicyRow) },
+    { title: "Coverage", rows: diff.coverage.map(changeEntryRow) },
+  ];
+  const sections = groups
+    .filter((g) => g.rows.length > 0)
+    .map((g) => section(g.title, diffTable(g.rows), `${g.rows.length}`))
+    .join("\n");
+
+  return `${context}${summary}
+${flips}
+${sections}
+${textReport("<code>poly diff</code> text report", input.output.text)}`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workbench · Import (brownfield audit & lift into @poly/dsl)
+// ---------------------------------------------------------------------------------------------
+
+export type ImportSource = "aws-scp" | "aws-rcp" | "azure" | "gcp";
+
+export const IMPORT_SOURCES: Readonly<Record<ImportSource, { readonly label: string; readonly cloud: ImportCloud; readonly isRcp: boolean }>> =
+  Object.freeze({
+    "aws-scp": { label: "AWS SCP", cloud: "aws", isRcp: false },
+    "aws-rcp": { label: "AWS RCP", cloud: "aws", isRcp: true },
+    azure: { label: "Azure Policy", cloud: "azure", isRcp: false },
+    gcp: { label: "GCP Org Policy", cloud: "gcp", isRcp: false },
+  });
+
+export interface ImportSample {
+  readonly id: string;
+  readonly source: ImportSource;
+  readonly label: string;
+  readonly name: string;
+  readonly documentJson: string;
+}
+
+/** Built-in one-click samples for the Import tab (each lifts into compilable `@poly/dsl`). */
+export const IMPORT_SAMPLES: readonly ImportSample[] = Object.freeze([
+  {
+    id: "aws-legacy-scp",
+    source: "aws-scp",
+    label: "Legacy AWS SCP (no break-glass)",
+    name: "legacy-guardrails-scp.json",
+    documentJson: prettyJson({
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Sid: "DenyOutsideApprovedRegions",
+          Effect: "Deny",
+          NotAction: ["iam:*", "organizations:*", "sts:*", "support:*"],
+          Resource: "*",
+          Condition: { StringNotEquals: { "aws:RequestedRegion": ["us-east-1", "eu-west-1"] } },
+        },
+        {
+          Sid: "DenyCloudTrailTampering",
+          Effect: "Deny",
+          Action: ["cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "cloudtrail:UpdateTrail"],
+          Resource: "*",
+        },
+        {
+          Sid: "DenyLeaveOrganization",
+          Effect: "Deny",
+          Action: "organizations:LeaveOrganization",
+          Resource: "*",
+        },
+      ],
+    }),
+  },
+  {
+    id: "azure-allowed-locations",
+    source: "azure",
+    label: "Azure “Allowed locations” assignment",
+    name: "allowed-locations-assignment.json",
+    documentJson: prettyJson({
+      name: "allowed-locations",
+      displayName: "Allowed locations",
+      type: "Microsoft.Authorization/policyAssignments",
+      id: "/providers/Microsoft.Management/managementGroups/corp/providers/Microsoft.Authorization/policyAssignments/allowed-locations",
+      scope: "/providers/Microsoft.Management/managementGroups/corp",
+      policyDefinitionId: "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c",
+      enforcementMode: "Default",
+      parameters: { listOfAllowedLocations: { value: ["eastus", "westeurope"] } },
+    }),
+  },
+  {
+    id: "gcp-public-access-prevention",
+    source: "gcp",
+    label: "GCP storage.publicAccessPrevention",
+    name: "org-policies.json",
+    documentJson: prettyJson([
+      {
+        name: "organizations/123456789012/policies/storage.publicAccessPrevention",
+        spec: { rules: [{ enforce: true }] },
+      },
+    ]),
+  },
+]);
+
+export interface ImportFindingView {
+  readonly severity: FindingSeverity;
+  readonly kind: string;
+  /** Document plus statement / item reference. */
+  readonly location: string;
+  readonly message: string;
+  readonly remediation: string | null;
+}
+
+export interface ImportPolicyView {
+  readonly id: string;
+  readonly source: string;
+  readonly mapping: ImportMapping;
+}
+
+/** Cloud-agnostic view of the three importer report shapes. */
+export interface ImportView {
+  readonly cloud: ImportCloud;
+  readonly findings: readonly ImportFindingView[];
+  readonly policies: readonly ImportPolicyView[];
+  readonly lifted: number;
+  readonly escapeHatches: number;
+  readonly errors: number;
+  readonly warnings: number;
+  readonly infos: number;
+  readonly generatedTs: string;
+}
+
+function at(document: string, item: string | null | undefined): string {
+  return item ? `${document} · ${item}` : document;
+}
+
+export function summarizeImport(output: ImportBridgeOutput): ImportView {
+  let findings: ImportFindingView[];
+  let policies: ImportPolicyView[];
+  switch (output.cloud) {
+    case "aws":
+      findings = output.report.findings.map((f) => ({ ...f, location: at(f.document, f.sid) }));
+      policies = output.report.policies.map((p) => ({ id: p.id, source: at(p.sourceDocument, p.sourceSid), mapping: p.mapping }));
+      break;
+    case "azure":
+      findings = output.report.findings.map((f) => ({ ...f, location: at(f.document, f.source) }));
+      policies = output.report.policies.map((p) => ({
+        id: p.id,
+        source: at(p.sourceDocument, `${p.sourceKind} ${p.sourceName}`),
+        mapping: p.mapping,
+      }));
+      break;
+    default:
+      findings = output.report.findings.map((f) => ({ ...f, location: at(f.document, f.item) }));
+      policies = output.report.policies.map((p) => ({ id: p.id, source: at(p.sourceDocument, p.constraint), mapping: p.mapping }));
+      break;
+  }
+  const count = (s: FindingSeverity): number => findings.filter((f) => f.severity === s).length;
+  return {
+    cloud: output.cloud,
+    findings: findings.map(({ severity, kind, location, message, remediation }) => ({ severity, kind, location, message, remediation })),
+    policies,
+    lifted: policies.filter((p) => p.mapping.type === "portable_control").length,
+    escapeHatches: policies.filter((p) => p.mapping.type === "escape_hatch").length,
+    errors: count("error"),
+    warnings: count("warning"),
+    infos: count("info"),
+    generatedTs: output.report.generatedTs,
+  };
+}
+
+const SEVERITY_TONE: Readonly<Record<FindingSeverity, Tone>> = { error: "bad", warning: "warn", info: "info" };
+
+function mappingPill(mapping: ImportMapping): string {
+  return mapping.type === "portable_control"
+    ? `${pill("lifted", "ok")} <code>${escapeHtml(mapping.slug)}</code>`
+    : `${pill("escape hatch", "warn")} <code>${escapeHtml(mapping.kind)}</code>`;
+}
+
+function renderImportFinding(f: ImportFindingView): string {
+  return `<article class="diag diag--${f.severity}">
+  <div class="diag__title">${pill(f.severity, SEVERITY_TONE[f.severity])}<span class="diag__code">[${escapeHtml(f.kind)}]</span><span class="dim small">${escapeHtml(
+    f.location,
+  )}</span></div>
+  <p class="diag__msg">${escapeHtml(f.message)}</p>
+  ${f.remediation ? `<p class="diag__hint"><b>hint</b> ${escapeHtml(f.remediation)}</p>` : ""}
+</article>`;
+}
+
+export interface ImportViewInput {
+  readonly output: ImportBridgeOutput | null;
+  readonly bridgeError?: string | undefined;
+  /** True right after the generated DSL was loaded into the editor. */
+  readonly loaded?: boolean | undefined;
+}
+
+export function renderImport(input: ImportViewInput): string {
+  if (input.bridgeError) {
+    return bridgeErrorCard(input.bridgeError);
+  }
+  if (!input.output) {
+    return empty("Pick a source format, load a sample or paste a legacy policy document, then click Audit & Lift.");
+  }
+  const view = summarizeImport(input.output);
+  const verdict =
+    view.errors > 0
+      ? pill(`${view.errors} error${view.errors === 1 ? "" : "s"} · review before applying`, "bad")
+      : view.warnings > 0
+        ? pill(`${view.warnings} warning${view.warnings === 1 ? "" : "s"}`, "warn")
+        : pill("clean lift", "ok");
+  const summary = `<div class="summary">
+  <div class="summary__verdict">${verdict}<span class="dim">audited by <code>import_${view.cloud}_json</code> in WASM</span></div>
+  <div class="stats">
+    ${stat(String(view.errors), "errors", view.errors ? "t-bad" : "")}
+    ${stat(String(view.warnings), "warnings", view.warnings ? "t-warn" : "")}
+    ${stat(String(view.infos), "info")}
+    ${stat(String(view.lifted), "lifted controls", view.lifted ? "t-ok" : "")}
+    ${stat(String(view.escapeHatches), "escape hatches", view.escapeHatches ? "t-warn" : "")}
+  </div>
+</div>`;
+  const findings = view.findings.length
+    ? view.findings.map(renderImportFinding).join("")
+    : `<div class="diag diag--clean">${pill("clean", "ok")} No audit findings.</div>`;
+  const policies = view.policies.length
+    ? `<div class="table-wrap"><table class="table"><thead><tr><th>Generated policy</th><th>Source</th><th>Mapping</th></tr></thead><tbody>${view.policies
+        .map(
+          (p) =>
+            `<tr><td><code>${escapeHtml(p.id)}</code></td><td>${escapeHtml(p.source)}</td><td>${mappingPill(p.mapping)}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+    : empty("No policies were generated.");
+  const ts = view.generatedTs.trim()
+    ? `<div class="file-meta"><span><code>@poly/dsl</code> · ${view.generatedTs.split("\n").length} lines</span><button type="button" class="btn btn--primary" data-import-load>${
+        input.loaded ? "Loaded ✓ — compiling live" : "Load into Editor"
+      }</button></div><pre class="code code--tall"><code>${escapeHtml(view.generatedTs)}</code></pre>`
+    : empty("The importer generated no TypeScript (the document failed closed).");
+  return `${summary}
+${section("Audit findings", findings, `${view.findings.length}`)}
+${section("Lifted vs escape-hatch breakdown", policies, `${view.lifted} lifted · ${view.escapeHatches} escape hatch${view.escapeHatches === 1 ? "" : "es"}`)}
+${section("Generated TypeScript", ts, "evaluates in the sandboxed @poly/dsl runner")}
+${textReport(`<code>poly import ${view.cloud}</code> text report`, input.output.text)}`;
 }
